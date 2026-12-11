@@ -62,10 +62,11 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
 - Terrain streams at Lod0 radius 6; `LodConfig { lod3_radius: 32, .. }`
   fills Lod1–Lod3 out to 32 chunks (65² − 13² = 4056 coarse chunks converge
   under the 16-task budget).
-- Fixed camera at `(-60, 100, -60)` looking at `(100, 55, 100)`: a high
+- Fixed camera at `(-40, 150, -40)` looking at `(120, 75, 120)`: a high
   oblique view — the angle where LOD seams, cracks, and shading artifacts
   cannot hide — showing Lod0 detail near, the ring grid mid-frame, and the
-  fogged horizon band. `ClearColor` = sky, `DayNight::frozen(0.5)`.- Once the center chunk loads, a 1×1 / 2×2 / 4×4 diorama is placed on the
+  fogged horizon band. `ClearColor` = sky, `DayNight::frozen(0.5)`.
+- Once the center chunk loads, a 1×1 / 2×2 / 4×4 diorama is placed on the
   heightmap surface (each block sits on the highest column under its
   footprint, so placement can't be obstructed).
 - Capture fires at wall-clock ≥ 6 s once every Lod0 chunk has a mesh AND
@@ -99,3 +100,19 @@ quantization) — they should be shaded side faces, not holes.
 
 Run with logging: `RUST_LOG=warn ./target/debug/voxel_client --smoke-test`
 (requires the `bevy_log` feature; without it engine warnings are swallowed).
+
+## Interactive shot hook (`add_shot_hook` in `main.rs`)
+
+For reproducing a user's interactive-mode screenshot headlessly (the debug
+HUD gives the exact numbers):
+
+- `VOXEL_SHOT=1` — capture the primary window at wall-clock ≥ 5 s into
+  `hud_check.png`, wait for `ScreenshotCaptured`, then exit `Success`.
+- `VOXEL_SHOT_VIEW="x,y,z,yaw_deg,pitch_deg"` — teleport the player there
+  (flying, zero velocity) on the first frame before the capture, so the HUD
+  readout of a shared screenshot can be matched exactly:
+
+```sh
+VOXEL_SHOT=1 VOXEL_SHOT_VIEW="-205.7,149.1,-143.2,-17,-24" \
+    cargo run -p voxel_client
+```

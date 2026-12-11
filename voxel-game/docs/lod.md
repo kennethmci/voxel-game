@@ -33,11 +33,14 @@ averaging to stone grey:
 
 Chunks never loaded at Lod0 are sampled straight from the heightmap: one
 `surface_height` eval per macro-column center; a macro-cell is solid when the
-surface reaches its **bottom edge** (a center test punches fully-air columns
-— black holes — through valleys whose surface sits in a cell's lower half).
-The topmost solid cell of the column is the surface → `GRASS` + full skylight
-(matching the Lod0 crust); air cells carry `FULL_SKY` so corner-light
-averaging is correct.
+surface reaches its **vertical center** (the bottom cell of every column is
+always solid, so valleys never punch fully-air columns — the old bottom-edge
+test avoided holes but biased every ring's surface upward by up to its step,
+and since coarser rings bias more, they poked above the finer ring along the
+whole boundary as pale fogged slivers). The topmost solid cell of the column
+(surface reaches its center but not the next cell's) is the surface → `GRASS`
++ full skylight (matching the Lod0 crust); the cell below it is `DIRT`, deeper
+is `STONE`; air cells carry `FULL_SKY` so corner-light averaging is correct.
 
 ### `ChunkOverrideMap`
 

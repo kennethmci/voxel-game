@@ -33,10 +33,11 @@ and never touches `VoxelWorld`.
 For LOD rings, chunks never loaded at Lod0 are sampled straight from the
 heightmap at macro resolution (`lod.md`): one `surface_height` eval per
 macro-column center; a macro-cell is solid when the surface reaches its
-vertical center. The topmost solid cell of the column (top edge still
-reaches the surface) is `GRASS` with full skylight — the Lod0 crust survives
-at every level — deeper cells are `DIRT`/`STONE` and dark, air cells carry
-`FULL_SKY`. `sample_terrain_lod(coord, level, seed)` is the free-function
+vertical center (the bottom cell is always solid). The topmost solid cell of
+the column (surface reaches its center but not the next cell's) is `GRASS`
+with full skylight — the Lod0 crust survives at every level — the cell below
+is `DIRT`, deeper cells are `STONE` and dark, air cells carry `FULL_SKY`.
+`sample_terrain_lod(coord, level, seed)` is the free-function
 entry point.
 
 The client streams these via `Chunk::with_cells` + `VoxelWorld::insert_chunk`

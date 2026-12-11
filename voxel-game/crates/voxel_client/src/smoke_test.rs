@@ -202,7 +202,7 @@ fn setup_lod_scene(mut commands: Commands) {
     // cracks, and shading artifacts are impossible to hide.
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(-60.0, 100.0, -60.0).looking_at(Vec3::new(100.0, 55.0, 100.0), Vec3::Y),
+        Transform::from_xyz(-40.0, 150.0, -40.0).looking_at(Vec3::new(120.0, 75.0, 120.0), Vec3::Y),
     ));
     commands.spawn((
         DirectionalLight {
