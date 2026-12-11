@@ -110,14 +110,18 @@ impl TerrainConfig {
                             light: crate::chunk::LightLevel::FULL_SKY.0,
                         }
                     } else {
-                        let block_id = if center >= h {
+                        // Solid. The cell whose top edge still reaches the
+                        // surface (air above it) is the column's surface:
+                        // grass + full sky, exactly like the Lod0 crust.
+                        let surface = center + s > h;
+                        let block_id = if surface {
                             GRASS
                         } else if h - center < 3 {
                             DIRT
                         } else {
                             STONE
                         };
-                        let sky = if center >= h { MAX_LIGHT } else { 0 };
+                        let sky = if surface { MAX_LIGHT } else { 0 };
                         LodCell {
                             block_id,
                             light: crate::chunk::LightLevel::ZERO.with_skylight(sky).0,
@@ -215,10 +219,13 @@ mod tests {
                         assert!(!cell.is_air(), "({gx},{gy},{gz}) below surface must be solid");
                     }
                 }
-                // The surface macro-cell is grass and sky-lit.
-                let gy = h.div_euclid(s);
-                let cell = a.get(IVec3::new(gx, gy, gz));
-                if h >= gy * s + s / 2 {
+                // The topmost solid macro-cell of the column is the surface:
+                // grass crust, fully sky-lit.
+                let top = (0..a.dim as i32)
+                    .rev()
+                    .find(|&gy| !a.get(IVec3::new(gx, gy, gz)).is_air());
+                if let Some(gy) = top {
+                    let cell = a.get(IVec3::new(gx, gy, gz));
                     assert_eq!(cell.block_id, GRASS, "surface macro-cell keeps the grass crust");
                     assert_eq!(cell.skylight(), MAX_LIGHT);
                 }
