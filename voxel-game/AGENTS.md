@@ -39,9 +39,11 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
 | Cell packing, anchors, place/remove semantics | `voxel_core/{types,chunk,world}.rs` | `docs/world-model.md` |
 | Dual-channel lighting (skylight + blocklight BFS) | `voxel_core/lighting.rs` | `docs/lighting.md` |
 | Padded snapshot + greedy sub-face meshing, AO, UV rules | `voxel_core/mesher.rs` | `docs/mesher.md` |
+| LOD grids: surface-biased downsampling, coarse meshing + skirts | `voxel_core/lod.rs` | `docs/lod.md` |
 | DDA raycast + anchor resolution | `voxel_core/raycast.rs` | `docs/raycast.md` |
 | Procedural terrain (Perlin heightmap) | `voxel_core/terrain.rs` | `docs/terrain.md` |
 | Async mesh pipeline + terrain streaming | `voxel_client/world_sync.rs` | `docs/client-world-sync.md` |
+| LOD ring scheduler, atomic swaps, Lod0 unload, fog sync | `voxel_client/lod_manager.rs` | `docs/lod.md` |
 | Player controls, physics, interaction, break debris | `voxel_client/{player,debris}.rs` | `docs/player-controls.md` |
 | Custom light material, texture array, day-night cycle | `voxel_client/{material,textures}.rs` + `assets/shaders/voxel_light.wesl` | `docs/rendering-and-assets.md` |
 | Screenshot verification harness | `voxel_client/smoke_test.rs` | `docs/smoke-test.md` |
@@ -79,6 +81,13 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   `bevy_image`, `bevy_ui_render`, `bevy_gilrs`) — see
   `docs/bevy-020-gotchas.md` for why.
 - Smoke-test capture gate waits on wall-clock (5 s), not frames.
+- LOD: concentric rings Lod0–Lod3 (default radii 6/14/30/48 chunks,
+  Chebyshev). Coarse grids downsample with a surface-biased rule (topmost
+  solid layer's material wins → grass crust survives); `mesh_lod` scales
+  positions/UVs by `step`, adds border skirts + a `SEAM_NUDGE` on finer-
+  ring sides. The block material owns linear distance fog (`fog_start/
+  fog_end/fog_color`, no-op defaults) synced to the ring edge — the camera's
+  Bevy `DistanceFog` is gone. Gate: `--smoke-test-lod` → `smoke_test_lod.png`.
 - `AssetPlugin::file_path` is baked from `env!("CARGO_MANIFEST_DIR")` in
   `main.rs` — do NOT remove it. Without it, launching `./target/debug/
   voxel_client` directly can't find `assets/shaders/voxel_light.wesl`, and
@@ -98,5 +107,8 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   (`incremental_light_matches_a_full_relight`), and `smoke_test.png` must
   show AO seams at geometry contacts, a face-shade gradient, and a glowing
   lantern.
+- Phase 7 (LOD): `cargo run -p voxel_client -- --smoke-test-lod` →
+  `smoke_test_lod.png` must show unbroken terrain rolling through the rings
+  into a fog-faded horizon (inspect the PNG; see `docs/smoke-test.md`).
 
 All phases complete; all gates green as of 2026-12-11.

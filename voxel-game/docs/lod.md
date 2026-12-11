@@ -1,0 +1,111 @@
+# Level of Detail (`voxel_core::lod` + `voxel_client::lod_manager`)
+
+Concentric LOD rings around the player: full-detail Lod0 near the streaming
+center, three coarser rings out to `lod3_radius` chunks, and distance fog
+hiding the outer edge. Core data + meshing live in `voxel_core` (pure, unit
+tested); scheduling and swapping live in `voxel_client`.
+
+## Core: `voxel_core::lod`
+
+- `LodLevel` — `Lod0..Lod3`; `step()` = macro-cell edge in base units
+  (1/2/4/8), `grid_dim()` = `CHUNK_SIZE / step` (32/16/8/4). A `LodN` chunk
+  covers the same 32³ world volume as a full-detail chunk.
+- `LodCell` — `block_id` + one packed light byte (same nibble packing as
+  `LightLevel`), so coarse geometry keeps both light channels.
+- `LodChunk` — flat `dim³` macro-cell grid (`x + y·dim + z·dim²`).
+
+### Downsampling (`LodChunk::from_chunk` / `downsample`)
+
+Surface-biased dominant material, so distant hills stay green instead of
+averaging to stone grey:
+
+- A macro-cell is **solid** when its `S³` source sub-volume is ≥
+  `SURFACE_SOLID_PERCENT` (25%) non-air **or** its top source layer contains
+  any solid (keeps 1-unit crusts continuous).
+- A solid macro-cell takes the most frequent `block_id` in the **topmost solid
+  layer** of the sub-volume → the grass crust wins over the stone beneath.
+- Light: skylight = max over air cells (fallback: max over all cells when
+  fully solid, so deep cells stay dark); blocklight = max over all cells
+  (lantern glow survives).
+- Downsampling chains: Lod0→Lod1→Lod2 == Lod0→Lod2 (tested).
+
+### Direct coarse sampling (`TerrainConfig::generate_lod_chunk`)
+
+Chunks never loaded at Lod0 are sampled straight from the heightmap: one
+`surface_height` eval per macro-column center; a macro-cell is solid when the
+surface reaches its center. The topmost solid cell of the column is the
+surface → `GRASS` + full skylight (matching the Lod0 crust); air cells carry
+`FULL_SKY` so corner-light averaging is correct.
+
+### `ChunkOverrideMap`
+
+Player-modified chunks outlive their Lod0 memory as cached coarse grids:
+`insert(coord, LodChunk)` stores one level and invalidates stale coarser
+derivations; `cached(coord, level)` returns the exact level or derives it by
+downsampling a finer cached one (and memoizes). The client consults this
+before regenerating procedurally, so built megastructures stay visible.
+
+## Core: LOD meshing (`voxel_core::mesher`)
+
+- `LightGrid` — trait abstracting "grid of cells + light" over `PaddedChunk`
+  and `PaddedLodGrid`, so `corner_light`/AO/smooth-light code is shared.
+- `PaddedLodGrid::from_chunk(&LodChunk, [Option<&LodChunk>; 4])` — padded
+  `(dim+2)³` snapshot with horizontal halos from same-level neighbors in
+  `LOD_SIDES` order (`+X, −X, +Z, −Z`). Shared boundary faces cull exactly
+  when the halo is present; missing neighbors read as air.
+- `mesh_lod(&PaddedLodGrid, &LodMeshOptions { scale, skirts })` — the same
+  greedy cover as `mesh_padded` at unit scale, then positions and UVs are
+  multiplied by `scale = level.step()`, so a coarse quad tiles the texture
+  like its full-detail equivalent (UV phase is irrelevant under `Repeat`).
+  Greedy merging works on `(block_id, light)` equality — flat coarse terrain
+  collapses to one quad per macro-face.
+- **Border skirts** (`skirts: [bool; 4]`, `LOD_SIDES` order): sides facing a
+  finer ring extrude a downward quad (hangs `SKIRT_DROP = 0.5·scale` below
+  the bottommost exposed cell of each boundary column) to seal T-junction
+  cracks where the finer surface is lower.
+- **Seam nudge**: boundary faces on skirted sides are pushed `SEAM_NUDGE =
+  0.05` outward so the coarse face wins the depth test against coplanar
+  finer-ring faces instead of z-fighting.
+
+## Client: `voxel_client::lod_manager`
+
+`LodWorldManager` (Resource, installed by `lod_manager::build(app, config,
+terrain)`) converges the rendered set onto the ring plan around
+`StreamingCenter` every frame:
+
+| system | job |
+|---|---|
+| `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue level changes/new coarse builds closest-first, ≤ 16 concurrent tasks |
+| `receive_lod_meshes` | drain finished `(coord, level, LodChunk, ChunkMesh)`; one entity per coord, `Mesh3d` handle swapped in place (never a hole between levels) |
+| `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
+| `sync_lod_fog` | push `fog_start = 0.55·edge`, `fog_end = 0.98·edge` (`edge = lod3_radius·32`), `fog_color = SKY_COLOR` into the block material |
+
+`LodConfig` defaults: radii 6 / 14 / 30 / 48 chunks (Chebyshev distance);
+`level_at(d)` maps distance → target level, `None` beyond the outer ring.
+
+Source priority per coarse build: `ChunkOverrideMap` (player edits) → live
+modified Lod0 chunk (downsampled while still loaded; a Lod1 copy is cached
+for the future) → `generate_lod_chunk` (procedural). Same-level neighbors
+already in the cache supply meshing halos; skirt flags mark sides whose
+neighbor ring is finer.
+
+System order: the chain runs `.after(world_sync::receive_meshes)` so coarse
+retirements observe this frame's Lod0 mesh arrivals (same-frame swap).
+
+## Fog
+
+The block material owns a linear distance fog (uniforms `fog_start`,
+`fog_end`, `fog_color`, binding 0; blended in `voxel_light.wesl` against
+`view.world_position`). Defaults `1e9 / 1e9+1 / white` make it a no-op, so
+the diorama smoke test is unaffected. The camera's Bevy `DistanceFog` was
+removed — the material fog replaces it and covers coarse and fine geometry
+identically.
+
+## Verification
+
+- `cargo test -p voxel_core` — downsampling surface bias, chain equality,
+  solid threshold + top-layer rule, light aggregation, override map,
+  `mesh_lod` scale/UV/skirt/merge/halo gates.
+- `cargo run -p voxel_client -- --smoke-test-lod` → `smoke_test_lod.png`:
+  terrain must roll unbroken through Lod0→Lod3 into a fog-faded horizon, no
+  magenta, no cracks at ring boundaries (see `smoke-test.md`).

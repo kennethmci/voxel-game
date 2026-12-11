@@ -5,6 +5,9 @@
 meshing/rendering change — and the PNG must be *visually inspected*, not
 just produced.
 
+`cargo run -p voxel_client -- --smoke-test-lod` is the LOD counterpart: it
+must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
+
 ## Fixed scene (deterministic, no terrain)
 
 - Floor: 3×1×3 chunks (coords 0..2, y=0), solid y 0..2 dirt + y=3 grass.
@@ -21,7 +24,7 @@ just produced.
 - Camera: `(13, 11, 13)` looking at `(6, 5.5, 6)`; sun 10k lux; ambient 350
   (those drive only the `StandardMaterial` props — the terrain is lit by the
   vertex channels).
-- `world_sync::build(app, diorama, None)` — no terrain streaming.
+- `world_sync::build(app, diorama, None, 4)` — no terrain streaming.
 
 ## Capture flow
 
@@ -51,6 +54,30 @@ just produced.
   on the wood below it.
 - **Exposure**: if the scene looks flat and washed out, the sun is too strong
   and the tonemapper is eating the gradients (see rendering-and-assets.md).
+
+## LOD harness (`--smoke-test-lod` → `smoke_test_lod.png`)
+
+`build_lod(app, seed)` exercises the ring pipeline end to end (`lod.md`):
+
+- Terrain streams at Lod0 radius 6; `LodConfig { lod3_radius: 32, .. }`
+  fills Lod1–Lod3 out to 32 chunks (65² − 13² = 4056 coarse chunks converge
+  under the 16-task budget).
+- Fixed camera at `(-34, 44, -34)` looking at `(40, 30, 40)`: nearly level,
+  so the frame shows near Lod0 detail, the ring steps, and the fogged
+  horizon band. `ClearColor` = sky, `DayNight::frozen(0.5)`.
+- Once the center chunk loads, a 1×1 / 2×2 / 4×4 diorama is placed on the
+  heightmap surface (each block sits on the highest column under its
+  footprint, so placement can't be obstructed).
+- Capture fires at wall-clock ≥ 6 s once every Lod0 chunk has a mesh AND
+  the coarse ring count has converged, with a 40 s fallback so the gate can
+  never hang.
+
+**Check in the PNG**: terrain unbroken to the horizon (no voids/cracks at
+ring boundaries), the far edge faded into the sky color by the material fog,
+grass crust intact at every level (distant hills green, not stone-grey or
+dirt-brown), no magenta, diorama blocks correctly scaled and flush with the
+ground. Small step-walls at ring boundaries are expected (height
+quantization) — they should be shaded side faces, not holes.
 
 ## Failure triage
 

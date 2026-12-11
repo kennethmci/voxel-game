@@ -86,9 +86,11 @@ impl TerrainConfig {
     /// when the surface reaches the macro-cell's vertical center.
     ///
     /// Approximate column skylight is baked in while generating: air macro-
-    /// cells and macro-cells whose center sits at or above the surface carry
-    /// full skylight, deeper cells go dark — enough for distant valleys and
-    /// cliff tops to shade correctly once meshed.
+    /// cells and the topmost solid macro-cell of each column (the one whose
+    /// top edge still reaches the surface) carry full skylight and the grass
+    /// crust — exactly like the Lod0 surface — while deeper cells go dark.
+    /// Enough for distant valleys and cliff tops to shade correctly once
+    /// meshed.
     pub fn generate_lod_chunk(&self, coord: IVec3, level: LodLevel) -> LodChunk {
         let origin = coord * CHUNK_SIZE as i32;
         let s = level.step() as i32;

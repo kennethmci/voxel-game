@@ -28,6 +28,17 @@ and never touches `VoxelWorld`.
 - Material ID constants `STONE/DIRT/GRASS` match the client palette
   (`textures::block_color`).
 
+### Coarse sampling (`generate_lod_chunk` / `sample_terrain_lod`)
+
+For LOD rings, chunks never loaded at Lod0 are sampled straight from the
+heightmap at macro resolution (`lod.md`): one `surface_height` eval per
+macro-column center; a macro-cell is solid when the surface reaches its
+vertical center. The topmost solid cell of the column (top edge still
+reaches the surface) is `GRASS` with full skylight — the Lod0 crust survives
+at every level — deeper cells are `DIRT`/`STONE` and dark, air cells carry
+`FULL_SKY`. `sample_terrain_lod(coord, level, seed)` is the free-function
+entry point.
+
 The client streams these via `Chunk::with_cells` + `VoxelWorld::insert_chunk`
 (see `client-world-sync.md`). `--seed N` on the CLI feeds `TerrainConfig.seed`.
 
@@ -40,3 +51,7 @@ chunk rates; cache a `Perlin` in the config if generation ever hot-paths.
 - Every column solid up to `surface_height`, grass exactly at the surface,
   air above (checked over a whole chunk).
 - Clamp bounds hold over a 64×64 scan.
+- LOD: coarse grid agrees with the Lod0 heightmap per macro-column (solid
+  below the surface center, air above), the topmost solid macro-cell keeps
+  the grass crust + full skylight, and `sample_terrain_lod` matches
+  `generate_lod_chunk` for the same seed.

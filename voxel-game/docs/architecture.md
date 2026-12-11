@@ -17,13 +17,15 @@ voxel-game/
 │   │       ├── world.rs        # chunk map, cross-chunk place/remove, dirty flags
 │   │       ├── lighting.rs     # dual-channel skylight/blocklight BFS + relight
 │   │       ├── mesher.rs       # padded snapshot + greedy sub-face meshing, AO
+│   │       ├── lod.rs          # LodLevel/LodChunk downsampling + override map
 │   │       ├── raycast.rs      # DDA raycast + anchor resolution
 │   │       └── terrain.rs      # deterministic Perlin heightmap generation
 │   └── voxel_client/           # Bevy presentation layer
 │       ├── assets/shaders/voxel_light.wesl  # custom vertex/fragment shader
 │       └── src/
-│           ├── main.rs         # CLI (--smoke-test, --seed N) + app assembly
+│           ├── main.rs         # CLI (--smoke-test, --smoke-test-lod, --seed N)
 │           ├── world_sync.rs   # async mesh pipeline + terrain streaming
+│           ├── lod_manager.rs  # concentric LOD ring scheduler + fog sync
 │           ├── material.rs     # VoxelLightMaterial + day-night cycle
 │           ├── player.rs       # first-person controller + interaction
 │           ├── textures.rs     # block texture array + color palette
@@ -53,10 +55,15 @@ voxel-game/
                                               │ mpsc channel
                                               ▼
  receive_meshes: to_bevy_mesh + spawn/replace Mesh3d on chunk entities
+ lod_manager: plan_lod_transitions (ring plan, ≤16 coarse meshing tasks on
+              the compute pool: override > live chunk > procedural) ──mpsc──►
+              receive_lod_meshes (atomic Mesh3d swap per coarse coord) →
+              unload_far_lod0 (release 32³ memory once coarse is on screen)
                                               │
                                               ▼
  VoxelLightMaterial: albedo × (sun·skylight + torch·blocklight) × face_shade
-                     + min_ambient, sampled from the block texture array
+                     + min_ambient, distance-fogged toward the sky color,
+                     sampled from the block texture array
 ```
 
 The world lives in `Arc<Mutex<VoxelWorld>>` (`SharedWorld`). Locks are held
@@ -74,7 +81,9 @@ into per-vertex values. The client only tints them with the day-night colors.
    selection_gizmo → block_interaction
 2. `world_sync`: stream_terrain → receive_terrain → queue_dirty_chunks →
    receive_meshes
-3. `material`: advance_day_night → sync_day_night
+3. `lod_manager` (after `receive_meshes`): plan_lod_transitions →
+   receive_lod_meshes → unload_far_lod0 → sync_lod_fog
+4. `material`: advance_day_night → sync_day_night
 
 ## Detailed docs
 
@@ -83,6 +92,7 @@ into per-vertex values. The client only tints them with the day-night colors.
 - `mesher.md` — padded snapshots, culling, greedy merge, AO, UV rules
 - `raycast.md` — DDA + anchor math
 - `terrain.md` — heightmap generation
+- `lod.md` — LOD rings: downsampling, coarse meshing, ring scheduler, fog
 - `client-world-sync.md` — resources, channels, mesh pipeline
 - `player-controls.md` — bindings, physics, interaction
 - `rendering-and-assets.md` — texture array, custom material, day-night

@@ -58,6 +58,7 @@ and rebuild with the env var.
 
 ```
 cargo run -p voxel_client -- --smoke-test        # screenshot gate, exit 0
+cargo run -p voxel_client -- --smoke-test-lod    # LOD ring gate, exit 0
 cargo run -p voxel_client -- --seed 1234         # interactive, seeded terrain
 ```
 
@@ -67,6 +68,7 @@ cargo run -p voxel_client -- --seed 1234         # interactive, seeded terrain
 cargo test -p voxel_core          # ms, no GPU
 cargo check --workspace           # must stay warning-free
 cargo run -p voxel_client -- --smoke-test   # then INSPECT smoke_test.png
+cargo run -p voxel_client -- --smoke-test-lod   # then INSPECT smoke_test_lod.png
 ```
 
 ## Display

@@ -97,6 +97,32 @@ entity at `coord * 32`, maps `block_id` → texture-array layer, and uses
 `mesh_chunk(world, coord)` = snapshot + mesh convenience (used by tests and
 the smoke harness).
 
+## LOD pass: `mesh_lod` (coarse macro-grids)
+
+Distant chunks are meshed from `LodChunk` macro-grids (`voxel_core::lod`)
+with the same greedy cover, at `scale = level.step()`:
+
+- `LightGrid` is a small trait (`get_cell` / `get_light` at padded coords)
+  implemented by both `PaddedChunk` and `PaddedLodGrid`, so `corner_light`,
+  AO and smooth light are shared verbatim.
+- `PaddedLodGrid::from_chunk(&LodChunk, [Option<&LodChunk>; 4])` builds a
+  `(dim+2)³` snapshot with horizontal halos from same-level neighbors in
+  `LOD_SIDES` order (`+X, −X, +Z, −Z`); missing neighbors read as air. The
+  halo culls faces shared between same-level ring neighbors exactly (no
+  coplanar z-fighting inside a ring).
+- `mesh_lod(&grid, &LodMeshOptions { scale, skirts })` merges on
+  `(block_id, light)` equality and multiplies positions and UVs by `scale`,
+  so a coarse quad tiles the texture like its full-detail equivalent and flat
+  coarse terrain collapses to one quad per macro-face.
+- **Border skirts**: for each side flagged in `skirts` (facing a finer ring),
+  the bottommost exposed cell of a boundary column (air outward AND air
+  below, or `y == 0`) extrudes a downward quad hanging `SKIRT_DROP · scale`
+  below its bottom edge — sealing T-junction cracks where the finer surface
+  sits lower.
+- **Seam nudge**: boundary faces on skirted sides are offset outward by
+  `SEAM_NUDGE` (0.05) so the coarse face wins depth against coplanar
+  finer-ring faces instead of z-fighting.
+
 ## Test map
 
 - Culling gates: S2-against-S4 and 4×S1-against-S4 expose 12 sub-faces
@@ -115,3 +141,10 @@ the smoke harness).
   sealed lantern box lights only channel G; both triangulation diagonals
   occur once AO varies.
 - Winding: every triangle's geometric normal matches its vertex normal.
+- LOD gates: a lone macro-cell yields 6 scaled quads with UVs spanning
+  `0..scale`; greedy merge collapses an 8×8×4 solid box to 6 macro-face
+  quads; a skirted boundary column emits a skirt quad hanging `0.5·scale`
+  below the run's bottom edge (only the bottommost exposed cell, so runs
+  don't stack coplanar skirts); skirted boundary faces land on plane
+  `32 + SEAM_NUDGE`; a same-level halo neighbor culls the shared boundary
+  face that the bare grid draws.

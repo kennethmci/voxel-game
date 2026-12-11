@@ -47,7 +47,7 @@ Material bind group (group 3):
 
 | binding | kind | contents |
 |---|---|---|
-| 0 | uniform | `sun_color`, `torch_color`, `min_ambient` — all three Rust fields are `#[uniform(0)]` so the derive merges them into ONE buffer; the WGSL member names must match the Rust field names |
+| 0 | uniform | `sun_color`, `torch_color`, `min_ambient`, `fog_start`, `fog_end`, `fog_color` — all six Rust fields are `#[uniform(0)]` so the derive merges them into ONE buffer; the WGSL member names must match the Rust field names |
 | 3 | texture | `#[texture(3, dimension = "2d_array")]` block array |
 | 4 | sampler | nearest + repeat |
 
@@ -69,12 +69,16 @@ Shading model (fragment):
 albedo = textureSample(array, sampler, uv, i32(block + 0.5))
 direct = sun_color.rgb * light.r + torch_color.rgb * light.g
 color  = albedo.rgb * (direct * light.b + min_ambient)
+color  = mix(color, fog_color, saturate((dist - fog_start) / (fog_end - fog_start)))
 ```
 
 `light.b` (the face shade) dims the direct term only; `min_ambient` is the
-floor that keeps unlit geometry from going pure black. Optional fog and
-tonemapping are applied under `@if(DISTANCE_FOG)` / `@if(TONEMAP_IN_SHADER)`,
-whose defines the mesh pipeline already pushes.
+floor that keeps unlit geometry from going pure black. The material's own
+linear distance fog blends fragments toward `fog_color` by camera distance
+(`view.world_position`); defaults `fog_start = 1e9, fog_end = 1e9+1` make it
+a no-op, and the LOD manager pushes real values (see `lod.md`). Optional
+Bevy fog and tonemapping are applied under `@if(DISTANCE_FOG)` /
+`@if(TONEMAP_IN_SHADER)`, whose defines the mesh pipeline already pushes.
 
 ## Day-night cycle (`material::DayNight`)
 
@@ -104,14 +108,16 @@ drives the directional light's color and illuminance.
 ## Sky & fog (interactive mode only)
 
 - `ClearColor` = `player::SKY_COLOR` (light blue `srgb(0.56, 0.79, 0.95)`).
-- `DistanceFog` on the player camera (0.20: component on the camera entity,
-  `bevy::pbr::{DistanceFog, FogFalloff}`), same color as the sky,
-  `FogFalloff::Linear { start: 64, end: 120 }` — terrain streams at radius
-  4 chunks (128 cells), so fog completes just before the void edge and the
-  horizon reads as continuous sky. The custom shader honors it via
-  `apply_fog(view_bindings::fog, …)` under `DISTANCE_FOG`.
+- Fog is owned by the **block material**, not the camera: `sync_lod_fog`
+  pushes `fog_start/fog_end/fog_color` sized to the outer LOD ring
+  (`lod.md`), so coarse and fine geometry fade identically into the sky
+  color and the ring edge disappears at the horizon. Bevy's `DistanceFog`
+  component was removed — the custom shader only honored it for voxel
+  geometry anyway, and one fog source (the material) can't disagree with
+  itself.
 - The smoke test deliberately has neither (dark background keeps geometry/
-  tiling verification unambiguous).
+  tiling verification unambiguous); the LOD smoke test sets `ClearColor`
+  and lets the material fog run.
 
 ## Camera
 
