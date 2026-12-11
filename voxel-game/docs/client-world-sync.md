@@ -1,0 +1,69 @@
+# Client World Sync (`voxel_client::world_sync`)
+
+Bridges the shared `VoxelWorld` to Bevy entities: async meshing pipeline +
+optional terrain streaming. Installed via `build(app, world, terrain)`
+(`terrain: Option<TerrainConfig>` — `None` for the smoke test). `build` also
+calls `material::build(app)`, so the voxel light material and the day-night
+cycle are registered by whoever owns the world.
+
+## Resources
+
+| resource | contents |
+|---|---|
+| `SharedWorld` | `Arc<Mutex<VoxelWorld>>` — the one world handle everyone shares |
+| `MeshChannel` | `mpsc` of `(IVec3, ChunkMesh)`; receiver is `Mutex`-wrapped (Resource needs Sync) |
+| `ChunkEntities` | `HashMap<IVec3, Entity>` — one mesh entity per chunk, updated in place |
+| `BlockAssets` | the shared `Handle<VoxelLightMaterial>` (see rendering-and-assets.md) |
+| `StreamingCenter` | chunk coord terrain streaming orbits (player system writes it) |
+| `TerrainStream` | config + radius 4 + `generated: HashSet` + `mpsc` of `(IVec3, Vec<CellData>)` |
+
+## System order (Update, chained)
+
+`stream_terrain → receive_terrain → queue_dirty_chunks → receive_meshes`
+
+### Mesh pipeline
+
+1. **`queue_dirty_chunks`** — under the world lock: for each
+   `dirty_chunk_coords()`, snapshot `PaddedChunk::from_world`,
+   `clear_dirty` (dirty clears at *snapshot* time; later edits re-dirty),
+   clone the channel tx, spawn `mesh_padded` on `AsyncComputeTaskPool`
+   (pure — no locks in the task), `.detach()`.
+2. **`receive_meshes`** — drain the channel with `try_recv`; `to_bevy_mesh`
+   into `Assets<Mesh>`; spawn a chunk entity (`Mesh3d` + `MeshMaterial3d` +
+   `Transform` at `coord * 32`) on first sight, else `insert(Mesh3d)` to
+   swap the handle on the existing entity.
+
+### Terrain streaming (only when `terrain` is Some)
+
+1. **`stream_terrain`** — for each unloaded, not-yet-requested chunk within
+   radius 4 of `StreamingCenter`: mark requested, clone config+tx, generate
+   `generate_chunk_cells` on the compute pool, send back.
+2. **`receive_terrain`** — drain and `world.insert_chunk(Chunk::with_cells(..))`;
+   `insert_chunk` relights the new chunk against its loaded neighbors and marks
+   everything dirty, so the mesh pipeline picks it up the same frame.
+
+There is no unloading/stream-out yet — chunks persist once generated.
+
+## `to_bevy_mesh(&ChunkMesh) -> Mesh`
+
+`Mesh::new(PrimitiveTopology::TriangleList, default())` + four attributes,
+exactly the ones `VoxelLightMaterial::specialize` declares:
+
+| attribute | format | source |
+|---|---|---|
+| `ATTRIBUTE_POSITION` | Float32x3 | `v.position` (local chunk space) |
+| `ATTRIBUTE_COLOR` | Float32x4 | `v.color` — **light**, not material: r skylight, g blocklight, b face shade, a = 1 |
+| `ATTRIBUTE_UV_0` | Float32x2 | `v.uv` |
+| `material::ATTRIBUTE_BLOCK` | Float32 | `textures::block_layer(v.block_id)` as a float texture-array layer index |
+
+Normals are deliberately **not** inserted: the material is unlit, and
+`specialize` only requests the four attributes above, so any extra attribute
+on the mesh would just cost memory. Indices via
+`insert_indices(Indices::U32(..))`.
+
+## Threading invariants
+
+- Never hold the world `MutexGuard` across an `.await` or into a task.
+- Tasks receive owned data (`Arc<PaddedChunk>`, `Vec<CellData>`) and return
+  over mpsc; main thread applies results under a short lock.
+- `std::sync::mpsc::Receiver` isn't Sync → `Mutex` wrapper in the resources.

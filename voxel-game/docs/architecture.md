@@ -1,0 +1,91 @@
+# Architecture Overview
+
+Multi-scale voxel engine: power-of-two block sizes (1/2/4) on a shared 1×1×1
+grid, split into a Bevy-free simulation core and a Bevy 0.20 client.
+
+## Workspace layout
+
+```
+voxel-game/
+├── Cargo.toml                  # workspace: members + [workspace.dependencies] + lints
+├── .cargo/config.toml          # clang + mold linker (see build-and-toolchain.md)
+├── crates/
+│   ├── voxel_core/             # pure simulation — NEVER depends on bevy
+│   │   └── src/
+│   │       ├── types.rs        # BlockSize, CellData, FaceDir, chunk constants
+│   │       ├── chunk.rs        # 32³ flat cell storage + packed light bytes
+│   │       ├── world.rs        # chunk map, cross-chunk place/remove, dirty flags
+│   │       ├── lighting.rs     # dual-channel skylight/blocklight BFS + relight
+│   │       ├── mesher.rs       # padded snapshot + greedy sub-face meshing, AO
+│   │       ├── raycast.rs      # DDA raycast + anchor resolution
+│   │       └── terrain.rs      # deterministic Perlin heightmap generation
+│   └── voxel_client/           # Bevy presentation layer
+│       ├── assets/shaders/voxel_light.wesl  # custom vertex/fragment shader
+│       └── src/
+│           ├── main.rs         # CLI (--smoke-test, --seed N) + app assembly
+│           ├── world_sync.rs   # async mesh pipeline + terrain streaming
+│           ├── material.rs     # VoxelLightMaterial + day-night cycle
+│           ├── player.rs       # first-person controller + interaction
+│           ├── textures.rs     # block texture array + color palette
+│           └── smoke_test.rs   # deterministic screenshot harness
+└── docs/                       # this folder
+```
+
+## Dependency rules
+
+- `voxel_client` → `voxel_core` (one direction only).
+- `voxel_core` deps: `glam` and `noise` only. No Bevy, ever. This keeps
+  `cargo test -p voxel_core` at ~10 ms with no window/GPU context.
+- `glam` is pinned at workspace level (0.33) to match Bevy 0.20's glam —
+  two glam versions in one build break type compat.
+
+## Data flow (interactive mode)
+
+```
+ player input ──► player.rs systems ──► VoxelWorld mutations (via SharedWorld lock)
+│                                  │ marks chunks dirty AND relights the
+│                                  │ chunks whose light changed
+ terrain: StreamingCenter ──► stream_terrain ──┤ (AsyncComputeTaskPool generates cells)
+                                              ▼
+ queue_dirty_chunks: snapshot dirty chunks into PaddedChunk (cells + light,
+                     under lock), spawn mesh_padded on AsyncComputeTaskPool
+                     (no locks) — bakes smooth light + AO into vertex colors
+                                              │ mpsc channel
+                                              ▼
+ receive_meshes: to_bevy_mesh + spawn/replace Mesh3d on chunk entities
+                                              │
+                                              ▼
+ VoxelLightMaterial: albedo × (sun·skylight + torch·blocklight) × face_shade
+                     + min_ambient, sampled from the block texture array
+```
+
+The world lives in `Arc<Mutex<VoxelWorld>>` (`SharedWorld`). Locks are held
+only for short main-thread phases (snapshot, insert); all heavy work (meshing,
+terrain gen) runs on the compute pool over pure data snapshots
+(`PaddedChunk`, `Vec<CellData>`) and returns results via `std::sync::mpsc`.
+
+Lighting is computed in the core, never in the shader: `lighting.rs` keeps two
+4-bit channels per cell current on every edit, and the mesher converts them
+into per-vertex values. The client only tints them with the day-night colors.
+
+## System order (Update, per chain)
+
+1. `player`: mouse_look → apply_movement → update_streaming_center →
+   selection_gizmo → block_interaction
+2. `world_sync`: stream_terrain → receive_terrain → queue_dirty_chunks →
+   receive_meshes
+3. `material`: advance_day_night → sync_day_night
+
+## Detailed docs
+
+- `world-model.md` — cell packing, anchors, placement/removal semantics
+- `lighting.md` — dual-channel propagation, incremental relight, dirty lists
+- `mesher.md` — padded snapshots, culling, greedy merge, AO, UV rules
+- `raycast.md` — DDA + anchor math
+- `terrain.md` — heightmap generation
+- `client-world-sync.md` — resources, channels, mesh pipeline
+- `player-controls.md` — bindings, physics, interaction
+- `rendering-and-assets.md` — texture array, custom material, day-night
+- `smoke-test.md` — the screenshot verification harness
+- `bevy-020-gotchas.md` — API landmines hit the hard way
+- `build-and-toolchain.md` — linker, profiles, feature flags

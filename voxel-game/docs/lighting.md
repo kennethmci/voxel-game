@@ -1,0 +1,107 @@
+# Lighting (`voxel_core::lighting`)
+
+Two independent 4-bit light channels per cell, propagated with breadth-first
+flood fills, updated incrementally on every block edit. Pure Rust, no Bevy.
+
+## Storage
+
+Each chunk carries `light: Box<[u8; CHUNK_VOLUME]>` parallel to its cells:
+upper nibble = **skylight**, lower nibble = **blocklight**. `MAX_LIGHT = 15`.
+`LightLevel(pub u8)` wraps the packed byte with `skylight()`, `blocklight()`,
+`with_skylight(v)`, `with_blocklight(v)`, `is_dark()`.
+
+Light lives in **air** cells. A solid cell stores only its own emission (and
+only for blocklight); everything else reads back as 0. Skylight is a property
+of the air column; blocklight is a property of the air around an emitter.
+
+`chunk::light_emission(block_id)` maps a material to its blocklight strength:
+`LANTERN (5) → 14`, `GLOWSTONE (6) → 15`, everything else 0.
+
+World-level accessors: `get_light(global) -> Option<LightLevel>`,
+`skylight_at`, `blocklight_at`, `set_light`, `set_skylight`, `set_blocklight`
+(the setters return `false` for unloaded chunks).
+
+## Channels
+
+`Channel::Skylight` / `Channel::Blocklight` select which nibble a pass reads
+and writes; the flood/darken machinery is shared.
+
+### Skylight
+
+1. `sky_tops` / `column_top` find, per `(x, z)` column, the highest solid
+   cell among loaded chunks.
+2. `scan_column` walks down from the top of the world and gives every air cell
+   above (and including the first unobstructed run) level 15 — straight-down
+   skylight does **not** decay. The scan stops at the first solid cell.
+3. `flood` then spreads those seeds sideways and upward with the usual −1 per
+   step, so light bends around corners and into caves.
+
+Light never enters an unloaded chunk, and never crosses one: a chunk that
+isn't loaded is a wall. `light_does_not_leak_through_unloaded_chunks` guards it.
+
+### Blocklight
+
+`emission_seeds` scans every loaded chunk for cells with
+`light_emission(block_id) > 0`, seeds them at that level, and floods with −1
+per step in all six directions.
+
+## Propagation primitives
+
+- `flood(world, channel, queue, touched)` — additive BFS. Each queued
+  `(pos, level)` tries to push `level − 1` into each air neighbor; a neighbor
+  only accepts a strictly higher value than it already holds (classic
+  Minecraft-style additive flood fill).
+- `darken(world, channel, seeds, touched)` — removal pass. Drains every seeded
+  cell to 0 and collects the still-lit cells on the boundary of the drained
+  region; those become the seeds for the re-flood.
+- `push_lit` / `push_current` seed a queue from known levels or by re-reading
+  the stored value (used when a pass may have drained the position in between).
+
+Every pass records the chunk coords it wrote into `touched`, and `finish`
+filters that to loaded chunks: that list is the caller's dirty list.
+
+## Entry points
+
+| call | what it does |
+|---|---|
+| `relight_all(world)` | zeroes every loaded chunk's light, re-runs both channels from scratch, returns the touched chunks. The sledgehammer; correct by construction. |
+| `relight_chunk(world, coord)` | lights one freshly inserted chunk and repairs the light across its borders (used by `insert_chunk`, i.e. terrain streaming). |
+| `on_place(world, anchor, size, block_id)` | incremental: column re-scan for the block's `(x,z)` footprint, darkness pass under the new occlusion, then re-flood from every still-lit neighbor. |
+| `on_remove(world, cells)` | incremental: darkness pass over the freed volume, then re-flood from the boundary. |
+
+`VoxelWorld` wires these in so callers cannot forget them:
+
+- `insert_chunk` → `relight_chunk`
+- `place_block` → `on_place`
+- `remove_block_at` → `on_remove`
+- `relight_all` / `relight_chunk` on the world additionally `mark_dirty` the
+  chunks whose light changed, so anything that writes cells directly
+  (`Chunk::fill_box`, terrain import) still remeshes after a manual relight.
+
+All four return the chunk coords whose light changed; the mutation methods
+merge that into their own dirty list, so a chunk that only got *darker* is
+remeshed exactly like one that got geometry.
+
+## Ordering rule for incremental edits
+
+In `on_remove` the darkness pass must run **before** the flood is seeded from
+the neighbors, and the flood must re-read their values (`push_current`) rather
+than capture them up front — a neighbor that looked lit may itself be drained
+by the darkness pass. Getting this backwards leaves stale light behind, which
+`incremental_light_matches_a_full_relight` catches immediately.
+
+## Test map
+
+- Skylight: full 15 above the first solid and 0 below it; idempotent relight;
+  no leak through unloaded chunks; a late-inserted chunk receives (and returns)
+  light across the seam and matches a full rebuild exactly.
+- Blocklight: −1 per step falloff, emission-radius cutoff, glowstone brighter
+  than a lantern, solid cells keep only their own emission.
+- Placement: capping a roof hole drains the room behind it; a roof shadows the
+  cell under it; an emitter dirties the chunks it lights; an S4 caps its whole
+  4×4 footprint and nothing beside it.
+- Removal: breaking a ceiling block drops light through the shaft (−1 per cell
+  of horizontal seep); breaking a lantern drains its glow and leaves the freed
+  cell open to the sky; opening a doorway relights a sealed room.
+- Equivalence: 40 randomized place/remove steps, each followed by a
+  full-rebuild comparison over every non-dark cell of every loaded chunk.

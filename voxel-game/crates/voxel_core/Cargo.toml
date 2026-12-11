@@ -1,0 +1,12 @@
+[package]
+name = "voxel_core"
+version = "0.1.0"
+edition = "2021"
+
+# NOTE: never add `bevy` here. See AGENTS.md.
+[dependencies]
+glam = { workspace = true }
+noise = { workspace = true }
+
+[lints]
+workspace = true

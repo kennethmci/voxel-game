@@ -1,0 +1,170 @@
+//! Procedural block textures + block color palette.
+//!
+//! The spec's atlas constraint (no packed 2D sprite sheet; UVs > 1.0 must
+//! wrap via `ImageAddressMode::Repeat` without bleeding) is satisfied with
+//! the spec's sanctioned alternative: a 16x16 **texture array** with one
+//! layer per `block_id`, tiled by the mesher's continuous UVs. Block identity
+//! therefore lives in a vertex attribute (the layer index) instead of in a
+//! color, which frees `ATTRIBUTE_COLOR` for the lighting channels.
+
+use bevy::{
+    image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
+    prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+};
+
+pub const TEXTURE_SIZE: u32 = 16;
+
+/// Layers in the block texture array: one per `block_id`, with `0` reserved
+/// for the magenta "unknown block" layer.
+pub const BLOCK_LAYERS: u32 = 8;
+
+/// Texture-array layer for a block id. Ids outside the palette fold back onto
+/// layer 0 (magenta) rather than sampling a neighbor's pixels.
+pub fn block_layer(id: u16) -> u32 {
+    let layer = u32::from(id);
+    if layer < BLOCK_LAYERS { layer } else { 0 }
+}
+
+/// Grayscale value for one texel: a subtle border plus deterministic speckle,
+/// so tile seams and UV tiling stay visible in screenshots.
+fn speckle(x: u32, y: u32) -> u8 {
+    let edge = x == 0 || y == 0 || x == TEXTURE_SIZE - 1 || y == TEXTURE_SIZE - 1;
+    if edge {
+        190
+    } else {
+        235 - ((x * 7 + y * 13) % 5) as u8 * 7
+    }
+}
+
+/// The block palette as a `BLOCK_LAYERS`-deep 16x16 texture array: layer `i`
+/// is the speckle pattern tinted by [`block_color(i)`]. Nearest filtering and
+/// Repeat addressing so `uv > 1.0` tiles without bleeding.
+pub fn block_texture_array() -> Image {
+    let mut data =
+        Vec::with_capacity((TEXTURE_SIZE * TEXTURE_SIZE * 4 * BLOCK_LAYERS) as usize);
+    for layer in 0..BLOCK_LAYERS {
+        let tint = block_color(layer as u16);
+        for y in 0..TEXTURE_SIZE {
+            for x in 0..TEXTURE_SIZE {
+                let v = speckle(x, y) as f32 / 255.0;
+                let px = [
+                    (tint[0] * v * 255.0) as u8,
+                    (tint[1] * v * 255.0) as u8,
+                    (tint[2] * v * 255.0) as u8,
+                    255,
+                ];
+                data.extend_from_slice(&px);
+            }
+        }
+    }
+    let mut image = Image::new_fill(
+        Extent3d {
+            width: TEXTURE_SIZE,
+            height: TEXTURE_SIZE,
+            depth_or_array_layers: BLOCK_LAYERS,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 255],
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    );
+    image.data = Some(data);
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..ImageSamplerDescriptor::nearest()
+    });
+    image
+}
+
+/// Palette color per block material ID (RGBA, linear-ish sRGB values). Also
+/// used for debris and particles, which have no texture layer of their own.
+pub fn block_color(id: u16) -> [f32; 4] {
+    let rgb: [f32; 3] = match id {
+        1 => [0.55, 0.55, 0.58], // stone
+        2 => [0.55, 0.38, 0.24], // dirt
+        3 => [0.36, 0.62, 0.28], // grass
+        4 => [0.72, 0.55, 0.34], // wood
+        5 => [1.00, 0.80, 0.40], // lantern (emissive)
+        6 => [1.00, 0.91, 0.58], // glowstone (emissive)
+        _ => [1.0, 0.0, 1.0],    // unknown: magenta
+    };
+    [rgb[0], rgb[1], rgb[2], 1.0]
+}
+
+/// Deterministic LCG so crack patterns are stable per stage (no rand dep).
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// 16×16 transparent RGBA texture with dark cracks radiating from the tile
+/// center; `stage` 0..=2 adds cracks/length. Used as an alpha-blend overlay
+/// on a block being mined (the "half-broken" look).
+pub fn crack_texture(stage: usize) -> Image {
+    let stage = stage.min(2);
+    let mut px = vec![[0u8; 4]; (TEXTURE_SIZE * TEXTURE_SIZE) as usize];
+    let mut rng = Lcg(0x51ED + stage as u64 * 0x9E37);
+    const DIRS: [(i32, i32); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+    let cracks = 3 + stage as usize;
+    let len = 4 + stage * 3;
+    let set = |px: &mut Vec<[u8; 4]>, x: i32, y: i32| {
+        if x >= 0 && y >= 0 && x < TEXTURE_SIZE as i32 && y < TEXTURE_SIZE as i32 {
+            px[(y * TEXTURE_SIZE as i32 + x) as usize] = [25, 25, 25, 235];
+        }
+    };
+    for _ in 0..cracks {
+        let (mut dx, mut dy) = DIRS[rng.below(8) as usize];
+        let mut x = 8 + dx;
+        let mut y = 8 + dy;
+        for _ in 0..len {
+            set(&mut px, x, y);
+            // Occasionally jitter the direction (keeps cracks jagged).
+            if rng.below(3) == 0 {
+                let (jx, jy) = DIRS[rng.below(8) as usize];
+                dx = (dx + jx).clamp(-1, 1);
+                dy = (dy + jy).clamp(-1, 1);
+                if dx == 0 && dy == 0 {
+                    dx = 1;
+                }
+            }
+            x += dx;
+            y += dy;
+        }
+        // A couple of speckles near the center for a shattered look.
+        set(&mut px, 8 + rng.below(5) as i32 - 2, 8 + rng.below(5) as i32 - 2);
+    }
+    let mut image = Image::new_fill(
+        Extent3d {
+            width: TEXTURE_SIZE,
+            height: TEXTURE_SIZE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 0],
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    );
+    image.data = Some(px.into_iter().flatten().collect());
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
+    image
+}

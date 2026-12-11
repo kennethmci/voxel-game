@@ -1,0 +1,74 @@
+# Smoke Test Harness (`voxel_client::smoke_test`)
+
+`cargo run -p voxel_client -- --smoke-test` must exit **0** after writing
+`smoke_test.png`. This is the rendering verification gate after any
+meshing/rendering change — and the PNG must be *visually inspected*, not
+just produced.
+
+## Fixed scene (deterministic, no terrain)
+
+- Floor: 3×1×3 chunks (coords 0..2, y=0), solid y 0..2 dirt + y=3 grass.
+- Pattern: stone S4 at (4,4,4); wood S2 at (8,4,4) flush on +X; wood S2 at
+  (8,6,6); four grass S1 at x=4..7, (x,4,8).
+- Lighting props (inside the fixed camera's view): a lantern S1 at (8,8,6)
+  sitting on the wood block, and a stone shelf at y=6, z=8, x=4..7
+  cantilevered off the big cube over the grass step.
+- `build_diorama()` ends with `world.relight_all()` — the floor is written
+  with `Chunk::fill_box`, which does not light anything, so this call is what
+  makes the whole scene lit. Dropping it renders the diorama pitch black.
+- `DayNight::frozen(0.5)` — clock stopped at local noon so the PNG is stable
+  and a fully lit top face lands at ~1.0 linear.
+- Camera: `(13, 11, 13)` looking at `(6, 5.5, 6)`; sun 10k lux; ambient 350
+  (those drive only the `StandardMaterial` props — the terrain is lit by the
+  vertex channels).
+- `world_sync::build(app, diorama, None)` — no terrain streaming.
+
+## Capture flow
+
+1. `capture_when_ready` (Update): fires when **wall-clock ≥ 5 s** AND
+   `ChunkEntities.map.len() >= 9`. Wall-clock, not frames: first-run RADV
+   shader compilation outlives dozens of frames and unprepared meshes are
+   silently skipped. Then spawns `Screenshot::primary_window()` with two
+   observers: `save_to_disk("smoke_test.png")` and `mark_saved`.
+2. `mark_saved` observes `ScreenshotCaptured` (0.20's event name — NOT
+   `ScreenshotSaved`) and flips `ScreenshotState.saved`.
+3. `exit_after_save` waits 2 more frames, then
+   `commands.write_message(AppExit::Success)` (0.20 events are *messages*)
+   → exit code 0.
+
+## What to check in the PNG
+
+- Stone 4×4 shows **4×4 texture tiling** on every face (merged single
+  quads — tiling proves the integer-shift UV merge is correct).
+- Wood 2×2s show 2×2 tiling, flush against the stone with no interior faces.
+- Grass row shows 1×1 tiles; floor tiles cleanly; no seams/holes/T-junctions.
+- No magenta (magenta = unknown block_id or a broken material path).
+- **Face shading**: top faces brightest, ±Z mid, ±X dimmer, undersides darkest
+  — the mesher's `face_shade` channel.
+- **AO**: the grass immediately touching the stone cube and the step is
+  visibly darker than open ground; zoom in, the seam is subtle.
+- **Blocklight**: the lantern reads as the brightest object with a warm pool
+  on the wood below it.
+- **Exposure**: if the scene looks flat and washed out, the sun is too strong
+  and the tonemapper is eating the gradients (see rendering-and-assets.md).
+
+## Failure triage
+
+| symptom | likely cause |
+|---|---|
+| exit 0 but no new PNG | wgpu validation error — grep the log for `ERROR`; the app quits via the render error handler and still exits 0 |
+| `Path not found: …/assets/shaders/…` | shader must live in `crates/voxel_client/assets/`, not the workspace root |
+| `Buffer structure size … greater than the given min_binding_size` | `#[uniform(n)]` fields split across binding indices (see gotchas) |
+| `Texture binding N expects dimension = D2` | missing `dimension = "2d_array"` on the texture attribute |
+| `Shader global ResourceBinding { group: 3, binding: N } is not available` | WGSL `@binding` index ≠ Rust `AsBindGroup` index |
+| empty window, no geometry at all | shader asset not found — Bevy resolved `assets/` from the launch dir; `file_path` is baked from `CARGO_MANIFEST_DIR`, see gotchas |
+| magenta everywhere | missing `tonemapping_luts` feature (see gotchas) |
+| magenta on some blocks | unknown `block_id` → palette fallback |
+| pitch-black terrain | world never relit (`relight_all` missing) or light channels are 0 |
+| flat, gradient-free terrain | sun_color too hot, or AO/light merge collapsed the gradients |
+| geometry missing but exit 0 | capture fired before pipelines prepared → raise the 5 s gate; check `RUST_LOG=warn` |
+| hang / no exit | screenshot observer never fired — check `ScreenshotCaptured` wiring |
+| exit ≠ 0 | build error or panic — run with `RUST_LOG=warn` |
+
+Run with logging: `RUST_LOG=warn ./target/debug/voxel_client --smoke-test`
+(requires the `bevy_log` feature; without it engine warnings are swallowed).

@@ -1,0 +1,12 @@
+[package]
+name = "voxel_client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+voxel_core = { path = "../voxel_core" }
+bevy = { workspace = true }
+glam = { workspace = true }
+
+[lints]
+workspace = true

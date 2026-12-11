@@ -1,0 +1,128 @@
+# Rendering & Assets (`voxel_client`: textures / material / day-night)
+
+## The atlas problem and the chosen solution
+
+The spec forbids a packed 2D sprite sheet (UV tiling would bleed across
+tiles) and requires `uv > 1.0` to wrap via `ImageAddressMode::Repeat`.
+Chosen spec-sanctioned alternative:
+
+> **A 16×16 texture ARRAY, one layer per `block_id`, tiled by the mesher's
+> continuous UVs, with the layer index carried in a custom vertex attribute.**
+
+Block identity therefore lives in geometry (the layer index), which frees
+`ATTRIBUTE_COLOR` for the two light channels + face shade the mesher bakes.
+The old "shared grayscale tile tinted per material by vertex color" scheme is
+gone; the mesher's color is now lighting, not material.
+
+## `textures.rs`
+
+- `block_texture_array() -> Image`: `BLOCK_LAYERS = 8` layers of 16×16, layer
+  `i` = the deterministic speckle pattern tinted by `block_color(i)`. Built
+  with `Image::new_fill(Extent3d { depth_or_array_layers: 8 }, D2, pixel,
+  Rgba8UnormSrgb, default())` then `image.data = Some(Vec<u8>)` (layer-major,
+  then row-major). Sampler: `ImageSamplerDescriptor::nearest()` with
+  `address_mode_u/v = Repeat`.
+- `block_layer(id) -> u32`: layer for a block id; ids ≥ `BLOCK_LAYERS` fold
+  back onto layer 0, which is magenta.
+- `block_color(id) -> [f32; 4]` palette: 1 stone, 2 dirt, 3 grass, 4 wood,
+  5 lantern, 6 glowstone; **unknown ids → magenta** (deliberate debug
+  fallback — magenta in a screenshot means a block_id/palette bug, not a
+  material bug). Terrain IDs (terrain.rs `STONE/DIRT/GRASS`) must stay in
+  sync with this. Also used by debris and particles, which have no layer.
+- `crack_texture(stage) -> Image`: 16×16 transparent RGBA with dark cracks
+  radiating from the tile center (deterministic LCG, no rand dep); stage
+  0–2 adds cracks/length. Rendered as an `AlphaMode::Blend` + `unlit`
+  `StandardMaterial` overlay cube on a block being mined (see `player.rs`).
+
+## `material.rs` — `VoxelLightMaterial`
+
+A fully custom `bevy_pbr::Material` (not `ExtendedMaterial`), registered with
+`MaterialPlugin::<VoxelLightMaterial>::default()` inside `material::build`,
+which `world_sync::build` calls so both modes get it.
+
+Shader: `crates/voxel_client/assets/shaders/voxel_light.wesl` (WESL, not
+WGSL — see gotchas). Vertex + fragment entry points in one file.
+
+Material bind group (group 3):
+
+| binding | kind | contents |
+|---|---|---|
+| 0 | uniform | `sun_color`, `torch_color`, `min_ambient` — all three Rust fields are `#[uniform(0)]` so the derive merges them into ONE buffer; the WGSL member names must match the Rust field names |
+| 3 | texture | `#[texture(3, dimension = "2d_array")]` block array |
+| 4 | sampler | nearest + repeat |
+
+`enable_prepass() -> false` and `enable_shadows() -> false`: lighting is baked
+into the vertices, so there is nothing for a depth/normal prepass or a shadow
+map to contribute.
+
+`specialize` rebuilds the vertex buffer layout from exactly the four
+attributes the shader reads — POSITION(0), COLOR(1), UV_0(2), and
+`ATTRIBUTE_BLOCK`(3), a `Float32` custom attribute (`MeshVertexAttribute::
+new("BlockId", 945312347, VertexFormat::Float32)`). Anything else on the mesh
+is dropped from the layout. The block id is a float because a quad's four
+vertices always agree, so interpolation is exact and no flat interpolation is
+needed.
+
+Shading model (fragment):
+
+```
+albedo = textureSample(array, sampler, uv, i32(block + 0.5))
+direct = sun_color.rgb * light.r + torch_color.rgb * light.g
+color  = albedo.rgb * (direct * light.b + min_ambient)
+```
+
+`light.b` (the face shade) dims the direct term only; `min_ambient` is the
+floor that keeps unlit geometry from going pure black. Optional fog and
+tonemapping are applied under `@if(DISTANCE_FOG)` / `@if(TONEMAP_IN_SHADER)`,
+whose defines the mesh pipeline already pushes.
+
+## Day-night cycle (`material::DayNight`)
+
+Resource with `day_length_secs` (0 = frozen) and normalized `time` (0
+midnight, 0.25 sunrise, 0.5 noon). `advance_day_night` ticks it;
+`sync_day_night` converts it through the pure functions `sun_color_at`,
+`torch_color_at`, `min_ambient_at` and writes them into the material asset
+(only when a value actually changed, so the asset isn't re-uploaded every
+frame). It also mirrors the sun onto the scene's `DirectionalLight` so the
+`StandardMaterial` props (debris, crack overlay) fade with the sky.
+
+Calibration: at the zenith a fully sky-lit, unoccluded top face lands at ≈1.0
+linear. Pushing the sun above that blows out the AO gradients through the
+tonemapper — the first tuning pass did exactly that and the screenshot came
+back flat. Below the horizon `sun_color_at` returns a dim cool moonlight
+instead of black, so caves and night skies keep a skylight channel.
+
+The smoke test uses `DayNight::frozen(0.5)` so the PNG is stable.
+
+## Lighting (both modes)
+
+Bevy's own lighting no longer touches the terrain: chunks are lit by the
+vertex channels. `DirectionalLight` + `GlobalAmbientLight { brightness: 350 }`
+remain for the debris/crack `StandardMaterial` props, and `sync_day_night`
+drives the directional light's color and illuminance.
+
+## Sky & fog (interactive mode only)
+
+- `ClearColor` = `player::SKY_COLOR` (light blue `srgb(0.56, 0.79, 0.95)`).
+- `DistanceFog` on the player camera (0.20: component on the camera entity,
+  `bevy::pbr::{DistanceFog, FogFalloff}`), same color as the sky,
+  `FogFalloff::Linear { start: 64, end: 120 }` — terrain streams at radius
+  4 chunks (128 cells), so fog completes just before the void edge and the
+  horizon reads as continuous sky. The custom shader honors it via
+  `apply_fog(view_bindings::fog, …)` under `DISTANCE_FOG`.
+- The smoke test deliberately has neither (dark background keeps geometry/
+  tiling verification unambiguous).
+
+## Camera
+
+Interactive: the player entity holds `Camera3d::default()`. Smoke test:
+fixed camera (see smoke-test.md). Default tonemapping needs the
+`tonemapping_luts` feature — see bevy-020-gotchas.md.
+
+## Mesh attribute path
+
+`to_bevy_mesh` (client-world-sync.md) writes POSITION, COLOR (light), UV_0
+and `ATTRIBUTE_BLOCK`; normals are dropped since the shader is unlit. If a
+chunk renders magenta, a `block_id` is outside the palette; if it renders
+unlit-flat, check that the light channels are non-zero (i.e. that the world
+was relit).

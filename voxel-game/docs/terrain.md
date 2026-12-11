@@ -1,0 +1,42 @@
+# Terrain (`voxel_core::terrain`)
+
+Deterministic procedural terrain: chunk cell arrays derived purely from
+`(TerrainConfig, chunk_coord)`, so generation is thread-safe, seed-replayable,
+and never touches `VoxelWorld`.
+
+## `TerrainConfig`
+
+| field | default | meaning |
+|---|---|---|
+| `seed` | 0 | `noise::Perlin::new(seed)` |
+| `base_height` | 16.0 | mean surface height (cells) |
+| `amplitude` | 10.0 | hill amplitude |
+| `frequency` | 0.02 | noise cycles per cell |
+| `min_height` / `max_height` | 1 / 64 | surface clamp (inclusive) |
+
+## Rules
+
+- `surface_height(x, z)`: two Perlin octaves —
+  `n = perlin([fx, fz])·0.7 + perlin([4fx, 4fz])·0.3`, then
+  `round(base + amplitude·n)` clamped to `[min_height, max_height]`.
+- `generate_chunk_cells(coord) -> Vec<CellData>` (flat 32³, `Chunk::index`
+  order): for each column, solid `y ∈ [0, h]` with
+  - `y == h` → `GRASS` (id 3)
+  - `h-3 < y < h` → `DIRT` (id 2) (two below surface)
+  - deeper → `STONE` (id 1)
+  Above the surface: air. All cells are S1 (`size: 1, anchor_offset: 0`).
+- Material ID constants `STONE/DIRT/GRASS` match the client palette
+  (`textures::block_color`).
+
+The client streams these via `Chunk::with_cells` + `VoxelWorld::insert_chunk`
+(see `client-world-sync.md`). `--seed N` on the CLI feeds `TerrainConfig.seed`.
+
+Note: `surface_height` constructs a `Perlin` per call — fine at current
+chunk rates; cache a `Perlin` in the config if generation ever hot-paths.
+
+## Test map
+
+- Same seed + coord → identical arrays; different seed → different.
+- Every column solid up to `surface_height`, grass exactly at the surface,
+  air above (checked over a whole chunk).
+- Clamp bounds hold over a 64×64 scan.

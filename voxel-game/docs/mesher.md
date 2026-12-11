@@ -1,0 +1,117 @@
+# Mesher (`voxel_core::mesher`)
+
+Turns a chunk into a triangle mesh with correct face culling between
+mismatched block sizes, continuous UV tiling, and per-vertex baked lighting
+(smooth skylight/blocklight + ambient occlusion). Pure: operates on
+`PaddedChunk` snapshots, no world access, thread-safe.
+
+## Step 1 — `PaddedChunk::from_world(world, coord)`
+
+Copies the chunk's 32³ cells **and their packed light bytes** plus a 1-cell
+halo from the 26 neighbors into two flat 34³ arrays (`index = x + y·34 +
+z·34²`, padded coords `0..34`, inner cells at `p + 1`). Unloaded neighbor
+cells read as air and dark. The halo is what lets a block straddling a chunk
+seam cull faces correctly on BOTH sides, and it is also what makes the light
+sampled at a chunk border correct.
+
+`PaddedChunk::get(p)` → `CellData`, `PaddedChunk::get_light(p)` → `LightLevel`.
+
+## Step 2 — `mesh_padded`: greedy sub-face cover
+
+For each of the 6 face directions and each of the 32 planes along that
+direction's normal axis:
+
+1. Build a 32×32 grid: `block_id` where the cell is non-air AND its neighbor
+   along the face normal is air; 0 ("not exposed") otherwise. Adjacent solid
+   cells — same block or a different neighboring block — cull internal faces
+   automatically.
+2. For every exposed cell, compute the **four corner light values** of its
+   sub-face (see Step 3) and cache them.
+3. Greedy rectangle cover, scanning v then u: seed at the first unclaimed
+   exposed cell, grow right while `block_id` matches, the cell is unclaimed,
+   **and the new cell's four corner lights are mutually equal and equal to the
+   seed's**; then grow down while every cell in the next row satisfies the
+   same test. Claim the rectangle and emit one quad.
+
+Merge condition is **same face + same `block_id` + uniform, equal corner
+light**. Flat, evenly lit terrain still collapses (a 32×32 grass plain under
+open sky is 1 quad per face), but any light gradient — an AO corner, a
+torch's falloff, a cave's darkness — forces the rectangle to split, all the
+way down to 1×1 sub-faces. That is deliberate: one quad can only interpolate
+its corner values, so merging across a gradient would smear it.
+
+## Step 3 — per-corner light (`corner_light`)
+
+Light is computed **per sub-face corner**, not on a shared vertex grid,
+because the ambient-occlusion test depends on which cell owns the vertex (the
+`forward` air cell differs per owning sub-face).
+
+For a corner of a sub-face whose air side is `forward`:
+
+- `side1 = forward ± u_axis`, `side2 = forward ± v_axis`,
+  `corner = forward ± both`. The sign points toward the corner being shaded.
+- **AO level:** `0` if `side1 && side2` (two occluders on the same edge crush
+  it completely), else `3 − (side1 + side2 + corner)` solid count → `0..=3`,
+  mapped by `AO_CURVE = [0.45, 0.65, 0.82, 1.0]`.
+- **Smooth light:** average `skylight` and `blocklight` over the four cells
+  `{forward, side1, side2, corner}`, **skipping solids** (a solid cell has no
+  light to contribute). Each channel is then divided by `MAX_LIGHT` and
+  multiplied by the AO factor.
+
+`push_quad` emits the four vertices with `color = [sky·ao, block·ao,
+face_shade, 1.0]` and picks the triangulation diagonal from the corner AO:
+`[0,1,2, 2,3,0]` when `ao0 + ao2 > ao1 + ao3`, else `[1,2,3, 3,0,1]`, so the
+diagonal always runs between the two *brighter* corners and the AO gradient
+never cuts across a disagreement.
+
+`face_shade(dir)`: `+Y = 1.0`, `±Z = 0.82`, `±X = 0.70`, `−Y = 0.55`. It is
+stored per vertex (channel B) rather than computed in the shader, so the
+client's material stays a single multiply.
+
+## UV rules
+
+- Per-face `u`/`v` axes come from `FACE_SPECS` (e.g. +X face: u=z, v=y);
+  the normal axis is `3 - u_axis - v_axis`.
+- A quad's UV base is the **min-corner cell's anchor offset** along u/v;
+  the rectangle grows by whole units: `uv = base + corner_offset · dim`.
+- A full S×S block face therefore spans `[0, S]` (min corner always has
+  in-plane offset 0).
+- **Why merged quads render identically to unmerged sub-faces:** the
+  per-cell texture coordinate under merging is `base + (pos − min)`, which
+  differs from the cell's own `[offset, offset+1]` mapping by an *integer*
+  at every point. With `ImageAddressMode::Repeat`, integer UV shifts are
+  texture-identical. (Requires nearest sampling for exactness; linear
+  filtering would still be fine at integer texel boundaries.)
+
+## Vertex/index layout
+
+`ChunkMesh { vertices: Vec<MeshVertex>, indices: Vec<u32> }`, triangle
+lists, quads as 4 consecutive CCW-from-outside vertices + either
+`[0,1,2, 2,3,0]` or `[1,2,3, 3,0,1]` (see Step 3).
+`MeshVertex { position [f32;3] (local chunk space 0..32), normal, uv
+[f32;2], block_id: u16, color [f32;4] }`. The client positions the chunk
+entity at `coord * 32`, maps `block_id` → texture-array layer, and uses
+`color` as the lighting input (see `docs/rendering-and-assets.md`).
+`ChunkMesh::colors()` returns one `[f32;4]` per vertex for the client.
+
+`mesh_chunk(world, coord)` = snapshot + mesh convenience (used by tests and
+the smoke harness).
+
+## Test map
+
+- Culling gates: S2-against-S4 and 4×S1-against-S4 expose 12 sub-faces
+  (measured via `covered_area`, merge-invariant); cross-chunk seam block
+  culls across the halo (0 area on the seam plane).
+- Merge gates (built on a lit world, asserting per face plane because a
+  shaded underside legitimately stays subdivided): lone S4 merges each evenly
+  lit face to 1 quad with all 16 underside sub-faces still covered; lone S1 →
+  6; adjacent S1 pair merges each face; row of four S1 merges; merge stops at
+  block-id boundaries; a lantern's falloff splits a wall into >1 quad.
+- UV gates: S4 face = single quad spanning [0,4] with integer UVs; S2 →
+  [0,2]; S1 → unit.
+- Light gates: colors are 1-per-vertex and normalized; open sky lands in
+  channel R at 1.0 with G at 0; face shade follows direction; corners beside
+  geometry are darker than open ground and never below `AO_CURVE[0]`; a
+  sealed lantern box lights only channel G; both triangulation diagonals
+  occur once AO varies.
+- Winding: every triangle's geometric normal matches its vertex normal.

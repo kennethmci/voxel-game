@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = ["crates/voxel_core", "crates/voxel_client"]
+
+[workspace.dependencies]
+glam = "0.33"
+noise = "0.9"
+bevy = { version = "0.20", default-features = false, features = [
+    "bevy_asset",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_state",
+    "bevy_window",
+    "bevy_winit",
+    "bevy_gizmos",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_gilrs",
+    "bevy_log",
+    "bevy_anti_alias",
+    "bevy_post_process",
+    "bevy_image",
+    "tonemapping_luts",
+    "zstd_rust",
+    "multi_threaded",
+    "png",
+    "x11",
+    "wayland",
+] }
+
+# `bevy` and `noise` are declared up-front per spec but only referenced by
+# members in later phases; silence cargo 1.100's unused-workspace-deps lint.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

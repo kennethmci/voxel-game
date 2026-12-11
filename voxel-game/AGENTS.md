@@ -1,0 +1,89 @@
+# AGENTS.md — Rules & Guardrails for OpenCode
+
+Multi-scale voxel engine (`voxel-game`): Rust workspace with power-of-two block
+sizes (1×1×1, 2×2×2, 4×4×4) on a shared 1×1×1 grid. See
+`../multi_scale_voxel_engine_architecture_specification.md` for the full spec.
+
+## Hard rules
+
+1. **Never add `bevy` as a dependency of `voxel_core`.** All voxel math, chunk
+   storage, terrain generation, lighting, meshing, and raycasting live in
+   `voxel_core` with zero Bevy dependencies. `cargo test -p voxel_core` must
+   execute in milliseconds without initializing a window or GPU context.
+2. **Always run `cargo test -p voxel_core` after editing `voxel_core`.**
+3. **After rendering or meshing changes, run `cargo run -p voxel_client -- --smoke-test`**
+   and inspect `smoke_test.png` via the vision tool to verify geometry, face
+   culling, UV tiling, and lighting. The command must exit with code `0` —
+   AND the log must contain no `ERROR` lines (wgpu validation errors still
+   exit 0) and the PNG must have a fresh mtime.
+4. **Keep `docs/` in sync** when changing a system's behavior, API, or bindings.
+
+## System map (details in `docs/`)
+
+| System | Code | Doc |
+|---|---|---|
+| Architecture / data flow / threading | whole workspace | `docs/architecture.md` |
+| Cell packing, anchors, place/remove semantics | `voxel_core/{types,chunk,world}.rs` | `docs/world-model.md` |
+| Dual-channel lighting (skylight + blocklight BFS) | `voxel_core/lighting.rs` | `docs/lighting.md` |
+| Padded snapshot + greedy sub-face meshing, AO, UV rules | `voxel_core/mesher.rs` | `docs/mesher.md` |
+| DDA raycast + anchor resolution | `voxel_core/raycast.rs` | `docs/raycast.md` |
+| Procedural terrain (Perlin heightmap) | `voxel_core/terrain.rs` | `docs/terrain.md` |
+| Async mesh pipeline + terrain streaming | `voxel_client/world_sync.rs` | `docs/client-world-sync.md` |
+| Player controls, physics, interaction, break debris | `voxel_client/{player,debris}.rs` | `docs/player-controls.md` |
+| Custom light material, texture array, day-night cycle | `voxel_client/{material,textures}.rs` + `assets/shaders/voxel_light.wesl` | `docs/rendering-and-assets.md` |
+| Screenshot verification harness | `voxel_client/smoke_test.rs` | `docs/smoke-test.md` |
+| Bevy 0.20 API landmines (read before debugging!) | — | `docs/bevy-020-gotchas.md` |
+| Linker, profiles, features, CLI | `.cargo/config.toml`, `Cargo.toml` | `docs/build-and-toolchain.md` |
+
+## Quick facts (survive even if docs go stale)
+
+- `voxel_core` deps: `glam` (0.33, must match Bevy's) + `noise` only.
+- Block identity per cell: `block_id` + `size` + bit-packed `anchor_offset`
+  → any cell resolves its whole block's anchor. Arbitrary anchors, no alignment.
+- Light per cell is one packed byte: high nibble skylight, low nibble
+  blocklight (`LightLevel`, `MAX_LIGHT = 15`). Column scan + 6-way −1/step
+  BFS in `lighting.rs`. `place_block` / `remove_block_at` / `insert_chunk`
+  keep it current incrementally and return the chunks whose light changed;
+  bulk writers (`Chunk::fill_box`) must call `world.relight_all()` themselves.
+- Mesher: 34³ padded snapshot of cells AND light. Greedy rectangles merge only
+  on equal `block_id` AND equal, uniform corner light — flat terrain still
+  collapses to 1 quad per face, light gradients split down to 1×1 sub-faces.
+  Per-corner AO `[0.45, 0.65, 0.82, 1.0]`, smooth light averaged over the 4
+  exterior cells (solids skipped), quad diagonal flipped on corner AO.
+  UVs tile `[0, S]` with `Repeat`.
+- Vertex `color` = `[skylight·ao, blocklight·ao, face_shade, 1]` — that is
+  LIGHTING, not material. Block identity is a custom `Float32` vertex
+  attribute used as a **texture-array layer index** (one 16×16 layer per
+  `block_id`); never a packed 2D sprite sheet. Unknown `block_id` renders
+  magenta on purpose.
+- Chunks render with a hand-written custom `Material` (`material.rs` +
+  `assets/shaders/voxel_light.wesl`, WESL not WGSL): no Bevy PBR lighting,
+  no prepass, no shadows. See the gotchas doc before touching bindings —
+  uniform merging, `dimension = "2d_array"`, and WGSL `@binding` indices all
+  have to line up, and every mistake is a runtime validation error.
+- Required bevy features beyond the spec list: `tonemapping_luts`,
+  `zstd_rust`, `bevy_log` (+ `bevy_anti_alias`, `bevy_post_process`,
+  `bevy_image`, `bevy_ui_render`, `bevy_gilrs`) — see
+  `docs/bevy-020-gotchas.md` for why.
+- Smoke-test capture gate waits on wall-clock (5 s), not frames.
+- `AssetPlugin::file_path` is baked from `env!("CARGO_MANIFEST_DIR")` in
+  `main.rs` — do NOT remove it. Without it, launching `./target/debug/
+  voxel_client` directly can't find `assets/shaders/voxel_light.wesl`, and
+  the window shows only sky (no chunk geometry, but the crack overlay still
+  works, so it masquerades as a meshing bug).
+- Workspace uses `mold` + `opt-level 1/3`; keep iteration loops at ~2–4 s.
+
+## Verification gates (phases)
+
+- Phase 1/2: `cargo test -p voxel_core` (cross-chunk placement, overlap
+  rejection, full S³ removal, sub-face quad counts, UV ranges, DDA anchors).
+- Phase 3: `cargo run -p voxel_client -- --smoke-test` → `smoke_test.png`.
+- Phase 4: `cargo check --workspace` + interactive launch.
+- Phase 5: greedy-merge quad-count tests (each evenly lit face of a lone
+  4×4×4 merges to one quad; genuinely shaded faces stay subdivided).
+- Phase 6 (lighting): incremental edits must equal a from-scratch relight
+  (`incremental_light_matches_a_full_relight`), and `smoke_test.png` must
+  show AO seams at geometry contacts, a face-shade gradient, and a glowing
+  lantern.
+
+All phases complete; all gates green as of 2026-12-11.
