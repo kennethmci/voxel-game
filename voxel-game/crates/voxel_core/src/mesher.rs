@@ -106,8 +106,10 @@ impl LightGrid for PaddedChunk {
 
 /// Padded `(dim + 2)³` snapshot of a coarse [`LodChunk`] plus a one-macro-cell
 /// halo of same-level horizontal neighbors, mirroring [`PaddedChunk`] for the
-/// distant rings. Missing neighbors read as air (and dark), which makes the
-/// chunk mesh standalone; the client supplies same-level neighbors so shared
+/// distant rings. Missing neighbors read as **sky-lit air** — unlike the
+/// Lod0 halo's dark air, distant terrain is open country, and dark halo air
+/// painted black seams along every chunk boundary (grid lines on the flat
+/// coarse plains). The client supplies same-level neighbors so shared
 /// boundary faces cull exactly like across a Lod0 halo.
 pub struct PaddedLodGrid {
     dim: usize,
@@ -149,7 +151,13 @@ impl PaddedLodGrid {
     pub fn from_chunk(chunk: &LodChunk, neighbors: [Option<&LodChunk>; 4]) -> Self {
         let dim = chunk.dim;
         let stride = dim + 2;
-        let mut cells = vec![LodCell::default(); stride * stride * stride];
+        // Default (halo) cells: air carrying full skylight, so boundary
+        // faces shade like open sky rather than against a black void.
+        let sky_air = LodCell {
+            block_id: 0,
+            light: crate::chunk::LightLevel::FULL_SKY.0,
+        };
+        let mut cells = vec![sky_air; stride * stride * stride];
         // Interior lives at padded coords `1..=dim` (same convention as
         // `PaddedChunk`'s 34³ snapshot).
         for z in 0..dim {
@@ -310,6 +318,7 @@ impl ChunkMesh {
         scale: f32,
         block_id: u16,
         corners: [VertexLight; 4],
+        shade: f32,
     ) {
         let base = self.vertices.len() as u32;
         let n = face.dir.normal();
@@ -325,7 +334,7 @@ impl ChunkMesh {
                 normal: [n.x as f32, n.y as f32, n.z as f32],
                 uv: [position[face.u_axis], position[face.v_axis]],
                 block_id,
-                color: corners[i].color(face.shade),
+                color: corners[i].color(shade),
             });
         }
         let ao = |i: usize| corners[i].ao;
@@ -351,7 +360,7 @@ impl ChunkMesh {
     ) {
         let base = self.vertices.len() as u32;
         let n = dir.normal();
-        let shade = face_shade(dir);
+        let shade = lod_shade(face_shade(dir));
         // Flat lighting: the cell's own aggregated light, no AO (the skirt is
         // a crack seal, not terrain silhouette).
         let corner = VertexLight {
@@ -432,6 +441,9 @@ impl VertexLight {
 /// The four cells sharing that corner on the exterior side are the air cell in
 /// front of the face (`forward_air`) plus `side1`, `side2` and `corner` one
 /// step out along the face normal; `side1`/`side2`/`corner` are the occluders.
+/// With `apply_ao = false` the occlusion test is skipped (AO level 3): the
+/// coarse LOD pass uses this because AO models 1-cell creases, and at macro
+/// scale it would carve crevices `scale` blocks wide into every height step.
 fn corner_light<G: LightGrid>(
     grid: &G,
     forward: IVec3,
@@ -439,6 +451,7 @@ fn corner_light<G: LightGrid>(
     v_axis: usize,
     du: usize,
     dv: usize,
+    apply_ao: bool,
 ) -> VertexLight {
     let su = if du == 1 { 1 } else { -1 };
     let sv = if dv == 1 { 1 } else { -1 };
@@ -456,7 +469,9 @@ fn corner_light<G: LightGrid>(
     let corner_solid = grid.solid_at(corner);
 
     // Both occluders touching the same edge crush the corner completely.
-    let ao = if side1_solid && side2_solid {
+    let ao = if !apply_ao {
+        3
+    } else if side1_solid && side2_solid {
         0
     } else {
         3 - (side1_solid as u8 + side2_solid as u8 + corner_solid as u8)
@@ -590,10 +605,10 @@ pub fn mesh_padded(padded: &PaddedChunk) -> ChunkMesh {
                     forward[face.u_axis] += u;
                     forward[face.v_axis] += v;
                     corners[i] = [
-                        corner_light(padded, forward, face.u_axis, face.v_axis, 0, 0),
-                        corner_light(padded, forward, face.u_axis, face.v_axis, 1, 0),
-                        corner_light(padded, forward, face.u_axis, face.v_axis, 0, 1),
-                        corner_light(padded, forward, face.u_axis, face.v_axis, 1, 1),
+                        corner_light(padded, forward, face.u_axis, face.v_axis, 0, 0, true),
+                        corner_light(padded, forward, face.u_axis, face.v_axis, 1, 0, true),
+                        corner_light(padded, forward, face.u_axis, face.v_axis, 0, 1, true),
+                        corner_light(padded, forward, face.u_axis, face.v_axis, 1, 1, true),
                     ];
                 }
             }
@@ -687,6 +702,20 @@ pub const SKIRT_DROP: f32 = 0.5;
 /// face at the same ring boundary plane.
 pub const SEAM_NUDGE: f32 = 0.05;
 
+/// How far coarse face shades are pulled toward full brightness (0 = keep the
+/// full-detail contrast, 1 = every face fully lit). A macro face integrates
+/// skylight and bounce over a `scale × scale` patch of terrain, so its
+/// effective illumination is far closer to a top face than a single 1×1 side
+/// face is; keeping the full-detail side contrast turns every height-
+/// quantization step into a dark contour line and distant plains into a
+/// squiggle mess.
+pub const LOD_SHADE_BLEND: f32 = 0.65;
+
+/// Coarse face shade: the full-detail shade pulled toward 1.0.
+pub const fn lod_shade(base: f32) -> f32 {
+    base + (1.0 - base) * LOD_SHADE_BLEND
+}
+
 /// Meshes a padded coarse grid at `scale` world units per macro-cell.
 ///
 /// Structurally this is [`mesh_padded`] on a `dim³` grid with every position
@@ -738,10 +767,11 @@ pub fn mesh_lod(grid: &PaddedLodGrid, opts: &LodMeshOptions) -> ChunkMesh {
                     forward[face.u_axis] += u;
                     forward[face.v_axis] += v;
                     corners[i] = [
-                        corner_light(grid, forward, face.u_axis, face.v_axis, 0, 0),
-                        corner_light(grid, forward, face.u_axis, face.v_axis, 1, 0),
-                        corner_light(grid, forward, face.u_axis, face.v_axis, 0, 1),
-                        corner_light(grid, forward, face.u_axis, face.v_axis, 1, 1),
+                        // No AO at coarse scale: see `corner_light`.
+                        corner_light(grid, forward, face.u_axis, face.v_axis, 0, 0, false),
+                        corner_light(grid, forward, face.u_axis, face.v_axis, 1, 0, false),
+                        corner_light(grid, forward, face.u_axis, face.v_axis, 0, 1, false),
+                        corner_light(grid, forward, face.u_axis, face.v_axis, 1, 1, false),
                     ];
                 }
             }
@@ -795,7 +825,7 @@ pub fn mesh_lod(grid: &PaddedLodGrid, opts: &LodMeshOptions) -> ChunkMesh {
                     let mut dimv = IVec3::ONE;
                     dimv[face.u_axis] = w as i32;
                     dimv[face.v_axis] = h as i32;
-                    mesh.push_quad_scaled(face, min, dimv, scale, id, quad);
+                    mesh.push_quad_scaled(face, min, dimv, scale, id, quad, lod_shade(face.shade));
                 }
             }
         }
@@ -1378,6 +1408,21 @@ mod tests {
         LodCell { block_id: id, light: 15 << 4 }
     }
 
+    /// A chunk whose air cells carry full skylight — what the terrain
+    /// generator actually produces, and what `PaddedLodGrid`'s missing-
+    /// neighbor halo reads as, so faces merge across chunk boundaries.
+    fn sky_air_chunk(level: LodLevel) -> LodChunk {
+        let mut chunk = LodChunk::new(level);
+        let sky_air = LodCell {
+            block_id: 0,
+            light: crate::chunk::LightLevel::FULL_SKY.0,
+        };
+        for cell in chunk.cells.iter_mut() {
+            *cell = sky_air;
+        }
+        chunk
+    }
+
     /// Quads whose first vertex has the given normal and lies on `plane`
     /// along `axis`.
     fn quads_at(mesh: &ChunkMesh, normal: [f32; 3], axis: usize, plane: f32) -> Vec<[f32; 3]> {
@@ -1479,7 +1524,7 @@ mod tests {
         // Two stacked boundary cells: only the lower one (bottom of the
         // exposed run) gets a skirt — otherwise it would z-fight with the
         // upper cell's own face.
-        let mut chunk = LodChunk::new(LodLevel::Lod1);
+        let mut chunk = sky_air_chunk(LodLevel::Lod1);
         chunk.set(IVec3::new(15, 3, 8), lod_cell(1));
         chunk.set(IVec3::new(15, 2, 8), lod_cell(1));
         let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
@@ -1509,7 +1554,7 @@ mod tests {
     fn lod_greedy_merge_collapses_flat_coarse_terrain() {
         // Bottom half of a Lod2 chunk solid with uniform light: every face is
         // one evenly-lit rectangle, so the whole box collapses to 6 quads.
-        let mut chunk = LodChunk::new(LodLevel::Lod2);
+        let mut chunk = sky_air_chunk(LodLevel::Lod2);
         for z in 0..8 {
             for x in 0..8 {
                 for y in 0..4 {

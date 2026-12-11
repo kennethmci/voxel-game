@@ -107,13 +107,18 @@ with the same greedy cover, at `scale = level.step()`:
   AO and smooth light are shared verbatim.
 - `PaddedLodGrid::from_chunk(&LodChunk, [Option<&LodChunk>; 4])` builds a
   `(dim+2)³` snapshot with horizontal halos from same-level neighbors in
-  `LOD_SIDES` order (`+X, −X, +Z, −Z`); missing neighbors read as air. The
-  halo culls faces shared between same-level ring neighbors exactly (no
-  coplanar z-fighting inside a ring).
+  `LOD_SIDES` order (`+X, −X, +Z, −Z`); missing neighbors read as sky-lit
+  air (distant terrain is open country — dark halo air would paint black
+  seams along every chunk boundary). The halo culls faces shared between
+  same-level ring neighbors exactly (no coplanar z-fighting inside a ring).
 - `mesh_lod(&grid, &LodMeshOptions { scale, skirts })` merges on
   `(block_id, light)` equality and multiplies positions and UVs by `scale`,
   so a coarse quad tiles the texture like its full-detail equivalent and flat
-  coarse terrain collapses to one quad per macro-face.
+  coarse terrain collapses to one quad per macro-face. `corner_light` runs
+  with AO disabled (macro-scale AO would model `scale`-wide crevices), and
+  face shades go through `lod_shade` (pull toward 1.0 by
+  `LOD_SHADE_BLEND = 0.65`) so height-step walls don't read as dark contour
+  lines across the coarse rings.
 - **Border skirts**: for each side flagged in `skirts` (facing a finer ring),
   the bottommost exposed cell of a boundary column (air outward AND air
   below, or `y == 0`) extrudes a downward quad hanging `SKIRT_DROP · scale`

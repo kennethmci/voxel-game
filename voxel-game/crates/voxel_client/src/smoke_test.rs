@@ -197,11 +197,12 @@ pub fn build_lod(app: &mut App, seed: u32) {
 /// Elevated camera looking from inside the Lod0 region, across the diorama
 /// and the Lod0/Lod1 boundary, toward the fogged horizon.
 fn setup_lod_scene(mut commands: Commands) {
-    // Nearly level view: the diorama and Lod0/Lod1 steps sit low in frame, the
-    // Lod2/Lod3 rings roll into the distance fog at the horizon.
+    // High oblique view: shows the Lod0/Lod1/Lod2 chunk grid, the ring
+    // boundaries, and the fogged horizon band — the angle where LOD seams,
+    // cracks, and shading artifacts are impossible to hide.
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(-34.0, 44.0, -34.0).looking_at(Vec3::new(40.0, 30.0, 40.0), Vec3::Y),
+        Transform::from_xyz(-60.0, 100.0, -60.0).looking_at(Vec3::new(100.0, 55.0, 100.0), Vec3::Y),
     ));
     commands.spawn((
         DirectionalLight {

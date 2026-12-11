@@ -83,11 +83,12 @@ impl TerrainConfig {
     /// Path B: evaluate the heightmap directly at `level`'s macro resolution
     /// for the chunk at `coord`, instead of generating 32³ cells and throwing
     /// most away. One height sample per macro-column (at its center), solid
-    /// when the surface reaches the macro-cell's vertical center.
+    /// when the surface reaches the macro-cell's bottom edge — so a column
+    /// always keeps at least one solid cell wherever the Lod0 surface exists.
     ///
     /// Approximate column skylight is baked in while generating: air macro-
     /// cells and the topmost solid macro-cell of each column (the one whose
-    /// top edge still reaches the surface) carry full skylight and the grass
+    /// bottom is at or below the surface) carry full skylight and the grass
     /// crust — exactly like the Lod0 surface — while deeper cells go dark.
     /// Enough for distant valleys and cliff tops to shade correctly once
     /// meshed.
@@ -104,21 +105,25 @@ impl TerrainConfig {
                 let h = self.surface_height(wx, wz);
                 for gy in 0..dim as i32 {
                     let y0 = gy * s;
-                    let center = y0 + s / 2;
-                    let cell = if h < center {
+                    let cell = if h < y0 {
                         // Fully above the surface: air, fully sky-exposed.
                         LodCell {
                             block_id: 0,
                             light: crate::chunk::LightLevel::FULL_SKY.0,
                         }
                     } else {
-                        // Solid. The cell whose top edge still reaches the
-                        // surface (air above it) is the column's surface:
-                        // grass + full sky, exactly like the Lod0 crust.
-                        let surface = center + s > h;
+                        // Solid: the surface reaches this cell's bottom edge.
+                        // (A *center* test would punch fully-air columns
+                        // through valleys whose surface sits in a cell's
+                        // lower half — black holes in the distant terrain.)
+                        // The topmost solid cell — the one whose bottom is at
+                        // or below the surface but whose top is above it — is
+                        // the column's surface: grass + full sky, exactly
+                        // like the Lod0 crust.
+                        let surface = h < y0 + s;
                         let block_id = if surface {
                             GRASS
-                        } else if h - center < 3 {
+                        } else if h - y0 - s < 3 {
                             DIRT
                         } else {
                             STONE
@@ -204,8 +209,8 @@ mod tests {
         assert_eq!(sample_terrain_lod(coord, LodLevel::Lod1, 11).cells, a.cells);
 
         // The coarse grid agrees with the Lod0 heightmap per macro-column:
-        // the macro-cell containing the surface is solid, everything above it
-        // is air, everything below is solid.
+        // every cell whose bottom edge is at or below the surface is solid,
+        // everything above it is air.
         let origin = coord * CHUNK_SIZE as i32;
         let s = LodLevel::Lod1.step() as i32;
         for gz in 0..a.dim as i32 {
@@ -213,31 +218,62 @@ mod tests {
                 let h = cfg.surface_height(origin.x + gx * s + s / 2, origin.z + gz * s + s / 2);
                 for gy in 0..a.dim as i32 {
                     let cell = a.get(IVec3::new(gx, gy, gz));
-                    let center = gy * s + s / 2;
-                    if h < center {
+                    let y0 = gy * s;
+                    if h < y0 {
                         assert!(cell.is_air(), "({gx},{gy},{gz}) above surface must be air");
                         assert_eq!(cell.skylight(), MAX_LIGHT, "air carries full skylight");
                     } else {
                         assert!(!cell.is_air(), "({gx},{gy},{gz}) below surface must be solid");
                     }
                 }
-                // The topmost solid macro-cell of the column is the surface:
-                // grass crust, fully sky-lit.
+                // No column is ever fully air while the surface exists in it,
+                // and the topmost solid macro-cell keeps the grass crust.
                 let top = (0..a.dim as i32)
                     .rev()
                     .find(|&gy| !a.get(IVec3::new(gx, gy, gz)).is_air());
-                if let Some(gy) = top {
-                    let cell = a.get(IVec3::new(gx, gy, gz));
-                    assert_eq!(cell.block_id, GRASS, "surface macro-cell keeps the grass crust");
-                    assert_eq!(cell.skylight(), MAX_LIGHT);
+                let gy = top.expect("column with a surface must have a solid macro-cell");
+                let cell = a.get(IVec3::new(gx, gy, gz));
+                assert!(gy * s <= h, "crust cell bottom must be at/below the surface");
+                assert_eq!(cell.block_id, GRASS, "surface macro-cell keeps the grass crust");
+                assert_eq!(cell.skylight(), MAX_LIGHT);
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_columns_never_punch_holes() {
+        // Valleys clamped near min_height used to fall below the lowest
+        // macro-cell *center* at Lod2/Lod3, leaving fully-air macro-columns —
+        // black holes punched through the distant terrain.
+        let cfg = TerrainConfig { seed: 5, ..TerrainConfig::default() };
+        for level in [LodLevel::Lod1, LodLevel::Lod2, LodLevel::Lod3] {
+            let s = level.step() as i32;
+            for cz in -6..6 {
+                for cx in -6..6 {
+                    let coord = IVec3::new(cx, 0, cz);
+                    let chunk = cfg.generate_lod_chunk(coord, level);
+                    let origin = coord * CHUNK_SIZE as i32;
+                    for gz in 0..chunk.dim as i32 {
+                        for gx in 0..chunk.dim as i32 {
+                            let h = cfg.surface_height(
+                                origin.x + gx * s + s / 2,
+                                origin.z + gz * s + s / 2,
+                            );
+                            let solid = (0..chunk.dim as i32)
+                                .any(|gy| !chunk.get(IVec3::new(gx, gy, gz)).is_air());
+                            assert!(
+                                solid,
+                                "{level:?} column ({gx},{gz}) of {coord:?} (h={h}) is fully air"
+                            );
+                        }
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn lod_sampling_covers_every_level() {
-        let cfg = TerrainConfig { seed: 3, ..TerrainConfig::default() };
+    fn lod_sampling_covers_every_level() {        let cfg = TerrainConfig { seed: 3, ..TerrainConfig::default() };
         for level in LodLevel::ALL {
             let chunk = cfg.generate_lod_chunk(IVec3::new(-1, 0, 5), level);
             assert_eq!(chunk.dim, level.grid_dim());

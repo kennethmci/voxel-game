@@ -62,10 +62,10 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
 - Terrain streams at Lod0 radius 6; `LodConfig { lod3_radius: 32, .. }`
   fills Lod1–Lod3 out to 32 chunks (65² − 13² = 4056 coarse chunks converge
   under the 16-task budget).
-- Fixed camera at `(-34, 44, -34)` looking at `(40, 30, 40)`: nearly level,
-  so the frame shows near Lod0 detail, the ring steps, and the fogged
-  horizon band. `ClearColor` = sky, `DayNight::frozen(0.5)`.
-- Once the center chunk loads, a 1×1 / 2×2 / 4×4 diorama is placed on the
+- Fixed camera at `(-60, 100, -60)` looking at `(100, 55, 100)`: a high
+  oblique view — the angle where LOD seams, cracks, and shading artifacts
+  cannot hide — showing Lod0 detail near, the ring grid mid-frame, and the
+  fogged horizon band. `ClearColor` = sky, `DayNight::frozen(0.5)`.- Once the center chunk loads, a 1×1 / 2×2 / 4×4 diorama is placed on the
   heightmap surface (each block sits on the highest column under its
   footprint, so placement can't be obstructed).
 - Capture fires at wall-clock ≥ 6 s once every Lod0 chunk has a mesh AND

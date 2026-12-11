@@ -33,9 +33,11 @@ averaging to stone grey:
 
 Chunks never loaded at Lod0 are sampled straight from the heightmap: one
 `surface_height` eval per macro-column center; a macro-cell is solid when the
-surface reaches its center. The topmost solid cell of the column is the
-surface → `GRASS` + full skylight (matching the Lod0 crust); air cells carry
-`FULL_SKY` so corner-light averaging is correct.
+surface reaches its **bottom edge** (a center test punches fully-air columns
+— black holes — through valleys whose surface sits in a cell's lower half).
+The topmost solid cell of the column is the surface → `GRASS` + full skylight
+(matching the Lod0 crust); air cells carry `FULL_SKY` so corner-light
+averaging is correct.
 
 ### `ChunkOverrideMap`
 
@@ -52,13 +54,20 @@ before regenerating procedurally, so built megastructures stay visible.
 - `PaddedLodGrid::from_chunk(&LodChunk, [Option<&LodChunk>; 4])` — padded
   `(dim+2)³` snapshot with horizontal halos from same-level neighbors in
   `LOD_SIDES` order (`+X, −X, +Z, −Z`). Shared boundary faces cull exactly
-  when the halo is present; missing neighbors read as air.
+  when the halo is present; missing neighbors read as **sky-lit air** (open
+  country, not the Lod0 halo's dark air — dark halo air painted black seams
+  along every chunk boundary).
 - `mesh_lod(&PaddedLodGrid, &LodMeshOptions { scale, skirts })` — the same
   greedy cover as `mesh_padded` at unit scale, then positions and UVs are
   multiplied by `scale = level.step()`, so a coarse quad tiles the texture
   like its full-detail equivalent (UV phase is irrelevant under `Repeat`).
   Greedy merging works on `(block_id, light)` equality — flat coarse terrain
-  collapses to one quad per macro-face.
+  collapses to one quad per macro-face. Two shading adjustments vs Lod0:
+  **AO is skipped** (it models 1-cell creases; at macro scale it would carve
+  `scale`-wide crevices into every height step), and face shades are pulled
+  toward full brightness by `LOD_SHADE_BLEND` (a macro face integrates light
+  over a huge patch, so side/top contrast shrinks — otherwise every
+  quantization step reads as a dark contour line).
 - **Border skirts** (`skirts: [bool; 4]`, `LOD_SIDES` order): sides facing a
   finer ring extrude a downward quad (hangs `SKIRT_DROP = 0.5·scale` below
   the bottommost exposed cell of each boundary column) to seal T-junction
