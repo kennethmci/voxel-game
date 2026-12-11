@@ -7,7 +7,8 @@
 use glam::IVec3;
 use noise::{NoiseFn, Perlin};
 
-use crate::chunk::Chunk;
+use crate::chunk::{Chunk, MAX_LIGHT};
+use crate::lod::{LodCell, LodChunk, LodLevel};
 use crate::types::{CellData, CHUNK_SIZE, CHUNK_VOLUME};
 
 /// Material IDs emitted by the terrain generator.
@@ -78,6 +79,63 @@ impl TerrainConfig {
         }
         cells
     }
+
+    /// Path B: evaluate the heightmap directly at `level`'s macro resolution
+    /// for the chunk at `coord`, instead of generating 32³ cells and throwing
+    /// most away. One height sample per macro-column (at its center), solid
+    /// when the surface reaches the macro-cell's vertical center.
+    ///
+    /// Approximate column skylight is baked in while generating: air macro-
+    /// cells and macro-cells whose center sits at or above the surface carry
+    /// full skylight, deeper cells go dark — enough for distant valleys and
+    /// cliff tops to shade correctly once meshed.
+    pub fn generate_lod_chunk(&self, coord: IVec3, level: LodLevel) -> LodChunk {
+        let origin = coord * CHUNK_SIZE as i32;
+        let s = level.step() as i32;
+        let dim = level.grid_dim();
+        let mut chunk = LodChunk::new(level);
+        for gz in 0..dim as i32 {
+            for gx in 0..dim as i32 {
+                // Sample the heightmap once per macro-column, at its center.
+                let wx = origin.x + gx * s + s / 2;
+                let wz = origin.z + gz * s + s / 2;
+                let h = self.surface_height(wx, wz);
+                for gy in 0..dim as i32 {
+                    let y0 = gy * s;
+                    let center = y0 + s / 2;
+                    let cell = if h < center {
+                        // Fully above the surface: air, fully sky-exposed.
+                        LodCell {
+                            block_id: 0,
+                            light: crate::chunk::LightLevel::FULL_SKY.0,
+                        }
+                    } else {
+                        let block_id = if center >= h {
+                            GRASS
+                        } else if h - center < 3 {
+                            DIRT
+                        } else {
+                            STONE
+                        };
+                        let sky = if center >= h { MAX_LIGHT } else { 0 };
+                        LodCell {
+                            block_id,
+                            light: crate::chunk::LightLevel::ZERO.with_skylight(sky).0,
+                        }
+                    };
+                    chunk.set(IVec3::new(gx, gy, gz), cell);
+                }
+            }
+        }
+        chunk
+    }
+}
+
+/// Path B entry point: coarse terrain sample of `chunk_coord` at `level` for
+/// a world seeded with `seed`, without ever materializing the Lod0 grid.
+pub fn sample_terrain_lod(chunk_coord: IVec3, level: LodLevel, seed: u64) -> LodChunk {
+    let config = TerrainConfig { seed: seed as u32, ..TerrainConfig::default() };
+    config.generate_lod_chunk(chunk_coord, level)
 }
 
 #[cfg(test)]
@@ -125,6 +183,60 @@ mod tests {
                 let h = cfg.surface_height(x, z);
                 assert!((5..=20).contains(&h), "height {h} out of clamp bounds");
             }
+        }
+    }
+
+    // -- Coarse (LOD) sampling --------------------------------------------------
+
+    #[test]
+    fn lod_sampling_is_deterministic_and_matches_lod0_shape() {
+        let cfg = TerrainConfig { seed: 11, ..TerrainConfig::default() };
+        let coord = IVec3::new(3, 0, -2);
+        let a = cfg.generate_lod_chunk(coord, LodLevel::Lod1);
+        let b = cfg.generate_lod_chunk(coord, LodLevel::Lod1);
+        assert_eq!(a.cells, b.cells);
+        assert_eq!(sample_terrain_lod(coord, LodLevel::Lod1, 11).cells, a.cells);
+
+        // The coarse grid agrees with the Lod0 heightmap per macro-column:
+        // the macro-cell containing the surface is solid, everything above it
+        // is air, everything below is solid.
+        let origin = coord * CHUNK_SIZE as i32;
+        let s = LodLevel::Lod1.step() as i32;
+        for gz in 0..a.dim as i32 {
+            for gx in 0..a.dim as i32 {
+                let h = cfg.surface_height(origin.x + gx * s + s / 2, origin.z + gz * s + s / 2);
+                for gy in 0..a.dim as i32 {
+                    let cell = a.get(IVec3::new(gx, gy, gz));
+                    let center = gy * s + s / 2;
+                    if h < center {
+                        assert!(cell.is_air(), "({gx},{gy},{gz}) above surface must be air");
+                        assert_eq!(cell.skylight(), MAX_LIGHT, "air carries full skylight");
+                    } else {
+                        assert!(!cell.is_air(), "({gx},{gy},{gz}) below surface must be solid");
+                    }
+                }
+                // The surface macro-cell is grass and sky-lit.
+                let gy = h.div_euclid(s);
+                let cell = a.get(IVec3::new(gx, gy, gz));
+                if h >= gy * s + s / 2 {
+                    assert_eq!(cell.block_id, GRASS, "surface macro-cell keeps the grass crust");
+                    assert_eq!(cell.skylight(), MAX_LIGHT);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lod_sampling_covers_every_level() {
+        let cfg = TerrainConfig { seed: 3, ..TerrainConfig::default() };
+        for level in LodLevel::ALL {
+            let chunk = cfg.generate_lod_chunk(IVec3::new(-1, 0, 5), level);
+            assert_eq!(chunk.dim, level.grid_dim());
+            assert_eq!(chunk.cells.len(), level.grid_dim().pow(3));
+            assert!(
+                chunk.cells.iter().any(|c| !c.is_air()),
+                "{level:?} chunk must contain terrain"
+            );
         }
     }
 }
