@@ -17,6 +17,19 @@ sizes (1×1×1, 2×2×2, 4×4×4) on a shared 1×1×1 grid. See
    AND the log must contain no `ERROR` lines (wgpu validation errors still
    exit 0) and the PNG must have a fresh mtime.
 4. **Keep `docs/` in sync** when changing a system's behavior, API, or bindings.
+5. **Commit after every feature or fix.** As soon as a change's gates pass
+   (see *Verification gates*), commit it before starting the next thing — one
+   commit per feature/fix, never one big commit at the end of a session. Never
+   commit a tree where `cargo test -p voxel_core` fails, and say in the report
+   which gates were run. `git commit` freely; **only `git push` when the user
+   asks.**
+
+## Repository
+
+Local repo rooted at `voxel_engine/` (tracks the spec doc + `voxel-game/`,
+ignores `target/` and generated `smoke_test.png`). Remote `origin` is
+`git@github.com:kennethmci/voxel-game.git`, reached with the dedicated key
+`~/.ssh/id_ed25519_github_voxel`. Commit identity is set repo-locally.
 
 ## System map (details in `docs/`)
 
