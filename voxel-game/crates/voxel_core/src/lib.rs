@@ -5,6 +5,7 @@
 
 pub mod chunk;
 pub mod lighting;
+pub mod lod;
 pub mod mesher;
 pub mod raycast;
 pub mod terrain;

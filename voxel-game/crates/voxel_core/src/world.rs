@@ -116,6 +116,12 @@ impl VoxelWorld {
         lighting::relight_chunk(self, coord);
     }
 
+    /// Drops a chunk's raw 32³ memory (used by LOD unloading once a coarser
+    /// representation is on screen). Returns the removed chunk, if any.
+    pub fn remove_chunk(&mut self, coord: IVec3) -> Option<Chunk> {
+        self.chunks.remove(&coord)
+    }
+
     #[inline]
     pub fn chunk(&self, coord: IVec3) -> Option<&Chunk> {
         self.chunks.get(&coord)
@@ -505,6 +511,16 @@ mod tests {
         assert_eq!(world.remove_block_at(IVec3::new(1, 1, 1)).map(|(a, _, _)| a), None);
         // Unloaded chunk also yields None.
         assert_eq!(world.remove_block_at(IVec3::new(100, 1, 100)).map(|(a, _, _)| a), None);
+    }
+
+    #[test]
+    fn remove_chunk_drops_memory() {
+        let mut world = world_with_chunks(&[IVec3::ZERO]);
+        assert!(world.is_loaded(IVec3::ZERO));
+        let removed = world.remove_chunk(IVec3::ZERO).unwrap();
+        assert_eq!(removed.coord, IVec3::ZERO);
+        assert!(!world.is_loaded(IVec3::ZERO));
+        assert!(world.remove_chunk(IVec3::ZERO).is_none(), "double-remove is a no-op");
     }
 
     // -- Dirty propagation to face-adjacent chunks ----------------------------

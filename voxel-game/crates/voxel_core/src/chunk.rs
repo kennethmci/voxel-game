@@ -91,6 +91,10 @@ pub struct Chunk {
     /// Set whenever cells or light change; the client rebuilds dirty chunks'
     /// meshes.
     pub dirty: bool,
+    /// Set once a cell write (`set`) mutates the terrain — i.e. the chunk
+    /// diverges from pure procedural generation. Drives LOD override caching
+    /// when the chunk's Lod0 memory is released.
+    pub modified: bool,
 }
 
 impl Chunk {
@@ -100,6 +104,7 @@ impl Chunk {
             cells: vec![CellData::AIR; CHUNK_VOLUME],
             light: Box::new([0; CHUNK_VOLUME]),
             dirty: true,
+            modified: false,
         }
     }
 
@@ -113,6 +118,7 @@ impl Chunk {
             cells,
             light: Box::new([0; CHUNK_VOLUME]),
             dirty: true,
+            modified: false,
         }
     }
 
@@ -138,6 +144,7 @@ impl Chunk {
     pub fn set(&mut self, local: IVec3, data: CellData) {
         self.cells[Self::index(local)] = data;
         self.dirty = true;
+        self.modified = true;
     }
 
     /// Packed light at a local coordinate.
@@ -264,6 +271,20 @@ mod tests {
         assert_eq!(chunk.get(IVec3::new(5, 6, 7)).block_id, 3);
         assert!(chunk.take_dirty());
         assert!(!chunk.take_dirty());
+    }
+
+    #[test]
+    fn cell_writes_mark_modified_bulk_fills_do_not() {
+        let mut chunk = Chunk::new(IVec3::ZERO);
+        assert!(!chunk.modified, "fresh chunks match procedural generation");
+        chunk.fill_box(IVec3::new(0, 0, 0), IVec3::new(4, 4, 4), CellData {
+            block_id: 1,
+            size: 1,
+            anchor_offset: 0,
+        });
+        assert!(!chunk.modified, "bulk terrain writes are not player edits");
+        chunk.set(IVec3::new(9, 9, 9), CellData { block_id: 1, size: 1, anchor_offset: 0 });
+        assert!(chunk.modified, "place/remove go through `set` and diverge from terrain");
     }
 
     // -- Dual-channel light packing ------------------------------------------
