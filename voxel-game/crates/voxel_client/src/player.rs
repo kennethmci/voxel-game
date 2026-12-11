@@ -7,7 +7,6 @@ use bevy::input::gamepad::{
     Gamepad, GamepadButton, GamepadRumbleIntensity, GamepadRumbleRequest,
 };
 use bevy::input::mouse::MouseMotion;
-use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use voxel_core::raycast;
@@ -104,13 +103,9 @@ fn block_intersects_player(eye: Vec3, anchor: IVec3, extent: i32) -> bool {
         && pmin.z < bmax.z && bmin.z < pmax.z
 }
 
-/// Sky and fog color (fog fully hides terrain at the stream edge, so the
-/// horizon reads as continuous sky).
+/// Sky and fog color (the block material's distance fog fully hides terrain at
+/// the outer LOD ring, so the horizon reads as continuous sky).
 pub const SKY_COLOR: Color = Color::srgb(0.56, 0.79, 0.95);
-/// Terrain streams in at radius 4 chunks (128 cells); linear fog finishes
-/// just before that edge so the void never pops in.
-const FOG_START: f32 = 64.0;
-const FOG_END: f32 = 120.0;
 
 /// Spawns the player standing on the terrain surface at the world origin.
 /// `surface_height` returns the topmost solid cell `h`, whose top face is at
@@ -128,14 +123,6 @@ pub fn spawn(commands: &mut Commands, config: &TerrainConfig) {
             impact_speed: 0.0,
         },
         Camera3d::default(),
-        DistanceFog {
-            color: SKY_COLOR,
-            falloff: FogFalloff::Linear {
-                start: FOG_START,
-                end: FOG_END,
-            },
-            ..default()
-        },
         Transform::from_xyz(0.5, feet + EYE_HEIGHT, 0.5),
     ));
 }
@@ -458,10 +445,12 @@ fn update_streaming_center(
     mut center: ResMut<StreamingCenter>,
 ) {
     if let Ok(t) = players.single() {
+        // `div_euclid` (not truncating `/`) so negative coordinates map to the
+        // chunk that actually contains them.
         center.0 = IVec3::new(
-            t.translation.x.floor() as i32 / 32,
+            (t.translation.x.floor() as i32).div_euclid(32),
             0,
-            t.translation.z.floor() as i32 / 32,
+            (t.translation.z.floor() as i32).div_euclid(32),
         );
     }
 }

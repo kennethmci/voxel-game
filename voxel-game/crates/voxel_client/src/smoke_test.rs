@@ -1,19 +1,35 @@
-//! Deterministic `--smoke-test` diorama + screenshot harness.
+//! Deterministic `--smoke-test` / `--smoke-test-lod` diorama + screenshot
+//! harnesses.
 //!
 //! `cargo run -p voxel_client -- --smoke-test` must exit `0` after writing
 //! `smoke_test.png`: a fixed multi-scale diorama, a fixed camera, and a
 //! `Screenshot` entity observed by `save_to_disk` a few frames in.
+//!
+//! `cargo run -p voxel_client -- --smoke-test-lod` must exit `0` after writing
+//! `smoke_test_lod.png`: an elevated camera over a Lod0 diorama whose terrain
+//! rolls through the Lod1/Lod2/Lod3 rings into the distance fog.
 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
 
+use voxel_core::terrain::TerrainConfig;
 use voxel_core::types::{BlockSize, CellData};
 use voxel_core::world::VoxelWorld;
 
+use crate::lod_manager::{self, LodWorldManager};
 use crate::world_sync;
 
 const FLOOR_CHUNKS: i32 = 3;
 const EXPECTED_CHUNKS: usize = (FLOOR_CHUNKS * FLOOR_CHUNKS) as usize;
+
+/// Outer ring radius for the LOD smoke scene (kept smaller than the
+/// interactive default so the screenshot converges quickly).
+const LOD_SMOKE_RING: i32 = 32;
+/// Lod0 streamed chunks: the (2*6+1)² square around the center.
+const EXPECTED_LOD0_CHUNKS: usize = (2 * 6 + 1) * (2 * 6 + 1);
+/// Coarse chunks: everything inside the outer ring that is not Lod0.
+const EXPECTED_COARSE_CHUNKS: usize =
+    (2 * LOD_SMOKE_RING + 1) as usize * (2 * LOD_SMOKE_RING + 1) as usize - EXPECTED_LOD0_CHUNKS;
 
 /// Set once the `ScreenshotCaptured` observer chain (incl. `save_to_disk`)
 /// has run; the app exits one frame later so the PNG is definitely flushed.
@@ -24,7 +40,7 @@ struct ScreenshotState {
 }
 
 pub fn build(app: &mut App) {
-    world_sync::build(app, build_diorama(), None);
+    world_sync::build(app, build_diorama(), None, 4);
     // Frozen clock at local noon: the screenshot must be byte-stable, and the
     // sun at its zenith puts a fully lit top face at ~1.0 linear.
     app.insert_resource(crate::material::DayNight::frozen(0.5))
@@ -141,4 +157,126 @@ fn exit_after_save(
         state.exited = true;
         commands.write_message(AppExit::Success);
     }
+}
+
+// -- LOD ring smoke test -------------------------------------------------------
+
+/// Terrain config for the diorama placement (same seed the rings stream with).
+#[derive(Resource)]
+struct LodSmokeScene {
+    config: TerrainConfig,
+}
+
+/// `--smoke-test-lod`: Lod0 terrain + a multi-scale diorama in the center,
+/// Lod1/Lod2/Lod3 rolling terrain out to the horizon, and material distance
+/// fog blending the outer ring into the sky color.
+pub fn build_lod(app: &mut App, seed: u32) {
+    let config = TerrainConfig { seed, ..default() };
+    let lod = lod_manager::LodConfig {
+        lod3_radius: LOD_SMOKE_RING,
+        ..default()
+    };
+    world_sync::build(app, VoxelWorld::new(), Some(config.clone()), lod.lod0_radius);
+    lod_manager::build(app, lod, config.clone());
+    app.insert_resource(crate::material::DayNight::frozen(0.5))
+        .insert_resource(ClearColor(crate::player::SKY_COLOR))
+        .insert_resource(bevy::light::GlobalAmbientLight {
+            color: Color::WHITE,
+            brightness: 350.0,
+            ..default()
+        })
+        .init_resource::<ScreenshotState>()
+        .insert_resource(LodSmokeScene { config })
+        .add_systems(Startup, setup_lod_scene)
+        .add_systems(
+            Update,
+            (place_lod_diorama, capture_lod_when_ready, exit_after_save).chain(),
+        );
+}
+
+/// Elevated camera looking from inside the Lod0 region, across the diorama
+/// and the Lod0/Lod1 boundary, toward the fogged horizon.
+fn setup_lod_scene(mut commands: Commands) {
+    // Nearly level view: the diorama and Lod0/Lod1 steps sit low in frame, the
+    // Lod2/Lod3 rings roll into the distance fog at the horizon.
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(-34.0, 44.0, -34.0).looking_at(Vec3::new(40.0, 30.0, 40.0), Vec3::Y),
+    ));
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 10_000.0,
+            ..default()
+        },
+        Transform::from_rotation(Quat::from_euler(
+            EulerRot::XYZ,
+            -std::f32::consts::FRAC_PI_3,
+            -0.7,
+            0.0,
+        )),
+    ));
+}
+
+/// One the center chunk has streamed in, stands the 1x1 / 2x2 / 4x4 diorama on
+/// the terrain surface near the origin (deterministic: heights come from the
+/// same heightmap the chunk was generated from). Each block sits on the
+/// highest column under its footprint so placement can never be obstructed.
+fn place_lod_diorama(
+    world: Res<world_sync::SharedWorld>,
+    scene: Res<LodSmokeScene>,
+    mut done: Local<bool>,
+) {
+    if *done {
+        return;
+    }
+    let mut world = world.0.lock().unwrap();
+    if !world.is_loaded(IVec3::ZERO) {
+        return;
+    }
+    *done = true;
+    let cfg = &scene.config;
+
+    // Surface height under the S x S footprint of a block anchored at (x, z).
+    let footprint_top = |x: i32, z: i32, s: i32| -> i32 {
+        let mut h = i32::MIN;
+        for dz in 0..s {
+            for dx in 0..s {
+                h = h.max(cfg.surface_height(x + dx, z + dz));
+            }
+        }
+        h
+    };
+
+    let h = footprint_top(8, 8, 4);
+    world.place_block(IVec3::new(8, h + 1, 8), 1, BlockSize::S4).unwrap();
+    let h = footprint_top(13, 8, 2);
+    world.place_block(IVec3::new(13, h + 1, 8), 4, BlockSize::S2).unwrap();
+    for x in 16..20 {
+        let h = footprint_top(x, 8, 1);
+        world.place_block(IVec3::new(x, h + 1, 8), 3, BlockSize::S1).unwrap();
+    }
+}
+
+/// Fires once every Lod0 chunk has a mesh AND the coarse ring has fully
+/// converged (with a wall-clock fallback so the gate can never hang).
+fn capture_lod_when_ready(
+    time: Res<Time>,
+    mut taken: Local<bool>,
+    entities: Res<world_sync::ChunkEntities>,
+    lod: Res<LodWorldManager>,
+    mut commands: Commands,
+) {
+    if *taken {
+        return;
+    }
+    let converged = entities.map.len() >= EXPECTED_LOD0_CHUNKS
+        && lod.rendered.len() >= EXPECTED_COARSE_CHUNKS;
+    if time.elapsed_secs() < 6.0 || (!converged && time.elapsed_secs() < 40.0) {
+        return;
+    }
+    *taken = true;
+    commands
+        .spawn(Screenshot::primary_window())
+        .observe(save_to_disk("smoke_test_lod.png"))
+        .observe(mark_saved);
 }

@@ -22,6 +22,9 @@ struct VoxelLightMaterial {
     sun_color: vec4<f32>,
     torch_color: vec4<f32>,
     min_ambient: f32,
+    fog_start: f32,
+    fog_end: f32,
+    fog_color: vec4<f32>,
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VoxelLightMaterial;
@@ -85,6 +88,18 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
         albedo.rgb * (direct * shade + vec3<f32>(material.min_ambient)),
         albedo.a,
     );
+
+    // Material-owned linear distance fog: blends distant fragments into the
+    // sky color so coarse-LOD ring loading at the horizon is invisible.
+    // `fog_start >= fog_end` (or absurdly large values) disables the blend.
+    let fog_span = max(material.fog_end - material.fog_start, 0.0001);
+    let fog_t = clamp(
+        (distance(input.world_position, view_bindings::view.world_position.xyz)
+            - material.fog_start) / fog_span,
+        0.0,
+        1.0,
+    );
+    color = mix(color, material.fog_color, fog_t);
 
     @if(DISTANCE_FOG)
     color = apply_fog(

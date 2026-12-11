@@ -68,8 +68,14 @@ pub struct TerrainStream {
 }
 
 /// Installs the world-sync pipeline for `world`. When `terrain` is given,
-/// chunks are also streamed in around [`StreamingCenter`] on the compute pool.
-pub fn build(app: &mut App, world: VoxelWorld, terrain: Option<TerrainConfig>) {
+/// chunks are also streamed in around [`StreamingCenter`] on the compute pool,
+/// out to `lod0_radius` chunks (the full-detail core of the LOD rings).
+pub fn build(
+    app: &mut App,
+    world: VoxelWorld,
+    terrain: Option<TerrainConfig>,
+    lod0_radius: i32,
+) {
     material::build(app);
     app.insert_resource(SharedWorld(Arc::new(Mutex::new(world))))
         .init_resource::<MeshChannel>()
@@ -80,7 +86,7 @@ pub fn build(app: &mut App, world: VoxelWorld, terrain: Option<TerrainConfig>) {
         let (tx, rx) = mpsc::channel();
         app.insert_resource(StreamingCenter(IVec3::ZERO)).insert_resource(TerrainStream {
             config,
-            radius: 4,
+            radius: lod0_radius.max(1),
             generated: HashSet::new(),
             tx,
             rx: Mutex::new(rx),
@@ -99,6 +105,11 @@ fn setup_block_assets(
         sun_color: LinearRgba::WHITE,
         torch_color: LinearRgba::WHITE,
         min_ambient: 0.1,
+        // Fog off until something (the LOD manager) pushes real distances:
+        // the shader's blend saturates at t = 0 for any sane draw distance.
+        fog_start: 1e9,
+        fog_end: 1e9 + 1.0,
+        fog_color: LinearRgba::WHITE,
         block_atlas: atlas,
     });
     commands.insert_resource(BlockAssets { material });
@@ -140,6 +151,14 @@ fn receive_terrain(world: Res<SharedWorld>, stream: Res<TerrainStream>) {
     }
 }
 
+impl TerrainStream {
+    /// Forgets that `coord` was generated so it can be streamed again after the
+    /// LOD manager released its Lod0 memory.
+    pub fn forget(&mut self, coord: IVec3) {
+        self.generated.remove(&coord);
+    }
+}
+
 /// Snapshots every dirty chunk and spawns a background meshing task for it.
 /// Dirty flags clear at snapshot time; later edits re-dirty and re-mesh.
 fn queue_dirty_chunks(world: Res<SharedWorld>, channel: ResMut<MeshChannel>) {
@@ -158,8 +177,9 @@ fn queue_dirty_chunks(world: Res<SharedWorld>, channel: ResMut<MeshChannel>) {
 }
 
 /// Applies finished meshes to chunk entities (spawn on first sight, replace
-/// the `Mesh3d` handle on updates).
-fn receive_meshes(
+/// the `Mesh3d` handle on updates). `pub` so the LOD manager can chain its
+/// ring transitions after this frame's Lod0 mesh arrivals.
+pub fn receive_meshes(
     channel: ResMut<MeshChannel>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,

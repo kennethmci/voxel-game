@@ -1,10 +1,11 @@
 //! `voxel_client` entry point: CLI args + app assembly.
 //!
-//! `--smoke-test` runs the deterministic diorama/screenshot harness;
-//! otherwise the interactive viewer starts (terrain + player arrive in
-//! Phase 4).
+//! `--smoke-test` runs the deterministic diorama/screenshot harness,
+//! `--smoke-test-lod` the LOD-ring distance-horizon harness; otherwise the
+//! interactive viewer starts (terrain + player arrive in Phase 4).
 
 mod debris;
+mod lod_manager;
 mod material;
 mod player;
 mod smoke_test;
@@ -17,6 +18,7 @@ use voxel_core::terrain::TerrainConfig;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke-test");
+    let smoke_lod = args.iter().any(|a| a == "--smoke-test-lod");
     let seed = args
         .iter()
         .position(|a| a == "--seed")
@@ -48,17 +50,26 @@ fn main() {
 
     if smoke {
         smoke_test::build(&mut app);
+    } else if smoke_lod {
+        smoke_test::build_lod(&mut app, seed);
     } else {
         build_interactive(&mut app, seed);
     }
     app.run();
 }
 
-/// Interactive mode: procedural terrain streamed around the player plus the
-/// first-person controller.
+/// Interactive mode: procedural terrain streamed around the player, the
+/// concentric Lod1–Lod3 rings beyond it, plus the first-person controller.
 fn build_interactive(app: &mut App, seed: u32) {
     let config = TerrainConfig { seed, ..default() };
-    world_sync::build(app, voxel_core::world::VoxelWorld::new(), Some(config.clone()));
+    let lod = lod_manager::LodConfig::default();
+    world_sync::build(
+        app,
+        voxel_core::world::VoxelWorld::new(),
+        Some(config.clone()),
+        lod.lod0_radius,
+    );
+    lod_manager::build(app, lod, config.clone());
     player::build(app);
 
     app.add_systems(Startup, move |mut commands: Commands| {

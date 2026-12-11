@@ -7,7 +7,8 @@
 //! PBR lighting, shadows, or prepass are involved.
 //!
 //! Bindings (material group 3):
-//!   0 uniform  `sun_color` / `torch_color` / `min_ambient`
+//!   0 uniform  `sun_color` / `torch_color` / `min_ambient` / `fog_start` /
+//!              `fog_end` / `fog_color`
 //!   3 texture  16x16 block texture array, one layer per `block_id`
 //!   4 sampler  nearest + repeat, so `uv > 1.0` tiles without bleeding
 //!
@@ -37,8 +38,8 @@ pub const VOXEL_LIGHT_SHADER: &str = "shaders/voxel_light.wesl";
 pub const ATTRIBUTE_BLOCK: MeshVertexAttribute =
     MeshVertexAttribute::new("BlockId", 945_312_347, VertexFormat::Float32);
 
-/// Skylight + blocklight material. All three uniforms share binding 0, which
-/// makes the `AsBindGroup` derive merge them into a single buffer, so the WGSL
+/// Skylight + blocklight material. All uniforms share binding 0, which makes
+/// the `AsBindGroup` derive merge them into a single buffer, so the WGSL
 /// struct's member names and order must match these fields exactly.
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, PartialEq)]
 pub struct VoxelLightMaterial {
@@ -51,6 +52,17 @@ pub struct VoxelLightMaterial {
     /// Flat floor added under both channels so caves never read as pure black.
     #[uniform(0)]
     pub min_ambient: f32,
+    /// Linear distance fog start (world units from the camera). Defaults far
+    /// enough out to be a no-op; the LOD manager pushes the ring-edge values.
+    #[uniform(0)]
+    pub fog_start: f32,
+    /// Linear distance fog end; fragments at or beyond are pure `fog_color`.
+    #[uniform(0)]
+    pub fog_end: f32,
+    /// Color distant fragments blend into — must match the sky/clear color so
+    /// coarse-LOD ring loading at the horizon is invisible.
+    #[uniform(0)]
+    pub fog_color: LinearRgba,
     /// 16x16 texture array, layer index == `block_id`.
     #[texture(3, dimension = "2d_array")]
     #[sampler(4)]
