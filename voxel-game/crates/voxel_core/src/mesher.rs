@@ -28,6 +28,7 @@
 use glam::IVec3;
 
 use crate::chunk::LightLevel;
+use crate::lod::{LodCell, LodChunk};
 use crate::types::{CellData, FaceDir, CHUNK_SIZE, PADDED_SIZE, PADDED_VOLUME};
 use crate::world::VoxelWorld;
 
@@ -80,6 +81,138 @@ impl PaddedChunk {
             }
         }
         Self { cells, light }
+    }
+}
+
+/// What the mesher needs to read from a padded grid: solidity and packed
+/// light at padded coordinates. Implemented by both the full-detail
+/// [`PaddedChunk`] and the coarse [`PaddedLodGrid`] so corner-light/AO math is
+/// written exactly once.
+pub trait LightGrid {
+    fn solid_at(&self, p: IVec3) -> bool;
+    fn light_at(&self, p: IVec3) -> LightLevel;
+}
+
+impl LightGrid for PaddedChunk {
+    #[inline]
+    fn solid_at(&self, p: IVec3) -> bool {
+        !self.get(p).is_air()
+    }
+    #[inline]
+    fn light_at(&self, p: IVec3) -> LightLevel {
+        self.get_light(p)
+    }
+}
+
+/// Padded `(dim + 2)³` snapshot of a coarse [`LodChunk`] plus a one-macro-cell
+/// halo of same-level horizontal neighbors, mirroring [`PaddedChunk`] for the
+/// distant rings. Missing neighbors read as air (and dark), which makes the
+/// chunk mesh standalone; the client supplies same-level neighbors so shared
+/// boundary faces cull exactly like across a Lod0 halo.
+pub struct PaddedLodGrid {
+    dim: usize,
+    stride: usize,
+    cells: Vec<LodCell>,
+}
+
+/// Side order for [`PaddedLodGrid::from_chunk`] neighbors and
+/// [`LodMeshOptions::skirts`]: `+X, -X, +Z, -Z`.
+pub const LOD_SIDES: [FaceDir; 4] = [FaceDir::Px, FaceDir::Nx, FaceDir::Pz, FaceDir::Nz];
+
+impl PaddedLodGrid {
+    #[inline]
+    fn index(&self, p: IVec3) -> usize {
+        debug_assert!(
+            (0..self.stride as i32).contains(&p.x)
+                && (0..self.stride as i32).contains(&p.y)
+                && (0..self.stride as i32).contains(&p.z)
+        );
+        p.x as usize
+            + p.y as usize * self.stride
+            + p.z as usize * self.stride * self.stride
+    }
+
+    /// Cell at a padded coordinate (`0..dim + 2`).
+    #[inline]
+    pub fn get(&self, p: IVec3) -> LodCell {
+        self.cells[self.index(p)]
+    }
+
+    /// Inner macro-grid edge length.
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Copies `chunk` plus horizontal halos from `neighbors` (in
+    /// [`LOD_SIDES`] order). Neighbors must share the chunk's level.
+    pub fn from_chunk(chunk: &LodChunk, neighbors: [Option<&LodChunk>; 4]) -> Self {
+        let dim = chunk.dim;
+        let stride = dim + 2;
+        let mut cells = vec![LodCell::default(); stride * stride * stride];
+        // Interior lives at padded coords `1..=dim` (same convention as
+        // `PaddedChunk`'s 34³ snapshot).
+        for z in 0..dim {
+            for y in 0..dim {
+                for x in 0..dim {
+                    let src = IVec3::new(x as i32, y as i32, z as i32);
+                    let i = (x + 1) + (y + 1) * stride + (z + 1) * stride * stride;
+                    cells[i] = chunk.get(src);
+                }
+            }
+        }
+        // +X halo column <- neighbor's x = 0 column.
+        if let Some(n) = neighbors[0] {
+            debug_assert_eq!(n.dim, dim);
+            for z in 0..dim {
+                for y in 0..dim {
+                    let i = (dim + 1) + (y + 1) * stride + (z + 1) * stride * stride;
+                    cells[i] = n.get(IVec3::new(0, y as i32, z as i32));
+                }
+            }
+        }
+        // -X halo column <- neighbor's x = dim - 1 column.
+        if let Some(n) = neighbors[1] {
+            debug_assert_eq!(n.dim, dim);
+            for z in 0..dim {
+                for y in 0..dim {
+                    let i = 0 + (y + 1) * stride + (z + 1) * stride * stride;
+                    cells[i] = n.get(IVec3::new(dim as i32 - 1, y as i32, z as i32));
+                }
+            }
+        }
+        // +Z halo column <- neighbor's z = 0 column.
+        if let Some(n) = neighbors[2] {
+            debug_assert_eq!(n.dim, dim);
+            for y in 0..dim {
+                for x in 0..dim {
+                    let i = (x + 1) + (y + 1) * stride + (dim + 1) * stride * stride;
+                    cells[i] = n.get(IVec3::new(x as i32, y as i32, 0));
+                }
+            }
+        }
+        // -Z halo column <- neighbor's z = dim - 1 column.
+        if let Some(n) = neighbors[3] {
+            debug_assert_eq!(n.dim, dim);
+            for y in 0..dim {
+                for x in 0..dim {
+                    let i = (x + 1) + (y + 1) * stride;
+                    cells[i] = n.get(IVec3::new(x as i32, y as i32, dim as i32 - 1));
+                }
+            }
+        }
+        Self { dim, stride, cells }
+    }
+}
+
+impl LightGrid for PaddedLodGrid {
+    #[inline]
+    fn solid_at(&self, p: IVec3) -> bool {
+        !self.get(p).is_air()
+    }
+    #[inline]
+    fn light_at(&self, p: IVec3) -> LightLevel {
+        self.get(p).light_level()
     }
 }
 
@@ -164,6 +297,81 @@ impl ChunkMesh {
         };
         self.indices.extend_from_slice(&indices);
     }
+
+    /// Like [`ChunkMesh::push_quad`], but every position and UV coordinate is
+    /// multiplied by `scale`: one macro-cell spans `scale` world units and
+    /// tiles the texture `scale` times, exactly like an `S x S` block at full
+    /// detail (Repeat addressing makes the absolute phase irrelevant).
+    fn push_quad_scaled(
+        &mut self,
+        face: &FaceSpec,
+        min: IVec3,
+        dim: IVec3,
+        scale: f32,
+        block_id: u16,
+        corners: [VertexLight; 4],
+    ) {
+        let base = self.vertices.len() as u32;
+        let n = face.dir.normal();
+        let dims = [dim.x as f32, dim.y as f32, dim.z as f32];
+        for (i, c) in face.corners.iter().enumerate() {
+            let position = [
+                (min.x as f32 + c[0] * dims[0]) * scale,
+                (min.y as f32 + c[1] * dims[1]) * scale,
+                (min.z as f32 + c[2] * dims[2]) * scale,
+            ];
+            self.vertices.push(MeshVertex {
+                position,
+                normal: [n.x as f32, n.y as f32, n.z as f32],
+                uv: [position[face.u_axis], position[face.v_axis]],
+                block_id,
+                color: corners[i].color(face.shade),
+            });
+        }
+        let ao = |i: usize| corners[i].ao;
+        let indices: [u32; 6] = if ao(0) + ao(2) > ao(1) + ao(3) {
+            [base, base + 1, base + 2, base + 2, base + 3, base]
+        } else {
+            [base + 1, base + 2, base + 3, base + 3, base, base + 1]
+        };
+        self.indices.extend_from_slice(&indices);
+    }
+
+    /// One crack-sealing skirt: a vertical quad hanging below a coarse
+    /// boundary cell's face, in that face's plane. `corners` are the four
+    /// positions in CCW order seen from outside, `uv_axes` names the position
+    /// components feeding `u`/`v`.
+    fn push_skirt_quad(
+        &mut self,
+        dir: FaceDir,
+        corners: [[f32; 3]; 4],
+        uv_axes: (usize, usize),
+        block_id: u16,
+        light: LightLevel,
+    ) {
+        let base = self.vertices.len() as u32;
+        let n = dir.normal();
+        let shade = face_shade(dir);
+        // Flat lighting: the cell's own aggregated light, no AO (the skirt is
+        // a crack seal, not terrain silhouette).
+        let corner = VertexLight {
+            sky_sum: light.skylight() as u16,
+            sky_n: 1,
+            block_sum: light.blocklight() as u16,
+            block_n: 1,
+            ao: 3,
+        };
+        for c in corners {
+            self.vertices.push(MeshVertex {
+                position: c,
+                normal: [n.x as f32, n.y as f32, n.z as f32],
+                uv: [c[uv_axes.0], c[uv_axes.1]],
+                block_id,
+                color: corner.color(shade),
+            });
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 3, base]);
+    }
 }
 
 /// One cardinal face: CCW corner offsets (viewed from outside) plus which
@@ -224,8 +432,8 @@ impl VertexLight {
 /// The four cells sharing that corner on the exterior side are the air cell in
 /// front of the face (`forward_air`) plus `side1`, `side2` and `corner` one
 /// step out along the face normal; `side1`/`side2`/`corner` are the occluders.
-fn corner_light(
-    padded: &PaddedChunk,
+fn corner_light<G: LightGrid>(
+    grid: &G,
     forward: IVec3,
     u_axis: usize,
     v_axis: usize,
@@ -243,9 +451,9 @@ fn corner_light(
     corner[u_axis] += su;
     corner[v_axis] += sv;
 
-    let side1_solid = !padded.get(side1).is_air();
-    let side2_solid = !padded.get(side2).is_air();
-    let corner_solid = !padded.get(corner).is_air();
+    let side1_solid = grid.solid_at(side1);
+    let side2_solid = grid.solid_at(side2);
+    let corner_solid = grid.solid_at(corner);
 
     // Both occluders touching the same edge crush the corner completely.
     let ao = if side1_solid && side2_solid {
@@ -264,7 +472,7 @@ fn corner_light(
         if solid {
             continue;
         }
-        let light = padded.get_light(pos);
+        let light = grid.light_at(pos);
         out.sky_sum += light.skylight() as u16;
         out.sky_n += 1;
         out.block_sum += light.blocklight() as u16;
@@ -458,6 +666,256 @@ pub fn mesh_padded(padded: &PaddedChunk) -> ChunkMesh {
 /// Convenience: snapshot + mesh one chunk of `world` in one call.
 pub fn mesh_chunk(world: &VoxelWorld, coord: IVec3) -> ChunkMesh {
     mesh_padded(&PaddedChunk::from_world(world, coord))
+}
+
+// -- Coarse (LOD) meshing -----------------------------------------------------
+
+/// Options for [`mesh_lod`].
+pub struct LodMeshOptions {
+    /// World-space edge length of one macro-cell (`level.step() as f32`).
+    pub scale: f32,
+    /// Emit crack-sealing skirts on the `+X, -X, +Z, -Z` outer boundary sides
+    /// (in [`LOD_SIDES`] order) — the sides that face a finer LOD ring.
+    pub skirts: [bool; 4],
+}
+
+/// How far (in `scale` units) a boundary skirt hangs below its cell's bottom.
+pub const SKIRT_DROP: f32 = 0.5;
+
+/// Outward offset (world units) applied to boundary faces on skirted sides so
+/// coarse geometry always wins the depth test against a coplanar finer-ring
+/// face at the same ring boundary plane.
+pub const SEAM_NUDGE: f32 = 0.05;
+
+/// Meshes a padded coarse grid at `scale` world units per macro-cell.
+///
+/// Structurally this is [`mesh_padded`] on a `dim³` grid with every position
+/// and UV multiplied by `scale`, so a distant `4x4` or `8x8` terrain block
+/// tiles the texture like an equivalently sized full-detail block instead of
+/// stretching it. Greedy rectangles merge adjacent exposed faces that share
+/// both `block_id` and per-corner light, keeping vertex counts minimal at
+/// long render distances. When `skirts` are enabled on a side, the bottommost
+/// exposed boundary face of each column also extrudes a downward skirt sealing
+/// the T-junction slot against the finer ring, and that side's faces are
+/// nudged outward to defeat coplanar z-fighting.
+pub fn mesh_lod(grid: &PaddedLodGrid, opts: &LodMeshOptions) -> ChunkMesh {
+    let dim = grid.dim();
+    let scale = opts.scale;
+    let plane = dim * dim;
+    let mut mesh = ChunkMesh::default();
+    let mut corners: Vec<Corners> = vec![[VertexLight::default(); 4]; plane];
+    for face in &FACE_SPECS {
+        let n = face.dir.normal();
+        let n_axis = 3 - face.u_axis - face.v_axis;
+        for k in 0..dim as i32 {
+            let mut ids = vec![0u16; plane];
+            let mut exposed = false;
+            for v in 0..dim as i32 {
+                for u in 0..dim as i32 {
+                    let mut p = IVec3::ZERO;
+                    p[n_axis] = k;
+                    p[face.u_axis] = u;
+                    p[face.v_axis] = v;
+                    let cell = grid.get(p + IVec3::ONE);
+                    if !cell.is_air() && grid.get(p + IVec3::ONE + n).is_air() {
+                        ids[v as usize * dim + u as usize] = cell.block_id;
+                        exposed = true;
+                    }
+                }
+            }
+            if !exposed {
+                continue;
+            }
+
+            for v in 0..dim as i32 {
+                for u in 0..dim as i32 {
+                    let i = v as usize * dim + u as usize;
+                    if ids[i] == 0 {
+                        continue;
+                    }
+                    let mut forward = IVec3::ONE + n;
+                    forward[n_axis] += k;
+                    forward[face.u_axis] += u;
+                    forward[face.v_axis] += v;
+                    corners[i] = [
+                        corner_light(grid, forward, face.u_axis, face.v_axis, 0, 0),
+                        corner_light(grid, forward, face.u_axis, face.v_axis, 1, 0),
+                        corner_light(grid, forward, face.u_axis, face.v_axis, 0, 1),
+                        corner_light(grid, forward, face.u_axis, face.v_axis, 1, 1),
+                    ];
+                }
+            }
+
+            let mut claimed = vec![false; plane];
+            for v in 0..dim {
+                for u in 0..dim {
+                    let i = v * dim + u;
+                    if ids[i] == 0 || claimed[i] {
+                        continue;
+                    }
+                    let id = ids[i];
+                    let seed = uniform_corners(&corners[i]);
+                    let same = |cell: usize| -> bool {
+                        ids[cell] == id
+                            && !claimed[cell]
+                            && seed.is_some()
+                            && uniform_corners(&corners[cell]) == seed
+                    };
+
+                    let mut w = 1;
+                    while u + w < dim && same(v * dim + u + w) {
+                        w += 1;
+                    }
+                    let mut h = 1;
+                    while v + h < dim {
+                        let row = (v + h) * dim + u;
+                        if (0..w).all(|du| same(row + du)) {
+                            h += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for dv in 0..h {
+                        for du in 0..w {
+                            claimed[(v + dv) * dim + u + du] = true;
+                        }
+                    }
+
+                    let mut min = IVec3::ZERO;
+                    min[n_axis] = k;
+                    min[face.u_axis] = u as i32;
+                    min[face.v_axis] = v as i32;
+                    let quad = match seed {
+                        Some(v) => [v; 4],
+                        None => std::array::from_fn(|idx| {
+                            let c = face.corners[idx];
+                            corners[i][c[face.u_axis] as usize + 2 * c[face.v_axis] as usize]
+                        }),
+                    };
+                    let mut dimv = IVec3::ONE;
+                    dimv[face.u_axis] = w as i32;
+                    dimv[face.v_axis] = h as i32;
+                    mesh.push_quad_scaled(face, min, dimv, scale, id, quad);
+                }
+            }
+        }
+    }
+
+    if opts.skirts.iter().any(|s| *s) {
+        emit_border_skirts(&mut mesh, grid, opts);
+        apply_seam_nudge(&mut mesh, grid.dim(), opts);
+    }
+    mesh
+}
+
+/// Emits the downward crack-sealing skirts on flagged boundary sides.
+///
+/// For each solid cell on the side's boundary plane whose outward neighbor is
+/// air (exposed side face) *and* whose cell below is not solid (bottom edge of
+/// the exposed run — otherwise the skirt would z-fight with the cell below's
+/// own face), a vertical quad hangs `SKIRT_DROP * scale` below the cell in the
+/// face plane, carrying the cell's material and light.
+fn emit_border_skirts(mesh: &mut ChunkMesh, grid: &PaddedLodGrid, opts: &LodMeshOptions) {
+    let dim = grid.dim() as i32;
+    let scale = opts.scale;
+    let drop = SKIRT_DROP * scale;
+    // (side, boundary axis, boundary cell index, outward sign, u-axis)
+    let sides = [
+        (FaceDir::Px, 0usize, dim - 1, 1i32, 2usize),
+        (FaceDir::Nx, 0usize, 0, -1, 2),
+        (FaceDir::Pz, 2usize, dim - 1, 1, 0),
+        (FaceDir::Nz, 2usize, 0, -1, 0),
+    ];
+    for (si, (dir, axis, plane_cell, sign, u_axis)) in sides.into_iter().enumerate() {
+        if !opts.skirts[si] {
+            continue;
+        }
+        for h in 0..dim {
+            // `h` walks the side's horizontal axis; `y` the vertical one.
+            for y in 0..dim {
+                let mut cell_p = IVec3::ONE;
+                cell_p[axis] = plane_cell + 1;
+                cell_p[u_axis] = h + 1;
+                cell_p[1] = y + 1;
+                let cell = grid.get(cell_p);
+                if cell.is_air() {
+                    continue;
+                }
+                let mut out = cell_p;
+                out[axis] += sign;
+                if !grid.get(out).is_air() {
+                    continue; // face culled by a same-level neighbor
+                }
+                if y > 0 {
+                    let mut below = cell_p;
+                    below[1] -= 1;
+                    if !grid.get(below).is_air() {
+                        continue; // the cell below's own face already covers this edge
+                    }
+                }
+
+                let plane = if sign > 0 {
+                    (plane_cell + 1) as f32 * scale
+                } else {
+                    0.0
+                };
+                let (u0, u1) = (h as f32 * scale, (h + 1) as f32 * scale);
+                let (v0, v_lo) = (y as f32 * scale, y as f32 * scale - drop);
+                // CCW seen from outside, per side (see tests for winding proof).
+                let corners = match dir {
+                    FaceDir::Px => [
+                        [plane, v_lo, u0],
+                        [plane, v0, u0],
+                        [plane, v0, u1],
+                        [plane, v_lo, u1],
+                    ],
+                    FaceDir::Nx => [
+                        [plane, v_lo, u0],
+                        [plane, v_lo, u1],
+                        [plane, v0, u1],
+                        [plane, v0, u0],
+                    ],
+                    FaceDir::Pz => [
+                        [u0, v_lo, plane],
+                        [u1, v_lo, plane],
+                        [u1, v0, plane],
+                        [u0, v0, plane],
+                    ],
+                    FaceDir::Nz => [
+                        [u0, v_lo, plane],
+                        [u0, v0, plane],
+                        [u1, v0, plane],
+                        [u1, v_lo, plane],
+                    ],
+                    _ => unreachable!("skirts are horizontal sides only"),
+                };
+                mesh.push_skirt_quad(dir, corners, (u_axis, 1), cell.block_id, cell.light_level());
+            }
+        }
+    }
+}
+
+/// Pushes boundary faces on skirted sides `SEAM_NUDGE` outward so a coarse
+/// face that lands exactly in the same plane as a finer-ring face always wins
+/// the depth test instead of z-fighting with it.
+fn apply_seam_nudge(mesh: &mut ChunkMesh, dim: usize, opts: &LodMeshOptions) {
+    let outer = dim as f32 * opts.scale;
+    let sides = [
+        (opts.skirts[0], 0usize, outer, 1.0f32),
+        (opts.skirts[1], 0, 0.0, -1.0),
+        (opts.skirts[2], 2, outer, 1.0),
+        (opts.skirts[3], 2, 0.0, -1.0),
+    ];
+    for (enabled, axis, plane, sign) in sides {
+        if !enabled {
+            continue;
+        }
+        for v in mesh.vertices.iter_mut() {
+            if v.normal[axis] * sign > 0.0 && (v.position[axis] - plane).abs() < 1e-4 {
+                v.position[axis] += sign * SEAM_NUDGE;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -909,6 +1367,183 @@ mod tests {
         assert!(
             diagonals.contains(&'a') && diagonals.contains(&'b'),
             "both diagonals must appear once AO varies: {diagonals:?}"
+        );
+    }
+
+    // -- Coarse (LOD) meshing ---------------------------------------------------
+
+    use crate::lod::{LodCell, LodChunk, LodLevel};
+
+    fn lod_cell(id: u16) -> LodCell {
+        LodCell { block_id: id, light: 15 << 4 }
+    }
+
+    /// Quads whose first vertex has the given normal and lies on `plane`
+    /// along `axis`.
+    fn quads_at(mesh: &ChunkMesh, normal: [f32; 3], axis: usize, plane: f32) -> Vec<[f32; 3]> {
+        mesh.vertices
+            .chunks(4)
+            .filter(|q| q[0].normal == normal && (q[0].position[axis] - plane).abs() < 1e-4)
+            .map(|q| q[0].position)
+            .collect()
+    }
+
+    #[test]
+    fn test_lod_mesher_scale_and_uvs() {
+        // A lone solid macro-cell in a Lod2 chunk (step 4, dim 8).
+        let mut chunk = LodChunk::new(LodLevel::Lod2);
+        chunk.set(IVec3::new(0, 0, 0), lod_cell(1));
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let mesh = mesh_lod(&grid, &LodMeshOptions { scale: 4.0, skirts: [false; 4] });
+        assert_eq!(mesh.quad_count(), 6, "a lone macro-cell has 6 faces");
+
+        let face: Vec<&MeshVertex> =
+            mesh.vertices.iter().filter(|v| v.normal == [1.0, 0.0, 0.0]).collect();
+        assert_eq!(face.len(), 4);
+        for v in &face {
+            assert_eq!(v.position[0], 4.0, "+X face sits at (cell + 1) * scale");
+            for p in [v.position[1], v.position[2]] {
+                assert!((0.0..=4.0).contains(&p), "quad positions span 4.0 world units");
+            }
+            for u in v.uv {
+                assert!((0.0..=4.0).contains(&u), "UVs span 0.0..=4.0 (scale-tiled)");
+            }
+        }
+        let hi = |get: &dyn Fn(&MeshVertex) -> f32| {
+            face.iter().fold(0.0f32, |m, v| m.max(get(v)))
+        };
+        assert_eq!(hi(&|v| v.position[1]), 4.0);
+        assert_eq!(hi(&|v| v.uv[0]), 4.0);
+        assert_eq!(hi(&|v| v.uv[1]), 4.0);
+
+        // A cell further along the grid lands at its scaled position.
+        let mut chunk = LodChunk::new(LodLevel::Lod2);
+        chunk.set(IVec3::new(2, 0, 0), lod_cell(1));
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let mesh = mesh_lod(&grid, &LodMeshOptions { scale: 4.0, skirts: [false; 4] });
+        assert!(mesh
+            .vertices
+            .iter()
+            .any(|v| v.normal == [1.0, 0.0, 0.0] && v.position[0] == 12.0));
+    }
+
+    #[test]
+    fn test_lod_border_skirts() {
+        // A lone solid cell on the +X boundary of a Lod1 chunk (step 2,
+        // dim 16) whose outward side is air — the finer-ring side.
+        let mut chunk = LodChunk::new(LodLevel::Lod1);
+        chunk.set(IVec3::new(15, 3, 8), lod_cell(1));
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let base = mesh_lod(&grid, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
+        let skirted =
+            mesh_lod(&grid, &LodMeshOptions { scale: 2.0, skirts: [true, false, false, false] });
+
+        // Boundary faces on skirted sides are nudged outward by SEAM_NUDGE.
+        let plane = 32.0 + SEAM_NUDGE;
+        assert_eq!(quads_at(&base, [1.0, 0.0, 0.0], 0, 32.0).len(), 1, "the cell's own +X face");
+        let on_plane = quads_at(&skirted, [1.0, 0.0, 0.0], 0, plane);
+        assert_eq!(on_plane.len(), 2, "skirt adds one +X quad on the boundary plane");
+
+        // The skirt hangs 0.5 * scale = 1.0 below the cell's bottom edge (y = 6).
+        let skirt_min = skirted
+            .vertices
+            .chunks(4)
+            .filter(|q| q[0].normal == [1.0, 0.0, 0.0] && (q[0].position[0] - plane).abs() < 1e-4)
+            .flat_map(|q| q.iter().map(|v| v.position[1]))
+            .fold(f32::MAX, f32::min);
+        assert_eq!(skirt_min, 5.0, "skirt bottom = cell bottom - 0.5 * scale");
+        assert_eq!(skirted.quad_count(), base.quad_count() + 1);
+
+        // Every triangle (skirt included) winds consistently with its normal.
+        for tri in skirted.indices.chunks(3) {
+            let [a, b, c] = [
+                glam::Vec3::from(skirted.vertices[tri[0] as usize].position),
+                glam::Vec3::from(skirted.vertices[tri[1] as usize].position),
+                glam::Vec3::from(skirted.vertices[tri[2] as usize].position),
+            ];
+            let cross = (b - a).cross(c - a);
+            let n = glam::Vec3::from(skirted.vertices[tri[0] as usize].normal);
+            assert!(cross.dot(n) > 0.0, "skirt winding must face outward");
+        }
+
+        // Unflagged sides keep exactly their own faces.
+        assert_eq!(
+            skirted.vertices.iter().filter(|v| v.normal == [-1.0, 0.0, 0.0]).count(),
+            4,
+            "-X face untouched, no skirt there"
+        );
+    }
+
+    #[test]
+    fn skirt_only_seals_the_bottom_edge_of_a_run() {
+        // Two stacked boundary cells: only the lower one (bottom of the
+        // exposed run) gets a skirt — otherwise it would z-fight with the
+        // upper cell's own face.
+        let mut chunk = LodChunk::new(LodLevel::Lod1);
+        chunk.set(IVec3::new(15, 3, 8), lod_cell(1));
+        chunk.set(IVec3::new(15, 2, 8), lod_cell(1));
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let base = mesh_lod(&grid, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
+        let skirted =
+            mesh_lod(&grid, &LodMeshOptions { scale: 2.0, skirts: [true, false, false, false] });
+        // The run merges to one 1x2 face per side; exactly one skirt hangs
+        // below the run's bottom edge.
+        assert_eq!(
+            base.quad_count(),
+            6,
+            "stacked pair: shared faces culled, each face merges to one quad: {}",
+            base.quad_count()
+        );
+        assert_eq!(skirted.quad_count(), base.quad_count() + 1);
+        let skirt_min = skirted
+            .vertices
+            .chunks(4)
+            .filter(|q| q[0].normal == [1.0, 0.0, 0.0]
+                && (q[0].position[0] - (32.0 + SEAM_NUDGE)).abs() < 1e-4)
+            .flat_map(|q| q.iter().map(|v| v.position[1]))
+            .fold(f32::MAX, f32::min);
+        assert_eq!(skirt_min, 3.0, "skirt seals below the run's bottom edge (y = 4)");
+    }
+
+    #[test]
+    fn lod_greedy_merge_collapses_flat_coarse_terrain() {
+        // Bottom half of a Lod2 chunk solid with uniform light: every face is
+        // one evenly-lit rectangle, so the whole box collapses to 6 quads.
+        let mut chunk = LodChunk::new(LodLevel::Lod2);
+        for z in 0..8 {
+            for x in 0..8 {
+                for y in 0..4 {
+                    chunk.set(IVec3::new(x, y, z), lod_cell(3));
+                }
+            }
+        }
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let mesh = mesh_lod(&grid, &LodMeshOptions { scale: 4.0, skirts: [false; 4] });
+        assert_eq!(mesh.quad_count(), 6, "greedy merge across 8x8 macro-faces");
+        assert_eq!(quads_at(&mesh, [0.0, 1.0, 0.0], 1, 16.0).len(), 1, "one merged top quad");
+    }
+
+    #[test]
+    fn lod_neighbor_halo_culls_shared_boundary_faces() {
+        // Two adjacent Lod1 chunks, both solid at their shared boundary: with
+        // the neighbor supplied, neither draws faces into the seam.
+        let mut a = LodChunk::new(LodLevel::Lod1);
+        let mut b = LodChunk::new(LodLevel::Lod1);
+        for y in 0..16 {
+            a.set(IVec3::new(15, y, 8), lod_cell(1));
+            b.set(IVec3::new(0, y, 8), lod_cell(1));
+        }
+        let alone = PaddedLodGrid::from_chunk(&a, [None; 4]);
+        let meshed_alone = mesh_lod(&alone, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
+        assert!(
+            quads_at(&meshed_alone, [1.0, 0.0, 0.0], 0, 32.0).len() >= 1,
+            "without the neighbor the +X boundary face is drawn"
+        );
+        let with_n = PaddedLodGrid::from_chunk(&a, [Some(&b), None, None, None]);
+        let meshed = mesh_lod(&with_n, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
+        assert!(
+            quads_at(&meshed, [1.0, 0.0, 0.0], 0, 32.0).is_empty(),
+            "the same-level neighbor must cull the shared face (no coplanar z-fight)"
         );
     }
 }
