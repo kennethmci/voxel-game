@@ -71,6 +71,7 @@ fn build_interactive(app: &mut App, seed: u32) {
     );
     lod_manager::build(app, lod, config.clone());
     player::build(app);
+    add_shot_hook(app);
 
     app.add_systems(Startup, move |mut commands: Commands| {
         commands.insert_resource(ClearColor(player::SKY_COLOR));
@@ -90,4 +91,60 @@ fn build_interactive(app: &mut App, seed: u32) {
             ..default()
         });
     });
+}
+
+/// Headless screenshot hook for debugging shared views:
+/// `VOXEL_SHOT=1` captures the window after 5 s and exits;
+/// `VOXEL_SHOT_VIEW="x,y,z,yaw_deg,pitch_deg"` teleports the player there
+/// (flying) on the first frame, so a screenshot's HUD readout can be
+/// reproduced exactly.
+fn add_shot_hook(app: &mut App) {
+    if std::env::var("VOXEL_SHOT").is_err() {
+        return;
+    }
+    use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
+    #[derive(Resource, Default)]
+    struct ShotState(bool);
+    app.init_resource::<ShotState>().add_systems(
+        Update,
+        (
+            |mut players: Query<(&mut Transform, &mut player::Player)>,
+             mut done: Local<bool>| {
+                if std::mem::replace(&mut *done, true) {
+                    return;
+                }
+                let Ok(view) = std::env::var("VOXEL_SHOT_VIEW") else { return };
+                let v: Vec<f32> =
+                    view.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if v.len() != 5 {
+                    return;
+                }
+                if let Ok((mut t, mut p)) = players.single_mut() {
+                    t.translation = Vec3::new(v[0], v[1], v[2]);
+                    p.yaw = v[3].to_radians();
+                    p.pitch = v[4].to_radians();
+                    p.flying = true;
+                    p.velocity = Vec3::ZERO;
+                }
+            },
+            |time: Res<Time>,
+             mut commands: Commands,
+             mut fired: Local<bool>,
+             shot: Res<ShotState>| {
+                if !*fired && time.elapsed_secs() > 5.0 {
+                    *fired = true;
+                    commands
+                        .spawn(Screenshot::primary_window())
+                        .observe(save_to_disk("hud_check.png"))
+                        .observe(|_: On<ScreenshotCaptured>, mut shot: ResMut<ShotState>| {
+                            shot.0 = true;
+                        });
+                }
+                if shot.0 {
+                    commands.write_message(AppExit::Success);
+                }
+            },
+        )
+            .chain(),
+    );
 }

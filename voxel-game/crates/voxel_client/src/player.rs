@@ -165,7 +165,8 @@ pub fn build(app: &mut App) {
     app.init_resource::<SelectedSize>()
         .init_resource::<PointerGrab>()
         .init_resource::<BlockDamage>()
-        .add_systems(Startup, (spawn_crosshair, spawn_crack_overlay))
+        .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
+        .add_systems(Startup, (spawn_crosshair, spawn_crack_overlay, spawn_debug_hud))
         .add_systems(
             Update,
             (
@@ -180,6 +181,7 @@ pub fn build(app: &mut App) {
                 block_interaction,
                 crack_overlay,
                 crosshair_visibility,
+                update_debug_hud,
             )
                 .chain(),
         );
@@ -686,6 +688,51 @@ fn crosshair_visibility(
             Visibility::Hidden
         };
     }
+}
+
+/// Top-left debug readout: exact camera position and look angles, so a
+/// shared screenshot pins down the vantage point for reproduction.
+#[derive(Component)]
+struct DebugHud;
+
+fn spawn_debug_hud(mut commands: Commands) {
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(10.0),
+            top: Val::Px(8.0),
+            ..default()
+        },
+        Text::new("pos ---  yaw ---  pitch ---"),
+        TextFont { font_size: bevy::text::FontSize::Px(14.0), ..default() },
+        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.9)),
+        DebugHud,
+    ));
+}
+
+fn update_debug_hud(
+    players: Query<(&Transform, &Player)>,
+    diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
+    mut hud: Query<&mut Text, With<DebugHud>>,
+) {
+    let (Ok((t, p)), Ok(mut text)) = (players.single(), hud.single_mut()) else {
+        return;
+    };
+    let fps = diagnostics
+        .get(&bevy::diagnostic::FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(|d| d.smoothed())
+        .unwrap_or(0.0);
+    text.0 = format!(
+        "pos {:.1}, {:.1}, {:.1}   chunk {},{}   yaw {:+.0}deg   pitch {:+.0}deg   fps {:.0}",
+        t.translation.x,
+        t.translation.y,
+        t.translation.z,
+        t.translation.x.floor() as i32 / 32,
+        t.translation.z.floor() as i32 / 32,
+        p.yaw.to_degrees(),
+        p.pitch.to_degrees(),
+        fps,
+    );
 }
 
 /// Alpha-blended crack materials (stages 0..=2) for the mining overlay.

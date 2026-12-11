@@ -72,6 +72,20 @@ spawned at Startup under a full-screen flex root `Node`. Visible only while
 aim ray, which is what block interaction uses, not the OS cursor.
 Requires the `bevy_ui_render` feature (see `bevy-020-gotchas.md`).
 
+## Debug HUD
+
+A top-left `Text` line (`spawn_debug_hud` / `update_debug_hud`) always
+visible in interactive mode:
+
+`pos x, y, z   chunk cx,cz   yaw ±Ndeg   pitch ±Ndeg   fps N`
+
+Exact camera position + look angles + smoothed FPS (`FrameTimeDiagnostics
+Plugin`), so a shared screenshot pins the vantage point for reproduction.
+Text rendering needs the `bevy_text` + `default_font` bevy features (with
+`default-features = false` text is silently invisible — see
+`bevy-020-gotchas.md`). The `°` glyph is missing from the FiraMono subset,
+hence `deg`.
+
 - **Crack overlay**: while a block is being mined, a slightly oversized
   (×1.004) alpha-blended cube with a procedural crack texture
   (`textures::crack_texture(stage)`, stages 0–2, `unlit`) wraps the block.
