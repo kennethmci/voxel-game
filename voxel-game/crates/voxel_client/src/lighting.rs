@@ -101,6 +101,25 @@ impl LightingQuality {
         self != Self::Low
     }
 
+    /// Subtle low-altitude ground fog density (`0` disables on Low).
+    pub fn ground_fog_density(self) -> f32 {
+        match self {
+            Self::Low => 0.0,
+            Self::Medium => 0.28,
+            Self::High => 0.34,
+        }
+    }
+
+    /// Volumetric shadow-map god-ray strength (`0` disables on Low).
+    /// Encodes both on/off and quality tier (Medium = subtle 6-step, High = 10-step).
+    pub fn god_ray_strength(self) -> f32 {
+        match self {
+            Self::Low => 0.0,
+            Self::Medium => 0.22,
+            Self::High => 0.30,
+        }
+    }
+
     /// Parse the `--lighting-quality low|medium|high` CLI value.
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
@@ -230,25 +249,40 @@ fn sync_bloom(
 }
 
 /// Writes the quality gains into the block material's `params1` vector
-/// (x = mist base Y, y = specular gain, z = micro-detail gain, w = sun gain).
+/// (x = mist base Y, y = specular gain, z = micro-detail gain, w = sun gain)
+/// and `params2.yzw` (y = ground fog density, z = ground fog base Y, w = god
+/// ray strength; `params2.x` is owned by `weather.rs` for rain puddles).
 /// Checks with `.get()` first so steady frames never trigger `AssetEvent::Modified`.
 fn sync_material_gains(
     config: Res<LightingConfig>,
+    water_cfg: Option<Res<crate::water::WaterConfig>>,
     assets: Option<Res<BlockAssets>>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
 ) {
     let Some(assets) = assets else { return };
     let q = config.quality;
-    let want = Vec4::new(
+    let want1 = Vec4::new(
         LightingConfig::MIST_BASE_Y,
         q.specular(),
         q.micro_detail(),
         LightingConfig::SUN_DIRECT_GAIN,
     );
-    if materials.get(&assets.material).is_none_or(|m| m.params1 == want) {
+    let sea_y = water_cfg.map_or(0.0, |w| w.sea_level);
+    let want2_y = q.ground_fog_density();
+    let want2_z = sea_y + 3.0;
+    let want2_w = q.god_ray_strength();
+    if materials.get(&assets.material).is_none_or(|m| {
+        m.params1 == want1
+            && m.params2.y == want2_y
+            && m.params2.z == want2_z
+            && m.params2.w == want2_w
+    }) {
         return;
     }
     if let Some(mut mat) = materials.get_mut(&assets.material) {
-        mat.params1 = want;
+        mat.params1 = want1;
+        mat.params2.y = want2_y;
+        mat.params2.z = want2_z;
+        mat.params2.w = want2_w;
     }
 }
