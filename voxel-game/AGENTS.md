@@ -23,6 +23,18 @@ sizes (1×1×1, 2×2×2, 4×4×4) on a shared 1×1×1 grid. See
    commit a tree where `cargo test -p voxel_core` fails, and say in the report
    which gates were run. `git commit` freely; **only `git push` when the user
    asks.**
+6. **Settings-screen readiness: every feature ships 3 detail levels.** Any
+   feature with a visible render or perf cost must expose exactly three
+   quality levels (Low / Medium / High) as ONE knob a future settings screen
+   can write at runtime: a preset enum carrying the per-level values (pattern:
+   `sky::CloudQuality`), held on a `Resource` config field (pattern:
+   `CloudConfig::quality`), and consumed as *data* — uniforms, budgets, radii
+   — never hardcoded constants in shaders or loops. Switching a level must
+   need no recompile (remeshing or a one-time pipeline rebuild is fine; a
+   rebuild of the binary is not). Every knob also gets a
+   `--<feature>-quality low|medium|high` CLI override as the interim surface
+   (pattern: `--cloud-quality`), and must be documented in the feature's
+   `docs/` page and the Quick facts below.
 
 ## Repository
 
