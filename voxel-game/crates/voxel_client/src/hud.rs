@@ -6,10 +6,13 @@
 //! `--smoke-test` and `--smoke-test-lod` completely uncluttered.
 
 use bevy::app::AppExit;
+use bevy::ecs::system::SystemParam;
 use bevy::input::gamepad::{Gamepad, GamepadButton};
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use bevy::window::{
+    CursorGrabMode, CursorOptions, MonitorSelection, PrimaryWindow, WindowMode,
+};
 use voxel_core::blocks;
 use voxel_core::types::BlockSize;
 use voxel_core::vegetation::{VegLodConfig, VegQuality};
@@ -115,18 +118,27 @@ impl Hotbar {
     }
 }
 
-/// Global UI overlay state: settings modal visibility + debug HUD toggle.
+/// Global UI overlay state: settings modal visibility, controller focus row,
+/// and debug HUD toggle.
 #[derive(Resource, Debug)]
 pub struct UiState {
     pub settings_open: bool,
     pub show_debug: bool,
+    /// Focused row index in the Settings screen (`0..SETTINGS_ROW_COUNT`).
+    pub settings_focus: usize,
+    /// Focused button on the footer row (`0 = Resume, 1 = Quit`).
+    pub footer_focus: usize,
 }
+
+const SETTINGS_ROW_COUNT: usize = 10;
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
             settings_open: false,
             show_debug: true,
+            settings_focus: 0,
+            footer_focus: 0,
         }
     }
 }
@@ -218,6 +230,9 @@ struct ClockCelestialIcon;
 #[derive(Component)]
 struct SettingsOverlay;
 
+#[derive(Component)]
+struct SettingRow(usize);
+
 /// Identifies which graphics knob or action a settings button controls.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingAction {
@@ -230,6 +245,7 @@ enum SettingAction {
     Streaming(StreamQuality),
     WeatherSet(WeatherKind),
     WeatherAuto,
+    Fullscreen(bool),
     Resume,
     Quit,
 }
@@ -545,7 +561,7 @@ fn spawn_settings_menu(mut commands: Commands) {
 
     let sub = commands
         .spawn((
-            Text::new("All changes apply in realtime  |  [Esc] to resume  |  [F3] Debug HUD"),
+            Text::new("Realtime updates  |  [Esc/B] Resume  |  [D-Pad/Stick] Navigate"),
             TextFont::from_font_size(11.0),
             TextColor(Color::srgba(0.68, 0.74, 0.84, 0.9)),
         ))
@@ -611,15 +627,21 @@ fn spawn_settings_menu(mut commands: Commands) {
         ),
     ];
 
-    for (label, buttons) in rows {
+    for (row_idx, (label, buttons)) in rows.into_iter().enumerate() {
         let row = commands
-            .spawn(Node {
-                flex_direction: FlexDirection::Row,
-                justify_content: JustifyContent::SpaceBetween,
-                align_items: AlignItems::Center,
-                padding: UiRect::vertical(Val::Px(2.0)),
-                ..default()
-            })
+            .spawn((
+                Node {
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+                    border: UiRect::left(Val::Px(3.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::NONE),
+                BorderColor::all(Color::NONE),
+                SettingRow(row_idx),
+            ))
             .id();
         attach(&mut commands, card, row);
 
@@ -647,15 +669,22 @@ fn spawn_settings_menu(mut commands: Commands) {
         }
     }
 
-    // Weather regime quick selector row
+    // Row 7: Weather regime quick selector
     let w_row = commands
-        .spawn(Node {
-            flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
-            margin: UiRect::top(Val::Px(4.0)),
-            ..default()
-        })
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+                border: UiRect::left(Val::Px(3.0)),
+                margin: UiRect::top(Val::Px(2.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            BorderColor::all(Color::NONE),
+            SettingRow(7),
+        ))
         .id();
     attach(&mut commands, card, w_row);
 
@@ -688,15 +717,63 @@ fn spawn_settings_menu(mut commands: Commands) {
         attach(&mut commands, w_group, b);
     }
 
-    // Footer: Resume / Quit Game
-    let footer = commands
+    // Row 8: Display Mode (Windowed / Fullscreen)
+    let disp_row = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+                border: UiRect::left(Val::Px(3.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            BorderColor::all(Color::NONE),
+            SettingRow(8),
+        ))
+        .id();
+    attach(&mut commands, card, disp_row);
+
+    let disp_lbl = commands
+        .spawn((
+            Text::new("Display Mode"),
+            TextFont::from_font_size(14.0),
+            TextColor(Color::srgba(0.90, 0.92, 0.96, 1.0)),
+        ))
+        .id();
+    attach(&mut commands, disp_row, disp_lbl);
+
+    let disp_group = commands
         .spawn(Node {
             flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
-            margin: UiRect::top(Val::Px(12.0)),
+            column_gap: Val::Px(6.0),
             ..default()
         })
+        .id();
+    attach(&mut commands, disp_row, disp_group);
+
+    let win_btn = spawn_button(&mut commands, "Windowed", 108.0, 30.0, SettingAction::Fullscreen(false));
+    let fs_btn = spawn_button(&mut commands, "Fullscreen", 108.0, 30.0, SettingAction::Fullscreen(true));
+    attach(&mut commands, disp_group, win_btn);
+    attach(&mut commands, disp_group, fs_btn);
+
+    // Row 9: Footer (Resume / Quit Game)
+    let footer = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                border: UiRect::left(Val::Px(3.0)),
+                margin: UiRect::top(Val::Px(8.0)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            BorderColor::all(Color::NONE),
+            SettingRow(9),
+        ))
         .id();
     attach(&mut commands, card, footer);
 
@@ -748,12 +825,10 @@ fn toggle_settings_menu(
     mut grab: ResMut<PointerGrab>,
     mut window: Single<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    let start = std::env::var("VOXEL_SHOT").is_err()
-        && gamepads
-            .iter()
-            .next()
-            .is_some_and(|g| g.digital().just_pressed(GamepadButton::Start));
-    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::KeyO) || start {
+    let pad = (std::env::var("VOXEL_SHOT").is_err()).then(|| gamepads.iter().next()).flatten();
+    let start = pad.is_some_and(|g| g.digital().just_pressed(GamepadButton::Start));
+    let cancel = ui.settings_open && pad.is_some_and(|g| g.digital().just_pressed(GamepadButton::East));
+    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::KeyO) || start || cancel {
         ui.settings_open = !ui.settings_open;
         if ui.settings_open {
             window.grab_mode = CursorGrabMode::None;
@@ -943,72 +1018,255 @@ fn sync_clock_ui(
     }
 }
 
+/// Generic 3-level quality stepper for controller Left/Right/A navigation.
+fn step_3<T: Copy + PartialEq>(cur: T, levels: [T; 3], delta: isize) -> T {
+    let idx = levels.iter().position(|&v| v == cur).unwrap_or(1) as isize;
+    levels[(idx + delta).rem_euclid(3) as usize]
+}
+
+fn is_fullscreen(mode: WindowMode) -> bool {
+    !matches!(mode, WindowMode::Windowed)
+}
+
+/// Bundles all live-editable graphics resources so `handle_settings_buttons`
+/// stays well under Bevy's 16-parameter system limit.
+#[derive(SystemParam)]
+struct GfxSettingsParams<'w> {
+    lighting: ResMut<'w, LightingConfig>,
+    water: ResMut<'w, WaterConfig>,
+    clouds: ResMut<'w, CloudConfig>,
+    stream_cfg: ResMut<'w, StreamConfig>,
+    weather_cfg: ResMut<'w, WeatherConfig>,
+    weather_state: ResMut<'w, WeatherState>,
+    lod_mgr: Option<ResMut<'w, LodWorldManager>>,
+    terrain_stream: Option<ResMut<'w, TerrainStream>>,
+    veg_mgr: Option<ResMut<'w, VegLodManager>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_settings_buttons(
+    time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
+    gamepads: Query<&Gamepad>,
     buttons: Query<(&ComputedNode, &UiGlobalTransform, &SettingAction)>,
     mut ui: ResMut<UiState>,
     mut grab: ResMut<PointerGrab>,
-    mut window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut window: Single<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut commands: Commands,
-    mut lighting: ResMut<LightingConfig>,
-    mut water: ResMut<WaterConfig>,
-    mut clouds: ResMut<CloudConfig>,
-    mut stream_cfg: ResMut<StreamConfig>,
-    mut weather_cfg: ResMut<WeatherConfig>,
-    mut weather_state: ResMut<WeatherState>,
-    mut lod_mgr: Option<ResMut<LodWorldManager>>,
-    mut terrain_stream: Option<ResMut<TerrainStream>>,
-    mut veg_mgr: Option<ResMut<VegLodManager>>,
+    mut gfx: GfxSettingsParams,
+    mut stick_cooldown: Local<f32>,
 ) {
-    if !ui.settings_open || !mouse.just_pressed(MouseButton::Left) {
+    if !ui.settings_open {
+        *stick_cooldown = 0.0;
         return;
     }
-    let Some(cursor) = window.0.physical_cursor_position() else {
-        return;
-    };
-    for (computed, gt, &action) in &buttons {
-        if !computed.contains_point(*gt, cursor) {
-            continue;
+
+    let (ref mut win, ref mut cursor_opts) = *window;
+    let mut pending_action: Option<SettingAction> = None;
+
+    // 1. Mouse click on any settings button
+    if mouse.just_pressed(MouseButton::Left) {
+        if let Some(cursor) = win.physical_cursor_position() {
+            for (computed, gt, &action) in &buttons {
+                if computed.contains_point(*gt, cursor) {
+                    pending_action = Some(action);
+                    break;
+                }
+            }
         }
+    }
+
+    // 2. Gamepad navigation: D-Pad / Left Stick up-down selects row;
+    //    D-Pad / Left Stick left-right, LB/RB, or A adjusts the focused setting.
+    if pending_action.is_none() && std::env::var("VOXEL_SHOT").is_err() {
+        if let Some(g) = gamepads.iter().next() {
+            *stick_cooldown = (*stick_cooldown - time.delta_secs()).max(0.0);
+            let d = g.digital();
+            let stick = g.left_stick();
+
+            let mut dy: isize = 0;
+            let mut dx: isize = 0;
+            if d.just_pressed(GamepadButton::DPadUp) {
+                dy = -1;
+            } else if d.just_pressed(GamepadButton::DPadDown) {
+                dy = 1;
+            }
+            if d.just_pressed(GamepadButton::DPadLeft) || d.just_pressed(GamepadButton::LeftTrigger) {
+                dx = -1;
+            } else if d.just_pressed(GamepadButton::DPadRight)
+                || d.just_pressed(GamepadButton::RightTrigger)
+            {
+                dx = 1;
+            }
+            if dy == 0 && dx == 0 && *stick_cooldown <= 0.0 {
+                if stick.y > 0.55 {
+                    dy = -1;
+                    *stick_cooldown = 0.20;
+                } else if stick.y < -0.55 {
+                    dy = 1;
+                    *stick_cooldown = 0.20;
+                } else if stick.x < -0.55 {
+                    dx = -1;
+                    *stick_cooldown = 0.20;
+                } else if stick.x > 0.55 {
+                    dx = 1;
+                    *stick_cooldown = 0.20;
+                }
+            }
+
+            if dy != 0 {
+                ui.settings_focus = (ui.settings_focus as isize + dy)
+                    .rem_euclid(SETTINGS_ROW_COUNT as isize) as usize;
+                return;
+            }
+
+            let confirm = d.just_pressed(GamepadButton::South);
+            if dx != 0 || confirm {
+                let delta = if dx != 0 { dx } else { 1 };
+                pending_action = match ui.settings_focus {
+                    0 => Some(SettingAction::Lighting(step_3(
+                        gfx.lighting.quality,
+                        [LightingQuality::Low, LightingQuality::Medium, LightingQuality::High],
+                        delta,
+                    ))),
+                    1 => Some(SettingAction::Water(step_3(
+                        gfx.water.quality,
+                        [WaterQuality::Low, WaterQuality::Medium, WaterQuality::High],
+                        delta,
+                    ))),
+                    2 => Some(SettingAction::Clouds(step_3(
+                        gfx.clouds.quality,
+                        [CloudQuality::Low, CloudQuality::Medium, CloudQuality::High],
+                        delta,
+                    ))),
+                    3 => {
+                        let cur = gfx.lod_mgr.as_ref().map_or(LodQuality::Medium, |m| {
+                            if m.config == LodConfig::from_quality(LodQuality::Low) {
+                                LodQuality::Low
+                            } else if m.config == LodConfig::from_quality(LodQuality::High) {
+                                LodQuality::High
+                            } else {
+                                LodQuality::Medium
+                            }
+                        });
+                        Some(SettingAction::Lod(step_3(
+                            cur,
+                            [LodQuality::Low, LodQuality::Medium, LodQuality::High],
+                            delta,
+                        )))
+                    }
+                    4 => {
+                        let cur = gfx.veg_mgr.as_ref().map_or(VegQuality::Medium, |m| {
+                            if m.config == VegLodConfig::from_quality(VegQuality::Low) {
+                                VegQuality::Low
+                            } else if m.config == VegLodConfig::from_quality(VegQuality::High) {
+                                VegQuality::High
+                            } else {
+                                VegQuality::Medium
+                            }
+                        });
+                        Some(SettingAction::Vegetation(step_3(
+                            cur,
+                            [VegQuality::Low, VegQuality::Medium, VegQuality::High],
+                            delta,
+                        )))
+                    }
+                    5 => Some(SettingAction::WeatherQual(step_3(
+                        gfx.weather_cfg.quality,
+                        [WeatherQuality::Low, WeatherQuality::Medium, WeatherQuality::High],
+                        delta,
+                    ))),
+                    6 => Some(SettingAction::Streaming(step_3(
+                        gfx.stream_cfg.quality,
+                        [StreamQuality::Low, StreamQuality::Medium, StreamQuality::High],
+                        delta,
+                    ))),
+                    7 => {
+                        let cur_idx: isize = if gfx.weather_state.auto_cycle {
+                            4
+                        } else {
+                            match gfx.weather_state.target {
+                                WeatherKind::Clear => 0,
+                                WeatherKind::Overcast => 1,
+                                WeatherKind::Rain => 2,
+                                WeatherKind::Storm => 3,
+                            }
+                        };
+                        match (cur_idx + delta).rem_euclid(5) {
+                            0 => Some(SettingAction::WeatherSet(WeatherKind::Clear)),
+                            1 => Some(SettingAction::WeatherSet(WeatherKind::Overcast)),
+                            2 => Some(SettingAction::WeatherSet(WeatherKind::Rain)),
+                            3 => Some(SettingAction::WeatherSet(WeatherKind::Storm)),
+                            _ => {
+                                gfx.weather_state.auto_cycle = true;
+                                None
+                            }
+                        }
+                    }
+                    8 => Some(SettingAction::Fullscreen(!is_fullscreen(win.mode))),
+                    9 => {
+                        if confirm {
+                            Some(if ui.footer_focus == 0 {
+                                SettingAction::Resume
+                            } else {
+                                SettingAction::Quit
+                            })
+                        } else {
+                            ui.footer_focus = 1 - ui.footer_focus;
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    if let Some(action) = pending_action {
         match action {
-            SettingAction::Lighting(q) => lighting.quality = q,
-            SettingAction::Water(q) => water.quality = q,
-            SettingAction::Clouds(q) => clouds.quality = q,
+            SettingAction::Lighting(q) => gfx.lighting.quality = q,
+            SettingAction::Water(q) => gfx.water.quality = q,
+            SettingAction::Clouds(q) => gfx.clouds.quality = q,
             SettingAction::Lod(q) => {
                 let new_cfg = LodConfig::from_quality(q);
-                if let Some(ref mut stream) = terrain_stream {
+                if let Some(ref mut stream) = gfx.terrain_stream {
                     stream.radius = new_cfg.lod0_radius;
                 }
-                if let Some(ref mut mgr) = lod_mgr {
+                if let Some(ref mut mgr) = gfx.lod_mgr {
                     mgr.config = new_cfg;
                 }
             }
             SettingAction::Vegetation(q) => {
-                if let Some(ref mut mgr) = veg_mgr {
+                if let Some(ref mut mgr) = gfx.veg_mgr {
                     mgr.config = VegLodConfig::from_quality(q);
                 }
             }
-            SettingAction::WeatherQual(q) => weather_cfg.quality = q,
-            SettingAction::Streaming(q) => stream_cfg.quality = q,
+            SettingAction::WeatherQual(q) => gfx.weather_cfg.quality = q,
+            SettingAction::Streaming(q) => gfx.stream_cfg.quality = q,
             SettingAction::WeatherSet(kind) => {
-                weather_state.auto_cycle = false;
-                weather_state.set_target(kind);
+                gfx.weather_state.auto_cycle = false;
+                gfx.weather_state.set_target(kind);
             }
             SettingAction::WeatherAuto => {
-                weather_state.auto_cycle = !weather_state.auto_cycle;
+                gfx.weather_state.auto_cycle = !gfx.weather_state.auto_cycle;
+            }
+            SettingAction::Fullscreen(fs) => {
+                win.mode = if fs {
+                    WindowMode::BorderlessFullscreen(MonitorSelection::Current)
+                } else {
+                    WindowMode::Windowed
+                };
             }
             SettingAction::Resume => {
                 ui.settings_open = false;
-                window.1.grab_mode = CursorGrabMode::Locked;
-                window.1.visible = false;
+                cursor_opts.grab_mode = CursorGrabMode::Locked;
+                cursor_opts.visible = false;
                 grab.0 = true;
             }
             SettingAction::Quit => {
                 commands.write_message(AppExit::Success);
             }
         }
-        break;
     }
 }
 
@@ -1017,13 +1275,20 @@ fn sync_settings_ui(
     ui: Res<UiState>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut overlay: Query<&mut Visibility, With<SettingsOverlay>>,
-    mut buttons: Query<(
-        &SettingAction,
-        &ComputedNode,
-        &UiGlobalTransform,
-        &mut BackgroundColor,
-        &mut BorderColor,
-    )>,
+    mut rows: Query<
+        (&SettingRow, &mut BackgroundColor, &mut BorderColor),
+        Without<SettingAction>,
+    >,
+    mut buttons: Query<
+        (
+            &SettingAction,
+            &ComputedNode,
+            &UiGlobalTransform,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        Without<SettingRow>,
+    >,
     lighting: Res<LightingConfig>,
     water: Res<WaterConfig>,
     clouds: Res<CloudConfig>,
@@ -1047,7 +1312,22 @@ fn sync_settings_ui(
         return;
     }
 
+    for (row, mut bg, mut border) in &mut rows {
+        let focused = row.0 == ui.settings_focus;
+        let want_bg = if focused {
+            Color::srgba(0.18, 0.24, 0.36, 0.55)
+        } else {
+            Color::NONE
+        };
+        let want_border = if focused { BORDER_ACTIVE } else { Color::NONE };
+        if bg.0 != want_bg {
+            bg.0 = want_bg;
+        }
+        *border = BorderColor::all(want_border);
+    }
+
     let cursor = window.physical_cursor_position();
+    let fs_now = is_fullscreen(window.mode);
     let cur_lod = lod_mgr.as_ref().map(|m| {
         if m.config == LodConfig::from_quality(LodQuality::Low) {
             LodQuality::Low
@@ -1078,11 +1358,13 @@ fn sync_settings_ui(
             SettingAction::Streaming(q) => stream_cfg.quality == q,
             SettingAction::WeatherSet(k) => !weather_state.auto_cycle && weather_state.target == k,
             SettingAction::WeatherAuto => weather_state.auto_cycle,
-            SettingAction::Resume | SettingAction::Quit => false,
+            SettingAction::Fullscreen(fs) => fs_now == fs,
+            SettingAction::Resume => ui.settings_focus == 9 && ui.footer_focus == 0,
+            SettingAction::Quit => ui.settings_focus == 9 && ui.footer_focus == 1,
         };
         let hovered = cursor.is_some_and(|p| computed.contains_point(*gt, p));
         let want_bg = if action == SettingAction::Quit {
-            if hovered { BTN_DANGER_HOVER } else { BTN_DANGER }
+            if hovered || selected { BTN_DANGER_HOVER } else { BTN_DANGER }
         } else if selected {
             BTN_SELECTED
         } else if hovered {

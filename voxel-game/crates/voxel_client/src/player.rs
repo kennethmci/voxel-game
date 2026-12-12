@@ -236,10 +236,11 @@ fn clamp_pitch(player: &mut Player) {
 /// pitch increases upward (same convention as mouse look), so pitch += stick.y.
 fn gamepad_look(
     gamepads: Query<&Gamepad>,
+    ui: Option<Res<crate::hud::UiState>>,
     mut players: Query<&mut Player>,
     time: Res<Time>,
 ) {
-    if shot_mode() {
+    if shot_mode() || ui.as_deref().is_some_and(|u| u.settings_open) {
         return;
     }
     let Some(gamepad) = gamepads.iter().next() else {

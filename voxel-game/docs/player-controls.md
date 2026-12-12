@@ -73,7 +73,7 @@ every move candidate collides), walk mode, yaw 45°.
 | LB / RB (or D-Pad Left / Right) | cycle active hotbar block slot |
 | LT | break targeted block (analog, > 0.3; works un-grabbed) |
 | RT | place active hotbar block (analog, > 0.3; works un-grabbed) |
-| Start | toggle real-time Graphics Settings screen |
+| Start | toggle real-time Graphics Settings screen (inside Settings: D-Pad/Left Stick navigates, Left/Right/LB/RB/A changes options, B/Start resumes) |
 | (landing) | rumble pulse, strength ∝ impact speed |
 
 Only the first connected gamepad is used (`gamepads.iter().next()`).
