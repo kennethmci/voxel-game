@@ -16,10 +16,12 @@ gone; the mesher's color is now lighting, not material.
 
 ## `textures.rs`
 
-- `block_texture_array() -> Image`: `BLOCK_LAYERS = 8` layers of 16×16 with a
+- `block_texture_array() -> Image`: `BLOCK_LAYERS = 16` layers of 16×16 (a
+  power of two above the highest material ID, `SAND = 9`, so new strata never
+  fold onto layer 0) with a
   full 5-level sRGB-correct mip chain (`16 → 8 → 4 → 2 → 1`, layer-major),
   layer `i` = the deterministic speckle pattern tinted by `block_color(i)`.
-  Built with `Image::new_fill(Extent3d { depth_or_array_layers: 8 }, D2, pixel,
+  Built with `Image::new_fill(Extent3d { depth_or_array_layers: 16 }, D2, pixel,
   Rgba8UnormSrgb, default())`, `mip_level_count = 5`, then
   `image.data = Some(Vec<u8>)`. Sampler: `mag_filter = Nearest` (crisp close-up
   texels), `min_filter = Linear`, `mipmap_filter = Linear`, and
@@ -27,10 +29,12 @@ gone; the mesher's color is now lighting, not material.
 - `block_layer(id) -> u32`: layer for a block id; ids ≥ `BLOCK_LAYERS` fold
   back onto layer 0, which is magenta.
 - `block_color(id) -> [f32; 4]` palette: 1 stone, 2 dirt, 3 grass, 4 wood,
-  5 lantern, 6 glowstone; **unknown ids → magenta** (deliberate debug
+  5 lantern, 6 glowstone, 7 snow, 8 cliff rock, 9 sand/scree;
+  **unknown ids → magenta** (deliberate debug
   fallback — magenta in a screenshot means a block_id/palette bug, not a
-  material bug). Terrain IDs (terrain.rs `STONE/DIRT/GRASS`) must stay in
-  sync with this. Also used by debris and particles, which have no layer.
+  material bug). Terrain IDs (terrain.rs `STONE/DIRT/GRASS/SNOW/CLIFF_ROCK/SAND`)
+  must stay in sync with this. Also used by debris and particles, which have
+  no layer.
 - `crack_texture(stage) -> Image`: 16×16 transparent RGBA with dark cracks
   radiating from the tile center (deterministic LCG, no rand dep); stage
   0–2 adds cracks/length. Rendered as an `AlphaMode::Blend` + `unlit`
@@ -131,7 +135,10 @@ illuminance.
 
 ## Camera
 
-Interactive: the player entity holds `Camera3d::default()`. Smoke test:
+Interactive: the player entity holds `Camera3d::default()` plus an explicit
+`Projection::Perspective` with `far = 4000.0` — mountain peaks at y = 220 are
+visible from far beyond Bevy's default 1000-unit far plane, and the outer
+Lod3 ring reaches ~1536 units. Smoke test:
 fixed camera (see smoke-test.md). Default tonemapping needs the
 `tonemapping_luts` feature — see bevy-020-gotchas.md.
 

@@ -865,5 +865,44 @@ mod tests {
         assert!(dirty.contains(&IVec3::X), "neighbor must re-mesh too: {dirty:?}");
         assert_eq!(world.blocklight_at(IVec3::new(33, 5, 5)), 12);
     }
+
+    // -- Vertical chunk stacks (mountain streaming) --------------------------
+
+    #[test]
+    fn out_of_order_vertical_chunk_insertion_matches_relight_all() {
+        // Terrain columns now span several vertical chunks, and streaming may
+        // land them in any order (cy = 0, then cy = 2, then cy = 1). Skylight
+        // must still converge to exactly what a from-scratch relight gives.
+        let gen = crate::terrain::TerrainConfig { seed: 9, ..Default::default() }.generator();
+        // Find a chunk column that actually holds a mountain (spans >= 3
+        // vertical chunks) so the test exercises a real vertical stack.
+        let column = (0..16)
+            .flat_map(|x| (0..16).map(move |z| (x, z)))
+            .find(|&(x, z)| gen.column_max_bound(x, z) >= 96)
+            .expect("seed 9 must contain a mountain column near the origin");
+        let column = IVec3::new(column.0, 0, column.1);
+        let mut chunks = Vec::new();
+        for cy in 0..=gen.y_chunk_max() {
+            if let Some(cells) = gen.generate_chunk_cells(column + IVec3::new(0, cy, 0)) {
+                chunks.push(Chunk::with_cells(column + IVec3::new(0, cy, 0), cells));
+            }
+        }
+        assert!(chunks.len() >= 3, "mountain column must span several vertical chunks");
+
+        // Insert in a scrambled vertical order: bottom, top, then the middle.
+        let mut world = VoxelWorld::new();
+        let mut order: Vec<usize> = vec![0, chunks.len() - 1];
+        order.extend((1..chunks.len() - 1).rev());
+        for i in order {
+            world.insert_chunk(chunks[i].clone());
+        }
+        let incremental = snapshot(&world);
+        world.relight_all();
+        assert_eq!(
+            incremental,
+            snapshot(&world),
+            "out-of-order vertical insertion must match a full relight"
+        );
+    }
 }
 

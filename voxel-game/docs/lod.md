@@ -34,18 +34,23 @@ averaging to stone grey:
   (lantern glow survives).
 - Downsampling chains: Lod0→Lod1→Lod2 == Lod0→Lod2 (tested).
 
-### Direct coarse sampling (`TerrainConfig::generate_lod_chunk`)
+### Direct coarse sampling (`TerrainGenerator::generate_lod_chunk`)
 
-Chunks never loaded at Lod0 are sampled straight from the heightmap: one
-`surface_height` eval per macro-column center; a macro-cell is solid when the
-surface reaches its **vertical center** (the bottom cell of every column is
-always solid, so valleys never punch fully-air columns — the old bottom-edge
-test avoided holes but biased every ring's surface upward by up to its step,
-and since coarser rings bias more, they poked above the finer ring along the
-whole boundary as pale fogged slivers). The topmost solid cell of the column
-(surface reaches its center but not the next cell's) is the surface → `GRASS`
-+ full skylight (matching the Lod0 crust); the cell below it is `DIRT`, deeper
-is `STONE`; air cells carry `FULL_SKY` so corner-light averaging is correct.
+Chunks never loaded at Lod0 are sampled straight from the heightmap at macro
+resolution: one `sample_column_at(center, step)` per macro-column (the slope
+finite-difference radius matches the macro step, so cliff/scree strata follow
+the slope at macro scale instead of scattering speckles); a macro-cell is
+solid when the surface reaches its **vertical center** (the ground-floor
+bottom cell is always solid, so valleys never punch fully-air columns — the
+old bottom-edge test avoided holes but biased every ring's surface upward by
+up to its step, and since coarser rings bias more, they poked above the finer
+ring along the whole boundary as pale fogged slivers). The topmost solid cell
+of the column keeps the strata crust (SNOW/CLIFF_ROCK/SAND/GRASS) at full
+skylight — with multi-chunk stacks the crust lives in whichever vertical chunk
+contains the surface, not always `cy = 0`; the cell below is the subsurface
+band, deeper is dark `STONE`; air cells carry `FULL_SKY` so corner-light
+averaging is correct. A chunk whose whole 32³ macro-volume is air (sky stack
+above the terrain) returns `None` and is never inserted or meshed.
 
 ### `ChunkOverrideMap`
 
@@ -59,12 +64,15 @@ before regenerating procedurally, so built megastructures stay visible.
 
 - `LightGrid` — trait abstracting "grid of cells + light" over `PaddedChunk`
   and `PaddedLodGrid`, so `corner_light`/AO/smooth-light code is shared.
-- `PaddedLodGrid::from_chunk(&LodChunk, [Option<&LodChunk>; 4])` — padded
-  `(dim+2)³` snapshot with horizontal halos from same-level neighbors in
-  `LOD_SIDES` order (`+X, −X, +Z, −Z`). Shared boundary faces cull exactly
-  when the halo is present; missing neighbors read as **sky-lit air** (open
-  country, not the Lod0 halo's dark air — dark halo air painted black seams
-  along every chunk boundary).
+- `PaddedLodGrid::from_chunk(&LodChunk, [Option<&LodChunk>; 6])` — padded
+  `(dim+2)³` snapshot with halos from same-level neighbors in order
+  `+X, −X, +Z, −Z, +Y, −Y` (vertical halos seal the horizontal seam faces
+  between stacked vertical chunks). Missing horizontal/`+Y` neighbors read as
+  **sky-lit air** (open country, not the Lod0 halo's dark air — dark halo air
+  painted black seams along every chunk boundary); a missing `−Y` neighbor
+  defaults to **solid rock** at light 0, because the underside of a coarse
+  stack is never a visible surface and sky-lit air there would emit false
+  downward faces into the ground.
 - `mesh_lod(&PaddedLodGrid, &LodMeshOptions { scale, skirts })` — the same
   greedy cover as `mesh_padded` at unit scale, then positions and UVs are
   multiplied by `scale = level.step()`, so a coarse quad tiles the texture
@@ -88,14 +96,18 @@ before regenerating procedurally, so built megastructures stay visible.
 ## Client: `voxel_client::lod_manager`
 
 `LodWorldManager` (Resource, installed by `lod_manager::build(app, config,
-terrain)`) converges the rendered set onto the ring plan around
-`StreamingCenter` every frame:
+Arc<TerrainGenerator>)`) converges the rendered set onto the ring plan around
+`StreamingCenter` every frame. Columns render as **vertical stacks**: each
+column in the ring disk plans `cy = 0..=col_top`, where `col_top` is the
+cached per-column terrain bound (`TerrainGenerator::column_max_bound`, capped
+at `y_chunk_max`), so mountains appear as multi-chunk towers instead of being
+clipped at `cy = 0`:
 
 | system | job |
 |---|---|
-| `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue new chunks, level changes, and boundary-signature (`LodMeshSig`) changes closest-first, ≤ 16 concurrent tasks |
-| `receive_lod_meshes` | drain finished `(coord, sig, LodChunk, ChunkMesh)`, discard completions made stale in flight (outside all rings or already covered by Lod0), and swap `Mesh3d` in place on the coord's entity (never a hole between levels) |
-| `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; re-dirty surviving horizontal Lod0 neighbors so they re-emit their outer boundary faces; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
+| `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue new chunks, level changes, and boundary-signature (`LodMeshSig`) changes closest-first, ≤ 16 concurrent tasks; coords known to be sky stacks (`air` set) are skipped unless player-modified |
+| `receive_lod_meshes` | drain finished `(coord, sig, Option<LodChunk>, Option<ChunkMesh>)`, discard completions made stale in flight (outside all rings or already covered by Lod0), record `None` grids in the `air` set, and swap `Mesh3d` in place on the coord's entity (never a hole between levels) |
+| `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; re-dirty surviving Lod0 neighbors (horizontal AND vertical) so they re-emit their outer boundary faces; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
 | `sync_lod_fog` | push `detail_fade_start = 0.22·lod0_edge`, `detail_fade_end = lod0_edge − 32`, `fog_start = 0.42·edge`, `fog_end = max(edge − 80, 0.85·edge)` (`edge = lod3_radius·32`), `fog_color = SKY_COLOR` into the block material |
 
 `LodConfig` defaults: circular disk radii 8 / 16 / 30 / 48 chunks
@@ -104,20 +116,24 @@ terrain)`) converges the rendered set onto the ring plan around
 chevrons and cut ~21% of total chunks (the fog-buried diagonal corners) while
 pushing Lod0 35% further out (`~272` world units).
 
-Each rendered coarse chunk records its `LodMeshSig` (level + 4-bit same-level
-halo mask + 4-bit finer-ring skirt mask). When `StreamingCenter` shifts, a
-chunk that stays at the same `LodLevel` but moves onto or off a ring boundary
-gets a new signature and is queued for re-meshing (reusing its cached
-`LodChunk`), preventing missing side walls along shifted seams.
+Each rendered coarse chunk records its `LodMeshSig` (level + 6-bit same-level
+mask: bits 0–3 horizontal neighbors, bit 4 = a `+Y` stack position exists,
+bit 5 = a `-Y` one does + 4-bit finer-ring skirt mask). When
+`StreamingCenter` shifts, a chunk that stays at the same `LodLevel` but moves
+onto or off a ring boundary gets a new signature and is queued for re-meshing
+(reusing its cached `LodChunk`), preventing missing side walls along shifted
+seams.
 
 Source priority per coarse build: cached same-level `LodChunk` (for signature-
 only rebuilds) → `ChunkOverrideMap` (player edits) → live modified Lod0 chunk
 (downsampled while still loaded; a Lod1 copy is cached for the future) →
-`generate_lod_chunk` (procedural). Same-level neighbor halos are determined
-strictly from the **current ring plan** (never from a transitioning neighbor's
-stale rendered level), reusing cached same-level neighbors or generating
-missing ones asynchronously on the compute pool so culling never depends on
-build order. Skirt flags mark sides whose neighbor ring is finer.
+`generate_lod_chunk` (procedural; `None` → recorded as a sky stack). Same-level
+neighbor halos (all six sides) are determined strictly from the **current ring
+plan** (never from a transitioning neighbor's stale rendered level), reusing
+cached same-level neighbors or generating missing ones asynchronously on the
+compute pool so culling never depends on build order. Skirt flags mark sides
+whose neighbor ring is finer. `LodWorldManager::is_quiet()` reports an empty
+pending set and zero in-flight tasks (the LOD smoke gate waits on it).
 
 System order: the chain runs `.after(world_sync::receive_meshes)` so coarse
 retirements observe this frame's Lod0 mesh arrivals (same-frame swap).
@@ -135,8 +151,9 @@ identically.
 
 - `cargo test -p voxel_core` — downsampling surface bias, chain equality,
   solid threshold + top-layer rule, light aggregation, override map,
-  direct coarse sampling (grass crust at every level, no valley air holes),
-  and `mesh_lod` scale/UV/skirt/merge/halo gates.
+  direct coarse sampling (strata crust at every level and vertical chunk,
+  peak silhouette matches Lod0, no valley air holes), 6-way vertical halo
+  seam culling, and `mesh_lod` scale/UV/skirt/merge/halo gates.
 - `cargo run -p voxel_client -- --smoke-test-lod` → `smoke_test_lod.png`:
   terrain must roll unbroken through Lod0→Lod3 into a fog-faded horizon, no
   magenta, no cracks at ring boundaries (see `smoke-test.md`).

@@ -30,7 +30,7 @@ use bevy::tasks::AsyncComputeTaskPool;
 use voxel_core::chunk::Chunk;
 use voxel_core::lod::{column_distance_sq, in_lod_disk, ChunkOverrideMap, LodChunk, LodLevel};
 use voxel_core::mesher::{self, ChunkMesh, LodMeshOptions, PaddedLodGrid};
-use voxel_core::terrain::TerrainConfig;
+use voxel_core::terrain::TerrainGenerator;
 use voxel_core::types::CHUNK_SIZE;
 
 use crate::material::VoxelLightMaterial;
@@ -94,17 +94,29 @@ const SIDE_DELTAS: [IVec3; 4] = [
 /// `LodChunk` grid: when `StreamingCenter` moves, a chunk that stays at the
 /// same `LodLevel` can move onto or off a ring boundary, changing which sides
 /// cull against same-level neighbors and which sides emit skirts/nudges.
+/// Vertical neighbors always share the column's level, so their same-level
+/// bits only depend on whether the stack position exists at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LodMeshSig {
     level: LodLevel,
-    /// Bit `i` (in `SIDE_DELTAS` order) is set when neighbor `i` targets `level`.
+    /// Bits 0..3 (in `SIDE_DELTAS` order): neighbor `i` targets `level`.
+    /// Bit 4: a `+Y` stack position exists; bit 5: a `-Y` one does.
     same_mask: u8,
     /// Bit `i` (in `SIDE_DELTAS` order) is set when neighbor `i` targets a finer level.
     skirt_mask: u8,
 }
 
+const SAME_UP_BIT: u8 = 1 << 4;
+const SAME_DOWN_BIT: u8 = 1 << 5;
+
 impl LodMeshSig {
-    fn for_coord(cfg: &LodConfig, center: IVec3, coord: IVec3, level: LodLevel) -> Self {
+    fn for_coord(
+        cfg: &LodConfig,
+        center: IVec3,
+        coord: IVec3,
+        level: LodLevel,
+        y_max: i32,
+    ) -> Self {
         let mut same_mask = 0u8;
         let mut skirt_mask = 0u8;
         for (i, &delta) in SIDE_DELTAS.iter().enumerate() {
@@ -116,6 +128,12 @@ impl LodMeshSig {
                 }
             }
         }
+        if coord.y < y_max {
+            same_mask |= SAME_UP_BIT;
+        }
+        if coord.y > 0 {
+            same_mask |= SAME_DOWN_BIT;
+        }
         Self { level, same_mask, skirt_mask }
     }
 
@@ -126,16 +144,26 @@ impl LodMeshSig {
     fn same_level(self, i: usize) -> bool {
         (self.same_mask & (1 << i)) != 0
     }
+
+    fn same_up(self) -> bool {
+        self.same_mask & SAME_UP_BIT != 0
+    }
+
+    fn same_down(self) -> bool {
+        self.same_mask & SAME_DOWN_BIT != 0
+    }
 }
 
 /// One finished coarse chunk: signature, grid (for neighbor halos), and mesh.
-type LodDone = (IVec3, LodMeshSig, LodChunk, ChunkMesh);
+/// `None` grid means the whole 32³ macro-volume is air (sky stack) and the
+/// coord must not be rendered.
+type LodDone = (IVec3, LodMeshSig, Option<LodChunk>, Option<ChunkMesh>);
 
 /// Drives the concentric LOD rings around the streaming center.
 #[derive(Resource)]
 pub struct LodWorldManager {
     pub config: LodConfig,
-    pub terrain: TerrainConfig,
+    pub generator: Arc<TerrainGenerator>,
     /// Persistent player-edit coarse representations (shared with tasks).
     overrides: Arc<Mutex<ChunkOverrideMap>>,
     /// Coarse chunks currently on screen: coord -> rendered level.
@@ -147,6 +175,11 @@ pub struct LodWorldManager {
     entities: HashMap<IVec3, Entity>,
     /// Built coarse grids, kept for same-level neighbor halos.
     cache: HashMap<IVec3, LodChunk>,
+    /// Coords whose procedural macro-volume is entirely air (sky stacks above
+    /// the terrain); never planned again unless player-modified.
+    air: HashSet<IVec3>,
+    /// Cached per-column top chunk index of the coarse stack (static terrain).
+    col_tops: HashMap<(i32, i32), i32>,
     /// Coords with a task in flight.
     pending: HashSet<IVec3>,
     inflight: Arc<AtomicUsize>,
@@ -157,16 +190,18 @@ pub struct LodWorldManager {
 /// Installs the LOD ring pipeline. Requires `world_sync::build` with terrain
 /// streaming (Lod0 is streamed by the existing terrain pipeline at
 /// `config.lod0_radius`).
-pub fn build(app: &mut App, config: LodConfig, terrain: TerrainConfig) {
+pub fn build(app: &mut App, config: LodConfig, generator: Arc<TerrainGenerator>) {
     let (tx, rx) = mpsc::channel();
     app.insert_resource(LodWorldManager {
         config,
-        terrain,
+        generator,
         overrides: Arc::new(Mutex::new(ChunkOverrideMap::new())),
         rendered: HashMap::new(),
         rendered_sig: HashMap::new(),
         entities: HashMap::new(),
         cache: HashMap::new(),
+        air: HashSet::new(),
+        col_tops: HashMap::new(),
         pending: HashSet::new(),
         inflight: Arc::new(AtomicUsize::new(0)),
         tx,
@@ -179,6 +214,13 @@ pub fn build(app: &mut App, config: LodConfig, terrain: TerrainConfig) {
             // Coarse retirements must observe this frame's Lod0 mesh arrivals.
             .after(crate::world_sync::receive_meshes),
     );
+}
+
+impl LodWorldManager {
+    /// `true` when no coarse chunk is planned or in flight (LOD smoke gate).
+    pub fn is_quiet(&self) -> bool {
+        self.pending.is_empty() && self.inflight.load(Ordering::Relaxed) == 0
+    }
 }
 
 /// Recomputes the ring plan around [`StreamingCenter`] and converges onto it:
@@ -234,22 +276,44 @@ fn plan_lod_transitions(
     //    signature changes (a chunk staying at the same level whose neighbor
     //    ring shifted needs its halos/skirts rebuilt or it will leave missing
     //    side walls along the new seam), radially closest first, within budget.
+    //    Each column plans its whole vertical stack `cy = 0..=col_top` (the
+    //    cached terrain bound), so mountains render as multi-chunk towers.
+    let y_max = mgr.generator.y_chunk_max();
     let mut queue: Vec<(i32, IVec3, LodMeshSig)> = Vec::new();
-    for dz in -cfg.lod3_radius..=cfg.lod3_radius {
-        for dx in -cfg.lod3_radius..=cfg.lod3_radius {
-            let coord = center + IVec3::new(dx, 0, dz);
-            let Some(level) = cfg.level_at(center, coord) else { continue };
-            if level == LodLevel::Lod0 {
-                continue; // Lod0 is terrain-streamed; step 1 retires its stand-in
+    {
+        let overrides_arc = mgr.overrides.clone();
+        let overrides = overrides_arc.lock().unwrap();
+        for dz in -cfg.lod3_radius..=cfg.lod3_radius {
+            for dx in -cfg.lod3_radius..=cfg.lod3_radius {
+                let column = center + IVec3::new(dx, 0, dz);
+                let Some(level) = cfg.level_at(center, column) else { continue };
+                if level == LodLevel::Lod0 {
+                    continue; // Lod0 is terrain-streamed; step 1 retires its stand-in
+                }
+                let top = match mgr.col_tops.get(&(column.x, column.z)) {
+                    Some(t) => *t,
+                    None => {
+                        let t = mgr.generator.column_max_bound(column.x, column.z) / CHUNK_SIZE as i32;
+                        mgr.col_tops.insert((column.x, column.z), t);
+                        t
+                    }
+                };
+                let top_cy = top.min(y_max);
+                for cy in 0..=top_cy {
+                    let coord = IVec3::new(column.x, cy, column.z);
+                    if mgr.pending.contains(&coord) {
+                        continue;
+                    }
+                    if mgr.air.contains(&coord) && !overrides.is_modified(coord) {
+                        continue; // known sky stack (static terrain)
+                    }
+                    let sig = LodMeshSig::for_coord(&cfg, center, coord, level, y_max);
+                    if mgr.rendered_sig.get(&coord) == Some(&sig) {
+                        continue;
+                    }
+                    queue.push((column_distance_sq(center, column), coord, sig));
+                }
             }
-            if mgr.pending.contains(&coord) {
-                continue;
-            }
-            let sig = LodMeshSig::for_coord(&cfg, center, coord, level);
-            if mgr.rendered_sig.get(&coord) == Some(&sig) {
-                continue;
-            }
-            queue.push((column_distance_sq(center, coord), coord, sig));
         }
     }
     queue.sort_by_key(|(d2, _, _)| *d2);
@@ -287,15 +351,35 @@ fn queue_coarse_build(
     };
 
     // Only reuse cached neighbor grids whose target level in the CURRENT plan
-    // equals `level` (`sig.same_level(i)`) AND whose cached grid is already at
-    // `level`. Any missing same-level neighbor is fetched from overrides or
-    // generated inside the async task so culling never depends on build order
-    // and never leaks a stale grid from a neighbor transitioning to another ring.
-    let neighbor_cache: [Option<LodChunk>; 4] = std::array::from_fn(|i| {
-        if !sig.same_level(i) {
+    // equals `level` (`sig.same_level(i)` / `same_up` / `same_down`) AND whose
+    // cached grid is already at `level`. Any missing same-level neighbor is
+    // fetched from overrides or generated inside the async task so culling
+    // never depends on build order and never leaks a stale grid from a
+    // neighbor transitioning to another ring. Neighbor order:
+    // `+X, -X, +Z, -Z, +Y, -Y`.
+    let neighbor_of = move |i: usize| -> IVec3 {
+        if i < 4 {
+            coord + SIDE_DELTAS[i]
+        } else if i == 4 {
+            coord + IVec3::Y
+        } else {
+            coord + IVec3::NEG_Y
+        }
+    };
+    let same_of = move |i: usize| -> bool {
+        if i < 4 {
+            sig.same_level(i)
+        } else if i == 4 {
+            sig.same_up()
+        } else {
+            sig.same_down()
+        }
+    };
+    let neighbor_cache: [Option<LodChunk>; 6] = std::array::from_fn(|i| {
+        if !same_of(i) {
             return None;
         }
-        let n = coord + SIDE_DELTAS[i];
+        let n = neighbor_of(i);
         if mgr.rendered.get(&n) == Some(&level) {
             mgr.cache.get(&n).cloned()
         } else {
@@ -304,14 +388,14 @@ fn queue_coarse_build(
     });
     let skirts = sig.skirts();
 
-    let terrain = mgr.terrain.clone();
+    let generator = mgr.generator.clone();
     let overrides = mgr.overrides.clone();
     let inflight = mgr.inflight.clone();
     let tx = mgr.tx.clone();
     AsyncComputeTaskPool::get()
         .spawn(async move {
             let chunk = match (cached, live) {
-                (Some(c), _) => c,
+                (Some(c), _) => Some(c),
                 (None, Some(chunk)) => {
                     // Downsample the player-modified chunk while it is still
                     // loaded, and keep a Lod1 copy so the structure survives
@@ -323,23 +407,29 @@ fn queue_coarse_build(
                     }
                     let lod = LodChunk::from_chunk(&chunk, level);
                     map.insert(coord, lod.clone());
-                    lod
+                    Some(lod)
                 }
-                (None, None) => terrain.generate_lod_chunk(coord, level),
+                (None, None) => generator.generate_lod_chunk(coord, level),
             };
-            let neighbors: [Option<LodChunk>; 4] = std::array::from_fn(|i| {
-                if !sig.same_level(i) {
+            let Some(chunk) = chunk else {
+                // Sky stack: nothing to mesh; the planner records it as air.
+                inflight.fetch_sub(1, Ordering::Relaxed);
+                let _ = tx.send((coord, sig, None, None));
+                return;
+            };
+            let neighbors: [Option<LodChunk>; 6] = std::array::from_fn(|i| {
+                if !same_of(i) {
                     return None;
                 }
                 if let Some(c) = neighbor_cache[i].clone() {
                     return Some(c);
                 }
-                let n = coord + SIDE_DELTAS[i];
+                let n = neighbor_of(i);
                 overrides
                     .lock()
                     .unwrap()
                     .cached(n, level)
-                    .or_else(|| Some(terrain.generate_lod_chunk(n, level)))
+                    .or_else(|| generator.generate_lod_chunk(n, level))
             });
             let grid = PaddedLodGrid::from_chunk(
                 &chunk,
@@ -348,6 +438,8 @@ fn queue_coarse_build(
                     neighbors[1].as_ref(),
                     neighbors[2].as_ref(),
                     neighbors[3].as_ref(),
+                    neighbors[4].as_ref(),
+                    neighbors[5].as_ref(),
                 ],
             );
             let mesh = mesher::mesh_lod(
@@ -355,7 +447,7 @@ fn queue_coarse_build(
                 &LodMeshOptions { scale: level.step() as f32, skirts },
             );
             inflight.fetch_sub(1, Ordering::Relaxed);
-            let _ = tx.send((coord, sig, chunk, mesh));
+            let _ = tx.send((coord, sig, Some(chunk), Some(mesh)));
         })
         .detach();
 }
@@ -390,6 +482,12 @@ fn receive_lod_meshes(
             Some(LodLevel::Lod0) if chunk_entities.map.contains_key(&coord) => continue,
             _ => {}
         }
+        let (Some(chunk), Some(chunk_mesh)) = (chunk, chunk_mesh) else {
+            // Sky stack: remember it so the planner stops re-queueing it.
+            mgr.air.insert(coord);
+            continue;
+        };
+        mgr.air.remove(&coord);
         let handle = meshes.add(crate::world_sync::to_bevy_mesh(&chunk_mesh));
         mgr.cache.insert(coord, chunk);
         match mgr.entities.get(&coord).copied() {
@@ -444,14 +542,21 @@ fn unload_far_lod0(
             }
         }
         world.remove_chunk(coord);
-        // Re-dirty surviving Lod0 horizontal neighbors: they culled their
-        // boundary faces while `coord` was loaded, so without a re-mesh they
-        // sit on the new Lod0/Lod1 seam with missing cliff walls.
-        let neighbors: Vec<IVec3> = SIDE_DELTAS
-            .iter()
-            .map(|&d| coord + d)
-            .filter(|&n| world.is_loaded(n))
-            .collect();
+        // Re-dirty surviving Lod0 neighbors (horizontal AND vertical): they
+        // culled their boundary faces while `coord` was loaded, so without a
+        // re-mesh they sit on the new Lod0/Lod1 seam with missing walls.
+        let neighbors: Vec<IVec3> = [
+            IVec3::new(1, 0, 0),
+            IVec3::new(-1, 0, 0),
+            IVec3::new(0, 0, 1),
+            IVec3::new(0, 0, -1),
+            IVec3::Y,
+            IVec3::NEG_Y,
+        ]
+        .into_iter()
+        .map(|d| coord + d)
+        .filter(|&n| world.is_loaded(n))
+        .collect();
         world.mark_dirty(&neighbors);
         stream.forget(coord);
         if let Some(entity) = chunk_entities.map.remove(&coord) {
@@ -501,14 +606,16 @@ mod tests {
         // At center (0, 0), (-18, 0) is interior Lod2 (d=18 > lod1_radius=16,
         // +X neighbor (-17, 0) is d=17 Lod2).
         let coord = IVec3::new(-18, 0, 0);
-        let before = LodMeshSig::for_coord(&cfg, IVec3::ZERO, coord, LodLevel::Lod2);
+        let before = LodMeshSig::for_coord(&cfg, IVec3::ZERO, coord, LodLevel::Lod2, 7);
         assert!(before.same_level(0), "+X neighbor (-17,0) is same-level Lod2 at center (0,0)");
         assert!(!before.skirts()[0], "no +X skirt while interior");
+        assert!(!before.same_down(), "cy = 0 has no -Y stack position");
+        assert!(before.same_up(), "cy = 1 exists within the vertical range");
 
         // Moving center to (-1, 0) promotes (-17, 0) to Lod1 (d=16) while (-18, 0)
         // stays Lod2 (d=17): signature MUST change so (-18, 0) rebuilds with an
         // exposed, skirted +X wall instead of keeping its culled interior mesh.
-        let after = LodMeshSig::for_coord(&cfg, IVec3::new(-1, 0, 0), coord, LodLevel::Lod2);
+        let after = LodMeshSig::for_coord(&cfg, IVec3::new(-1, 0, 0), coord, LodLevel::Lod2, 7);
         assert_ne!(before, after);
         assert!(!after.same_level(0), "+X neighbor (-17,0) is no longer Lod2");
         assert!(after.skirts()[0], "+X side now faces finer Lod1 ring and needs skirt");
@@ -526,7 +633,7 @@ mod tests {
                 if level == LodLevel::Lod0 {
                     continue;
                 }
-                let sig = LodMeshSig::for_coord(&cfg, center, coord, level);
+                let sig = LodMeshSig::for_coord(&cfg, center, coord, level, 7);
                 assert_eq!(
                     sig.same_mask & sig.skirt_mask,
                     0,

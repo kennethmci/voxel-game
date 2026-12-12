@@ -139,20 +139,26 @@ impl LightGrid for PaddedChunk {
 }
 
 /// Padded `(dim + 2)³` snapshot of a coarse [`LodChunk`] plus a one-macro-cell
-/// halo of same-level horizontal neighbors, mirroring [`PaddedChunk`] for the
-/// distant rings. Missing neighbors read as **sky-lit air** — unlike the
-/// Lod0 halo's dark air, distant terrain is open country, and dark halo air
-/// painted black seams along every chunk boundary (grid lines on the flat
+/// halo of same-level neighbors (horizontal *and* vertical, since coarse
+/// chunks now stack vertically), mirroring [`PaddedChunk`] for the distant
+/// rings. Missing `+X/-X/+Z/-Z/+Y` neighbors read as **sky-lit air** — unlike
+/// the Lod0 halo's dark air, distant terrain is open country, and dark halo
+/// air painted black seams along every chunk boundary (grid lines on the flat
 /// coarse plains). The client supplies same-level neighbors so shared
-/// boundary faces cull exactly like across a Lod0 halo.
+/// boundary faces cull exactly like across a Lod0 halo. A missing `-Y`
+/// neighbor defaults to **solid rock**: terrain fills from `y = 0`, so a
+/// coarse chunk's underside is either buried against the chunk below (which
+/// the client supplies) or the world floor, and emitting those faces only
+/// produces false ceilings under half-streamed vertical stacks.
 pub struct PaddedLodGrid {
     dim: usize,
     stride: usize,
     cells: Vec<LodCell>,
 }
 
-/// Side order for [`PaddedLodGrid::from_chunk`] neighbors and
-/// [`LodMeshOptions::skirts`]: `+X, -X, +Z, -Z`.
+/// Horizontal side order for [`LodMeshOptions::skirts`] and the first four
+/// entries of [`PaddedLodGrid::from_chunk`] neighbors: `+X, -X, +Z, -Z`.
+/// `from_chunk` takes two more entries after these: `+Y, -Y`.
 pub const LOD_SIDES: [FaceDir; 4] = [FaceDir::Px, FaceDir::Nx, FaceDir::Pz, FaceDir::Nz];
 
 impl PaddedLodGrid {
@@ -180,9 +186,9 @@ impl PaddedLodGrid {
         self.dim
     }
 
-    /// Copies `chunk` plus horizontal halos from `neighbors` (in
-    /// [`LOD_SIDES`] order). Neighbors must share the chunk's level.
-    pub fn from_chunk(chunk: &LodChunk, neighbors: [Option<&LodChunk>; 4]) -> Self {
+    /// Copies `chunk` plus halos from `neighbors` in order
+    /// `+X, -X, +Z, -Z, +Y, -Y`. Neighbors must share the chunk's level.
+    pub fn from_chunk(chunk: &LodChunk, neighbors: [Option<&LodChunk>; 6]) -> Self {
         let dim = chunk.dim;
         let stride = dim + 2;
         // Default (halo) cells: air carrying full skylight, so boundary
@@ -191,7 +197,18 @@ impl PaddedLodGrid {
             block_id: 0,
             light: crate::chunk::LightLevel::FULL_SKY.0,
         };
+        // Missing `-Y` neighbor defaults to solid rock (see type docs): the
+        // underside of a coarse stack is never a visible surface. Only the
+        // interior columns matter (they cull the bottom layer's faces); the
+        // border ring stays sky-lit so side-face corner AO matches a plain
+        // air halo.
+        let rock = LodCell { block_id: 1, light: 0 };
         let mut cells = vec![sky_air; stride * stride * stride];
+        for z in 1..=dim {
+            for x in 1..=dim {
+                cells[x + z * stride * stride] = rock;
+            }
+        }
         // Interior lives at padded coords `1..=dim` (same convention as
         // `PaddedChunk`'s 34³ snapshot).
         for z in 0..dim {
@@ -240,6 +257,27 @@ impl PaddedLodGrid {
                 for x in 0..dim {
                     let i = (x + 1) + (y + 1) * stride;
                     cells[i] = n.get(IVec3::new(x as i32, y as i32, dim as i32 - 1));
+                }
+            }
+        }
+        // +Y halo row <- above neighbor's y = 0 row (padded y = dim + 1).
+        if let Some(n) = neighbors[4] {
+            debug_assert_eq!(n.dim, dim);
+            for z in 0..dim {
+                for x in 0..dim {
+                    let i = (x + 1) + (dim + 1) * stride + (z + 1) * stride * stride;
+                    cells[i] = n.get(IVec3::new(x as i32, 0, z as i32));
+                }
+            }
+        }
+        // -Y halo row <- below neighbor's y = dim - 1 row (padded y = 0,
+        // overwriting the solid-rock default with the real stack below).
+        if let Some(n) = neighbors[5] {
+            debug_assert_eq!(n.dim, dim);
+            for z in 0..dim {
+                for x in 0..dim {
+                    let i = (x + 1) + (z + 1) * stride * stride;
+                    cells[i] = n.get(IVec3::new(x as i32, dim as i32 - 1, z as i32));
                 }
             }
         }
@@ -1490,9 +1528,13 @@ mod tests {
         // A lone solid macro-cell in a Lod2 chunk (step 4, dim 8).
         let mut chunk = LodChunk::new(LodLevel::Lod2);
         chunk.set(IVec3::new(0, 0, 0), lod_cell(1));
-        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 6]);
         let mesh = mesh_lod(&grid, &LodMeshOptions { scale: 4.0, skirts: [false; 4] });
-        assert_eq!(mesh.quad_count(), 6, "a lone macro-cell has 6 faces");
+        assert_eq!(
+            mesh.quad_count(),
+            5,
+            "a lone macro-cell on the bottom layer has 5 faces (the missing -Y halo defaults to solid rock)"
+        );
 
         let face: Vec<&MeshVertex> =
             mesh.vertices.iter().filter(|v| v.normal == [1.0, 0.0, 0.0]).collect();
@@ -1516,7 +1558,7 @@ mod tests {
         // A cell further along the grid lands at its scaled position.
         let mut chunk = LodChunk::new(LodLevel::Lod2);
         chunk.set(IVec3::new(2, 0, 0), lod_cell(1));
-        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 6]);
         let mesh = mesh_lod(&grid, &LodMeshOptions { scale: 4.0, skirts: [false; 4] });
         assert!(mesh
             .vertices
@@ -1530,7 +1572,7 @@ mod tests {
         // dim 16) whose outward side is air — the finer-ring side.
         let mut chunk = LodChunk::new(LodLevel::Lod1);
         chunk.set(IVec3::new(15, 3, 8), lod_cell(1));
-        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 6]);
         let base = mesh_lod(&grid, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
         let skirted =
             mesh_lod(&grid, &LodMeshOptions { scale: 2.0, skirts: [true, false, false, false] });
@@ -1588,7 +1630,7 @@ mod tests {
         // planes together so the top face corner meets both walls watertight.
         let mut corner_chunk = LodChunk::new(LodLevel::Lod1);
         corner_chunk.set(IVec3::new(15, 3, 15), lod_cell(1));
-        let corner_grid = PaddedLodGrid::from_chunk(&corner_chunk, [None; 4]);
+        let corner_grid = PaddedLodGrid::from_chunk(&corner_chunk, [None; 6]);
         let dual = mesh_lod(
             &corner_grid,
             &LodMeshOptions { scale: 2.0, skirts: [true, false, true, false] },
@@ -1609,7 +1651,7 @@ mod tests {
         let mut chunk = sky_air_chunk(LodLevel::Lod1);
         chunk.set(IVec3::new(15, 3, 8), lod_cell(1));
         chunk.set(IVec3::new(15, 2, 8), lod_cell(1));
-        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 6]);
         let base = mesh_lod(&grid, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
         let skirted =
             mesh_lod(&grid, &LodMeshOptions { scale: 2.0, skirts: [true, false, false, false] });
@@ -1644,9 +1686,14 @@ mod tests {
                 }
             }
         }
-        let grid = PaddedLodGrid::from_chunk(&chunk, [None; 4]);
+        let sky_below = sky_air_chunk(LodLevel::Lod2);
+        let grid = PaddedLodGrid::from_chunk(&chunk, [None, None, None, None, None, Some(&sky_below)]);
         let mesh = mesh_lod(&grid, &LodMeshOptions { scale: 4.0, skirts: [false; 4] });
-        assert_eq!(mesh.quad_count(), 6, "greedy merge across 8x8 macro-faces");
+        assert_eq!(
+            mesh.quad_count(),
+            6,
+            "greedy merge across 8x8 macro-faces (with a sky-lit -Y neighbor the box keeps all 6 faces)"
+        );
         assert_eq!(quads_at(&mesh, [0.0, 1.0, 0.0], 1, 16.0).len(), 1, "one merged top quad");
     }
 
@@ -1660,17 +1707,54 @@ mod tests {
             a.set(IVec3::new(15, y, 8), lod_cell(1));
             b.set(IVec3::new(0, y, 8), lod_cell(1));
         }
-        let alone = PaddedLodGrid::from_chunk(&a, [None; 4]);
+        let alone = PaddedLodGrid::from_chunk(&a, [None; 6]);
         let meshed_alone = mesh_lod(&alone, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
         assert!(
             quads_at(&meshed_alone, [1.0, 0.0, 0.0], 0, 32.0).len() >= 1,
             "without the neighbor the +X boundary face is drawn"
         );
-        let with_n = PaddedLodGrid::from_chunk(&a, [Some(&b), None, None, None]);
+        let with_n = PaddedLodGrid::from_chunk(&a, [Some(&b), None, None, None, None, None]);
         let meshed = mesh_lod(&with_n, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
         assert!(
             quads_at(&meshed, [1.0, 0.0, 0.0], 0, 32.0).is_empty(),
             "the same-level neighbor must cull the shared face (no coplanar z-fight)"
+        );
+    }
+
+    #[test]
+    fn lod_vertical_halos_cull_stacked_seam_faces() {
+        // Two vertically stacked Lod1 chunks (a mountain crossing the
+        // `cy = 0` / `cy = 1` boundary): the lower chunk is fully solid, the
+        // upper chunk solid in its bottom layer. The `+Y` halo must cull the
+        // lower chunk's upward faces at the seam, and the solid-rock `-Y`
+        // default must keep the world-floor underside from emitting false
+        // floor faces.
+        let mut lower = LodChunk::new(LodLevel::Lod1);
+        for p in 0..lower.cells.len() {
+            lower.cells[p] = lod_cell(3);
+        }
+        let mut upper = sky_air_chunk(LodLevel::Lod1);
+        for z in 0..16 {
+            for x in 0..16 {
+                upper.set(IVec3::new(x, 0, z), lod_cell(3));
+            }
+        }
+        let alone = PaddedLodGrid::from_chunk(&lower, [None; 6]);
+        let meshed_alone = mesh_lod(&alone, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
+        assert_eq!(
+            quads_at(&meshed_alone, [0.0, 1.0, 0.0], 1, 32.0).len(),
+            1,
+            "without the +Y neighbor the top layer emits its upward faces at the seam"
+        );
+        assert!(
+            quads_at(&meshed_alone, [0.0, -1.0, 0.0], 1, 0.0).is_empty(),
+            "the missing -Y halo defaults to solid rock: no false floor faces at y = 0"
+        );
+        let with_n = PaddedLodGrid::from_chunk(&lower, [None, None, None, None, Some(&upper), None]);
+        let meshed = mesh_lod(&with_n, &LodMeshOptions { scale: 2.0, skirts: [false; 4] });
+        assert!(
+            quads_at(&meshed, [0.0, 1.0, 0.0], 1, 32.0).is_empty(),
+            "the same-level +Y neighbor must cull the horizontal seam between stacked chunks"
         );
     }
 }

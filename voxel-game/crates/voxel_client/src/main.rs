@@ -13,7 +13,7 @@ mod textures;
 mod world_sync;
 
 use bevy::prelude::*;
-use voxel_core::terrain::TerrainConfig;
+use voxel_core::terrain::{TerrainConfig, TerrainGenerator};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -62,15 +62,16 @@ fn main() {
 /// concentric Lod1–Lod3 rings beyond it, plus the first-person controller.
 fn build_interactive(app: &mut App, seed: u32) {
     let config = TerrainConfig { seed, ..default() };
+    let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
     let lod = lod_manager::LodConfig::default();
     world_sync::build(
         app,
         voxel_core::world::VoxelWorld::new(),
-        Some(config.clone()),
+        Some(generator.clone()),
         lod.lod0_radius,
     );
     if std::env::var("VOXEL_NO_LOD").is_err() {
-        lod_manager::build(app, lod, config.clone());
+        lod_manager::build(app, lod, generator);
     }
     player::build(app);
     add_shot_hook(app);

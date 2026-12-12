@@ -162,10 +162,10 @@ fn exit_after_save(
 
 // -- LOD ring smoke test -------------------------------------------------------
 
-/// Terrain config for the diorama placement (same seed the rings stream with).
+/// Terrain generator for the diorama placement (same seed the rings stream with).
 #[derive(Resource)]
 struct LodSmokeScene {
-    config: TerrainConfig,
+    generator: std::sync::Arc<voxel_core::terrain::TerrainGenerator>,
 }
 
 /// `--smoke-test-lod`: Lod0 terrain + a multi-scale diorama in the center,
@@ -173,12 +173,13 @@ struct LodSmokeScene {
 /// fog blending the outer ring into the sky color.
 pub fn build_lod(app: &mut App, seed: u32) {
     let config = TerrainConfig { seed, ..default() };
+    let generator = std::sync::Arc::new(voxel_core::terrain::TerrainGenerator::new(config));
     let lod = lod_manager::LodConfig {
         lod3_radius: LOD_SMOKE_RING,
         ..default()
     };
-    world_sync::build(app, VoxelWorld::new(), Some(config.clone()), lod.lod0_radius);
-    lod_manager::build(app, lod, config.clone());
+    world_sync::build(app, VoxelWorld::new(), Some(generator.clone()), lod.lod0_radius);
+    lod_manager::build(app, lod, generator.clone());
     app.insert_resource(crate::material::DayNight::frozen(0.5))
         .insert_resource(ClearColor(crate::player::SKY_COLOR))
         .insert_resource(bevy::light::GlobalAmbientLight {
@@ -187,7 +188,7 @@ pub fn build_lod(app: &mut App, seed: u32) {
             ..default()
         })
         .init_resource::<ScreenshotState>()
-        .insert_resource(LodSmokeScene { config })
+        .insert_resource(LodSmokeScene { generator })
         .add_systems(Startup, setup_lod_scene)
         .add_systems(
             Update,
@@ -197,13 +198,19 @@ pub fn build_lod(app: &mut App, seed: u32) {
 
 /// Elevated camera looking from inside the Lod0 region, across the diorama
 /// and the Lod0/Lod1 boundary, toward the fogged horizon.
-fn setup_lod_scene(mut commands: Commands) {
-    // High oblique view: shows the Lod0/Lod1/Lod2 chunk grid, the ring
-    // boundaries, and the fogged horizon band — the angle where LOD seams,
-    // cracks, and shading artifacts are impossible to hide.
+fn setup_lod_scene(mut commands: Commands, scene: Res<LodSmokeScene>) {
+    // High oblique view above the tallest mountains: shows the Lod0/Lod1/Lod2
+    // chunk grid, the ring boundaries, and the fogged horizon band — the angle
+    // where LOD seams, cracks, and shading artifacts are impossible to hide.
+    // The far plane must clear the whole ring disk (48 chunks = 1536 units).
+    let cam_y = scene.generator.config.max_height as f32 + 40.0;
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(-40.0, 150.0, -40.0).looking_at(Vec3::new(120.0, 75.0, 120.0), Vec3::Y),
+        Projection::Perspective(PerspectiveProjection {
+            far: 4000.0,
+            ..default()
+        }),
+        Transform::from_xyz(-60.0, cam_y, -60.0).looking_at(Vec3::new(160.0, 90.0, 160.0), Vec3::Y),
     ));
     commands.spawn((
         DirectionalLight {
@@ -236,14 +243,14 @@ fn place_lod_diorama(
         return;
     }
     *done = true;
-    let cfg = &scene.config;
+    let gen = &scene.generator;
 
     // Surface height under the S x S footprint of a block anchored at (x, z).
     let footprint_top = |x: i32, z: i32, s: i32| -> i32 {
         let mut h = i32::MIN;
         for dz in 0..s {
             for dx in 0..s {
-                h = h.max(cfg.surface_height(x + dx, z + dz));
+                h = h.max(gen.surface_height(x + dx, z + dz));
             }
         }
         h
@@ -260,11 +267,15 @@ fn place_lod_diorama(
 }
 
 /// Fires once every Lod0 chunk has a mesh AND the coarse ring has fully
-/// converged (with a wall-clock fallback so the gate can never hang).
+/// converged — including vertical stacks, so "converged" means both pipelines
+/// are quiescent (nothing pending, nothing in flight) and stable for a few
+/// frames (with a wall-clock fallback so the gate can never hang).
 fn capture_lod_when_ready(
     time: Res<Time>,
     mut taken: Local<bool>,
+    mut stable: Local<u32>,
     entities: Res<world_sync::ChunkEntities>,
+    stream: Res<world_sync::TerrainStream>,
     lod: Res<LodWorldManager>,
     mut commands: Commands,
 ) {
@@ -272,8 +283,12 @@ fn capture_lod_when_ready(
         return;
     }
     let converged = entities.map.len() >= EXPECTED_LOD0_CHUNKS
-        && lod.rendered.len() >= EXPECTED_COARSE_CHUNKS;
-    if time.elapsed_secs() < 6.0 || (!converged && time.elapsed_secs() < 40.0) {
+        && lod.rendered.len() >= EXPECTED_COARSE_CHUNKS
+        && stream.is_quiet()
+        && lod.is_quiet();
+    *stable = if converged { *stable + 1 } else { 0 };
+    // Vertical stacks arrive in waves; require a quiet stretch before shooting.
+    if time.elapsed_secs() < 6.0 || (*stable < 45 && time.elapsed_secs() < 40.0) {
         return;
     }
     *taken = true;

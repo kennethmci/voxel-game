@@ -123,6 +123,12 @@ pub fn spawn(commands: &mut Commands, config: &TerrainConfig) {
             impact_speed: 0.0,
         },
         Camera3d::default(),
+        // Mountain peaks at y = 220 are visible from far beyond Bevy's default
+        // 1000-unit far plane; the outer Lod3 ring reaches ~1536 units.
+        Projection::Perspective(PerspectiveProjection {
+            far: 4000.0,
+            ..default()
+        }),
         Transform::from_xyz(0.5, feet + EYE_HEIGHT, 0.5),
     ));
 }

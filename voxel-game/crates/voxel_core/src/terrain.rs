@@ -1,8 +1,16 @@
 //! Deterministic procedural terrain generation.
 //!
-//! Pure `voxel_core`: chunk cells are generated from a [`TerrainConfig`] and
-//! a chunk coordinate, so the same seed always yields the same world and
+//! Pure `voxel_core`: chunk cells are generated from a [`TerrainConfig`] and a
+//! chunk coordinate, so the same seed always yields the same world and
 //! generation can run on any thread without touching `VoxelWorld`.
+//!
+//! The generator composes four cached noise fields — continentalness, erosion,
+//! a ridged multifractal (peaks & valleys), and a domain warp — through
+//! data-driven spline tables into dramatic high-relief landscapes: soaring
+//! mountains, sheer cliffs, terraced mesas, and deep valleys dipping below
+//! [`TerrainConfig::sea_level`], up to [`TerrainConfig::max_height`].
+//! [`TerrainGenerator`] is cheap to share (`Arc`) and allocates nothing per
+//! call beyond the returned chunk.
 
 use glam::IVec3;
 use noise::{NoiseFn, Perlin};
@@ -11,134 +19,511 @@ use crate::chunk::{Chunk, MAX_LIGHT};
 use crate::lod::{LodCell, LodChunk, LodLevel};
 use crate::types::{CellData, CHUNK_SIZE, CHUNK_VOLUME};
 
-/// Material IDs emitted by the terrain generator.
+/// Material IDs emitted by the terrain generator. `STONE`, `DIRT`, `GRASS`
+/// keep their historical IDs so existing builds, tests, and dioramas stay
+/// intact; the new strata materials extend the palette.
 pub const STONE: u16 = 1;
 pub const DIRT: u16 = 2;
 pub const GRASS: u16 = 3;
+/// High-elevation snow cap (above [`TerrainConfig::snow_line_y`] on gentle
+/// enough slopes).
+pub const SNOW: u16 = 7;
+/// Exposed cliff rock on steep slopes and beneath alpine snow.
+pub const CLIFF_ROCK: u16 = 8;
+/// Beach / basin sand, doubling as scree at cliff bases.
+pub const SAND: u16 = 9;
 
-/// Deterministic two-octave Perlin heightmap configuration.
+/// Surface slope (|dh| per cell) above which rock is exposed as cliff face.
+pub const CLIFF_SLOPE: f32 = 1.35;
+/// Surface slope above which moderate slopes read as scree/gravel.
+pub const SCREE_SLOPE: f32 = 0.95;
+
+/// Vertical band (cells) around the surface in which 3D overhang carving runs.
+const OVERHANG_BAND: i32 = 12;
+/// Safety margin on [`TerrainGenerator::column_max_bound`] covering
+/// between-sample height error (overhangs only ever *remove* cells).
+const COLUMN_BOUND_MARGIN: i32 = 20;
+
+/// Domain-warp frequency (cycles per cell).
+const WARP_FREQUENCY: f64 = 0.0025;
+/// High-frequency surface bump frequency and amplitude (cells).
+const DETAIL_FREQUENCY: f64 = 0.03;
+const DETAIL_AMPLITUDE: f64 = 2.5;
+/// Ridged multifractal octave count and its share of the height span.
+const RIDGE_OCTAVES: usize = 4;
+const RIDGE_GAIN: f64 = 0.24;
+/// Mesa/plateau terrace step in cells.
+const TERRACE_STEP: f64 = 24.0;
+/// Continentalness above which a column counts as `Highland` biome.
+const HIGHLAND_CONTINENT: f64 = 0.35;
+
+/// Data-driven spline: sorted `(x, y)` control points interpolated with a
+/// smoothstep between neighbors and clamped at the ends. Designers tune
+/// mountain height, cliff steepness, and plateau width by editing the tables,
+/// not the noise code.
+pub fn sample_spline(points: &[(f64, f64)], t: f64) -> f64 {
+    debug_assert!(points.windows(2).all(|w| w[0].0 < w[1].0), "spline x must ascend");
+    if points.is_empty() {
+        return 0.0;
+    }
+    if t <= points[0].0 {
+        return points[0].1;
+    }
+    for w in points.windows(2) {
+        if t <= w[1].0 {
+            let u = (t - w[0].0) / (w[1].0 - w[0].0);
+            let s = u * u * (3.0 - 2.0 * u);
+            return w[0].1 + (w[1].1 - w[0].1) * s;
+        }
+    }
+    points[points.len() - 1].1
+}
+
+/// Continentalness → normalized elevation (fraction of `[min_height,
+/// max_height]`). Deep basins sink below sea level, highlands climb toward
+/// the alpine band where the ridged multifractal takes over.
+pub const CONTINENT_SPLINE: &[(f64, f64)] = &[
+    (-1.00, 0.00),
+    (-0.55, 0.06),
+    (-0.30, 0.16),
+    (-0.10, 0.215),
+    (0.10, 0.26),
+    (0.35, 0.36),
+    (0.60, 0.55),
+    (0.85, 0.78),
+    (1.00, 0.90),
+];
+
+/// Coarse terrain biome classification (vegetation and weather plans query
+/// this instead of re-deriving noise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BiomeKind {
+    /// Low ground at or below sea level (future lakes/oceans).
+    #[default]
+    Basin,
+    /// Gentle low country above the waterline.
+    Lowland,
+    /// Elevated rolling ground below the alpine band.
+    Highland,
+    /// Slope too steep for soil (`slope > CLIFF_SLOPE`).
+    Cliff,
+    /// Above the snow line.
+    AlpinePeak,
+}
+
+/// Everything the rest of the engine needs to know about one world column:
+/// height, slope, the raw noise drivers, and the resulting biome. Pure query
+/// — vegetation/weather placement reads this instead of duplicating noise.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ColumnSample {
+    /// Topmost solid cell y.
+    pub height: i32,
+    /// Gradient magnitude of the height field (cells of rise per cell of run).
+    pub slope: f32,
+    /// Sharpened ridged multifractal value `[0, 1]`.
+    pub ridge: f64,
+    /// Raw continentalness `[-1, 1]`.
+    pub continent: f64,
+    /// Raw erosion `[0, 1]` (1 = flattened/terrained).
+    pub erosion: f64,
+    /// Coarse biome classification.
+    pub biome: BiomeKind,
+}
+
+/// Multi-noise terrain configuration. All frequencies are cycles per cell.
 #[derive(Clone, Debug)]
 pub struct TerrainConfig {
     pub seed: u32,
-    /// Mean surface height in cells.
-    pub base_height: f64,
-    /// Hill amplitude in cells.
-    pub amplitude: f64,
-    /// Noise frequency (cycles per cell).
-    pub frequency: f64,
-    /// Surface height clamp (inclusive).
+    /// Surface height clamp (inclusive). `min_height` should stay `>= 4` so
+    /// every Lod3 macro-cell center on the ground floor is solid.
     pub min_height: i32,
     pub max_height: i32,
+    /// Waterline for future water volumes; valleys and basins dip below it,
+    /// and beaches/scree form within a couple of cells above it.
+    pub sea_level: i32,
+    /// Snow caps form at or above this y (weather: rain turns to snow here).
+    pub snow_line_y: i32,
+    /// Very-low-frequency continent field: basins vs highlands vs ranges.
+    pub continent_frequency: f64,
+    /// Low-frequency erosion field: flattens/terraces where high.
+    pub erosion_frequency: f64,
+    /// Medium-frequency ridged peaks-and-valleys field.
+    pub ridge_frequency: f64,
+    /// Domain-warp displacement amplitude in cells (curves mountain chains).
+    pub warp_amplitude: f64,
+    /// Carve ledges/overhangs into steep slopes with 3D noise.
+    pub overhangs: bool,
 }
 
 impl Default for TerrainConfig {
     fn default() -> Self {
         Self {
             seed: 0,
-            base_height: 16.0,
-            amplitude: 10.0,
-            frequency: 0.02,
-            min_height: 1,
-            max_height: 64,
+            min_height: 4,
+            max_height: 220,
+            sea_level: 48,
+            snow_line_y: 176,
+            continent_frequency: 0.0018,
+            erosion_frequency: 0.004,
+            ridge_frequency: 0.006,
+            warp_amplitude: 48.0,
+            overhangs: true,
         }
     }
 }
 
 impl TerrainConfig {
+    /// Build the cached-noise generator for this config.
+    pub fn generator(&self) -> TerrainGenerator {
+        TerrainGenerator::new(self.clone())
+    }
+
+    /// Convenience one-shot surface height (builds a generator per call —
+    /// hot paths hold an [`Arc<TerrainGenerator>`] instead).
+    pub fn surface_height(&self, x: i32, z: i32) -> i32 {
+        self.generator().surface_height(x, z)
+    }
+
+    /// Convenience one-shot Lod0 chunk generation.
+    pub fn generate_chunk_cells(&self, coord: IVec3) -> Option<Vec<CellData>> {
+        self.generator().generate_chunk_cells(coord)
+    }
+
+    /// Convenience one-shot coarse chunk generation.
+    pub fn generate_lod_chunk(&self, coord: IVec3, level: LodLevel) -> Option<LodChunk> {
+        self.generator().generate_lod_chunk(coord, level)
+    }
+}
+
+/// Derive a distinct sub-seed per noise field from the world seed
+/// (splitmix-style finalizer so unrelated fields decorrelate).
+fn sub_seed(seed: u32, salt: u32) -> u32 {
+    let mut z = seed.wrapping_add(0x9E37_79B9).wrapping_mul(salt.wrapping_add(0x85EBCA6B));
+    z ^= z >> 16;
+    z = z.wrapping_mul(0x27D4_EB2D);
+    z ^= z >> 15;
+    z.wrapping_mul(0x1656_67B1) ^ (z >> 12)
+}
+
+/// Cached-noise terrain generator: all `Perlin` fields are constructed once
+/// from the config seed, so per-column sampling allocates nothing and pays no
+/// construction cost. Thread-safe (`Send + Sync`); share it via `Arc`.
+pub struct TerrainGenerator {
+    pub config: TerrainConfig,
+    continent: Perlin,
+    erosion: Perlin,
+    ridge: Perlin,
+    warp: Perlin,
+    detail: Perlin,
+    overhang: Perlin,
+}
+
+/// Raw noise drivers for one column before spline remapping.
+struct RawColumn {
+    height: f64,
+    continent: f64,
+    ridge: f64,
+    erosion: f64,
+}
+
+impl TerrainGenerator {
+    pub fn new(config: TerrainConfig) -> Self {
+        let seed = config.seed;
+        Self {
+            config,
+            continent: Perlin::new(sub_seed(seed, 1)),
+            erosion: Perlin::new(sub_seed(seed, 2)),
+            ridge: Perlin::new(sub_seed(seed, 3)),
+            warp: Perlin::new(sub_seed(seed, 4)),
+            detail: Perlin::new(sub_seed(seed, 5)),
+            overhang: Perlin::new(sub_seed(seed, 6)),
+        }
+    }
+
+    /// Highest vertical chunk index a column stack can ever reach.
+    pub fn y_chunk_max(&self) -> i32 {
+        self.config.max_height / CHUNK_SIZE as i32
+    }
+
+    /// Ridged multifractal `r = (1 - |fbm|)²` in `[0, 1]`: sharp crests where
+    /// the fbm crosses zero, valleys pushed toward 0.
+    fn ridged(&self, fx: f64, fz: f64) -> f64 {
+        let mut fbm = 0.0;
+        let mut amp = 1.0;
+        let mut norm = 0.0;
+        let mut freq = 1.0;
+        for _ in 0..RIDGE_OCTAVES {
+            fbm += self.ridge.get([fx * freq, fz * freq]) * amp;
+            norm += amp;
+            amp *= 0.5;
+            freq *= 2.0;
+        }
+        let r = 1.0 - (fbm / norm).abs();
+        r * r
+    }
+
+    /// The full height pipeline for one column: domain warp → continent /
+    /// erosion / ridge fields → spline remap → erosion terracing → clamp.
+    fn raw(&self, x: i32, z: i32) -> RawColumn {
+        let c = &self.config;
+        let fx = f64::from(x);
+        let fz = f64::from(z);
+        // Domain warp: bend the sampling grid so mountain chains curve
+        // organically instead of aligning to the grid axes.
+        let wx = fx + self.warp.get([fx * WARP_FREQUENCY, fz * WARP_FREQUENCY]) * c.warp_amplitude;
+        let wz =
+            fz + self.warp.get([fx * WARP_FREQUENCY + 53.7, fz * WARP_FREQUENCY - 91.3]) * c.warp_amplitude;
+
+        let continent = self.continent.get([wx * c.continent_frequency, wz * c.continent_frequency]);
+        let erosion = (self.erosion.get([wx * c.erosion_frequency, wz * c.erosion_frequency]) + 1.0) * 0.5;
+        let ridge = self.ridged(wx * c.ridge_frequency, wz * c.ridge_frequency);
+
+        let span = (c.max_height - c.min_height) as f64;
+        let base = c.min_height as f64 + span * sample_spline(CONTINENT_SPLINE, continent);
+        // Mountains only where continentalness is high enough; erosion
+        // flattens (mesas/plateaus) where it is strong.
+        let mountain = smoothstep(0.05, 0.65, continent);
+        let amplitude = span * RIDGE_GAIN * mountain * (1.0 - 0.8 * erosion);
+        let mut height = base + ridge * amplitude;
+        height += self.detail.get([wx * DETAIL_FREQUENCY, wz * DETAIL_FREQUENCY]) * DETAIL_AMPLITUDE;
+        // Terracing: strong erosion in mountainous ground snaps the height
+        // toward mesa steps anchored at sea level.
+        let terrace_amount = erosion * erosion * mountain;
+        if terrace_amount > 0.001 {
+            let sea = f64::from(c.sea_level);
+            let terrace = sea + ((height - sea) / TERRACE_STEP).round() * TERRACE_STEP;
+            height += (terrace - height) * terrace_amount;
+        }
+        RawColumn {
+            height: height.clamp(c.min_height as f64, c.max_height as f64),
+            continent,
+            ridge,
+            erosion,
+        }
+    }
+
     /// Deterministic surface height (y of the topmost solid cell) at the
     /// world column `(x, z)`.
     pub fn surface_height(&self, x: i32, z: i32) -> i32 {
-        let perlin = Perlin::new(self.seed);
-        let fx = x as f64 * self.frequency;
-        let fz = z as f64 * self.frequency;
-        let n = perlin.get([fx, fz]) * 0.7 + perlin.get([fx * 4.0, fz * 4.0]) * 0.3;
-        let h = (self.base_height + self.amplitude * n).round() as i32;
-        h.clamp(self.min_height, self.max_height)
+        self.raw(x, z).height.round() as i32
     }
 
-    /// Flat 32^3 cell array for the chunk at `coord`: solid up to the surface
-    /// height, grass on top, dirt for the two below it, stone deeper.
-    pub fn generate_chunk_cells(&self, coord: IVec3) -> Vec<CellData> {
+    /// Full column query: height, finite-difference slope, raw drivers, and
+    /// biome. Five height evaluations per call (center + four neighbors).
+    pub fn sample_column(&self, x: i32, z: i32) -> ColumnSample {
+        self.sample_column_at(x, z, 2)
+    }
+
+    /// [`Self::sample_column`] with a configurable slope finite-difference
+    /// radius. Coarse (LOD) generation uses `radius = step` so the crust
+    /// material reflects the slope at macro-cell scale instead of jittering
+    /// per column (which scattered grey cliff speckles over green hills).
+    pub fn sample_column_at(&self, x: i32, z: i32, radius: i32) -> ColumnSample {
+        let raw = self.raw(x, z);
+        let r = radius.max(1);
+        let dx = (self.surface_height(x + r, z) - self.surface_height(x - r, z)) as f64
+            / (2.0 * r as f64);
+        let dz = (self.surface_height(x, z + r) - self.surface_height(x, z - r)) as f64
+            / (2.0 * r as f64);
+        let slope = (dx * dx + dz * dz).sqrt() as f32;
+        let height = raw.height.round() as i32;
+        let biome = if height >= self.config.snow_line_y {
+            BiomeKind::AlpinePeak
+        } else if slope > CLIFF_SLOPE {
+            BiomeKind::Cliff
+        } else if height <= self.config.sea_level {
+            BiomeKind::Basin
+        } else if raw.continent > HIGHLAND_CONTINENT {
+            BiomeKind::Highland
+        } else {
+            BiomeKind::Lowland
+        };
+        ColumnSample {
+            height,
+            slope,
+            ridge: raw.ridge,
+            continent: raw.continent,
+            erosion: raw.erosion,
+            biome,
+        }
+    }
+
+    /// Elevation & slope-aware surface material for one column.
+    pub fn surface_material(&self, s: &ColumnSample) -> u16 {
+        if s.height >= self.config.snow_line_y && s.slope <= CLIFF_SLOPE {
+            SNOW
+        } else if s.slope > CLIFF_SLOPE {
+            CLIFF_ROCK
+        } else if s.slope > SCREE_SLOPE {
+            SAND
+        } else if s.height <= self.config.sea_level + 2 {
+            SAND
+        } else {
+            GRASS
+        }
+    }
+
+    /// Material band just below the surface crust (rock mass under cliffs and
+    /// snow, dirt under grass, sand under beaches).
+    fn subsurface_material(surface: u16) -> u16 {
+        match surface {
+            GRASS => DIRT,
+            SAND => SAND,
+            _ => CLIFF_ROCK,
+        }
+    }
+
+    /// `true` when 3D noise carves this cell out of a steep slope, leaving
+    /// ledges and overhangs. Removal-only, so `height` stays a hard ceiling on
+    /// solid cells and vertical air-chunk culling stays exact.
+    fn carved(&self, x: i32, y: i32, z: i32, height: i32, slope: f32) -> bool {
+        if !self.config.overhangs || slope <= CLIFF_SLOPE || height - y > OVERHANG_BAND {
+            return false;
+        }
+        self.overhang.get([
+            f64::from(x) * 0.05,
+            f64::from(y) * 0.05,
+            f64::from(z) * 0.05,
+        ]) < -0.3
+    }
+
+    /// Conservative upper bound on any solid cell in chunk column `(cx, cz)`:
+    /// the max surface height over a 5×5 grid across the chunk footprint
+    /// plus a margin for between-sample error. Cheap pre-check so streaming
+    /// never spawns tasks for chunks strictly above the terrain.
+    pub fn column_max_bound(&self, cx: i32, cz: i32) -> i32 {
+        let origin = IVec3::new(cx, 0, cz) * CHUNK_SIZE as i32;
+        let mut max_h = self.config.min_height;
+        for i in 0..5 {
+            for j in 0..5 {
+                let x = origin.x + (i * (CHUNK_SIZE as i32 - 1)) / 4;
+                let z = origin.z + (j * (CHUNK_SIZE as i32 - 1)) / 4;
+                max_h = max_h.max(self.surface_height(x, z));
+            }
+        }
+        (max_h + COLUMN_BOUND_MARGIN).min(self.config.max_height)
+    }
+
+    /// Flat 32³ cell array for the chunk at `coord`: solid up to the surface
+    /// height with elevation & slope-aware strata (snow caps, exposed cliff
+    /// rock, scree/beach sand, grass lowlands over dirt over stone), plus
+    /// carved overhangs on steep slopes. Returns `None` when the whole chunk
+    /// sits above the local terrain (sky chunk) so callers can skip
+    /// allocation, insertion, and meshing entirely.
+    ///
+    /// One [`ColumnSample`] per `(lx, lz)` — 1,024 samples per chunk, not
+    /// 32,768.
+    pub fn generate_chunk_cells(&self, coord: IVec3) -> Option<Vec<CellData>> {
         let origin = coord * CHUNK_SIZE as i32;
+        let bottom = coord.y * CHUNK_SIZE as i32;
+        let mut samples = vec![ColumnSample::default(); CHUNK_SIZE * CHUNK_SIZE];
+        let mut max_h = i32::MIN;
+        for lz in 0..CHUNK_SIZE as i32 {
+            for lx in 0..CHUNK_SIZE as i32 {
+                let s = self.sample_column(origin.x + lx, origin.z + lz);
+                max_h = max_h.max(s.height);
+                samples[lx as usize + lz as usize * CHUNK_SIZE] = s;
+            }
+        }
+        if max_h < bottom {
+            return None;
+        }
         let mut cells = vec![CellData::AIR; CHUNK_VOLUME];
         for lz in 0..CHUNK_SIZE as i32 {
             for lx in 0..CHUNK_SIZE as i32 {
-                let h = self.surface_height(origin.x + lx, origin.z + lz);
-                for ly in 0..=h {
-                    let block_id = if ly == h {
-                        GRASS
-                    } else if ly + 3 > h {
-                        DIRT
+                let s = &samples[lx as usize + lz as usize * CHUNK_SIZE];
+                let h = s.height;
+                if h < bottom {
+                    continue;
+                }
+                let top = h.min(bottom + CHUNK_SIZE as i32 - 1);
+                let surface = self.surface_material(s);
+                let band = Self::subsurface_material(surface);
+                for ly in bottom..=top {
+                    if self.carved(origin.x + lx, ly, origin.z + lz, h, s.slope) {
+                        continue;
+                    }
+                    let depth = h - ly;
+                    let block_id = if depth == 0 {
+                        surface
+                    } else if depth <= 3 {
+                        band
                     } else {
                         STONE
                     };
-                    let i = Chunk::index(IVec3::new(lx, ly, lz));
+                    let i = Chunk::index(IVec3::new(lx, ly - bottom, lz));
                     cells[i] = CellData { block_id, size: 1, anchor_offset: 0 };
                 }
             }
         }
-        cells
+        Some(cells)
     }
 
     /// Path B: evaluate the heightmap directly at `level`'s macro resolution
     /// for the chunk at `coord`, instead of generating 32³ cells and throwing
-    /// most away. One height sample per macro-column (at its center), solid
-    /// when the surface reaches the macro-cell's center — the bottom cell of
-    /// every column is always solid, so a column is never fully air where the
-    /// Lod0 surface exists. Centering the test keeps the quantized surface
-    /// height unbiased (±s/2); a bottom-edge test biases every ring upward by
-    /// up to its step, and since coarser rings bias more, they would poke
-    /// above the finer ring along the whole boundary (pale fogged slivers).
+    /// most away. One [`ColumnSample`] per macro-column (at its center),
+    /// solid when the surface reaches the macro-cell's center — the bottom
+    /// cell of the `cy = 0` chunk is always solid, so a ground column is
+    /// never fully air where the Lod0 surface exists. Centering the test
+    /// keeps the quantized surface height unbiased (±s/2); a bottom-edge test
+    /// biases every ring upward by up to its step, and since coarser rings
+    /// bias more, they would poke above the finer ring along the whole
+    /// boundary (pale fogged slivers).
     ///
-    /// Approximate column skylight is baked in while generating: air macro-
-    /// cells and the topmost solid macro-cell of each column (the one whose
-    /// center is at or below the surface) carry full skylight and the grass
-    /// crust — exactly like the Lod0 surface — while deeper cells go dark.
-    /// Enough for distant valleys and cliff tops to shade correctly once
-    /// meshed.
-    pub fn generate_lod_chunk(&self, coord: IVec3, level: LodLevel) -> LodChunk {
+    /// The same strata rules as Lod0 pick the crust material (snow, cliff
+    /// rock, sand, grass) at macro resolution, so distant peaks are white and
+    /// distant cliffs are grey. Approximate column skylight is baked in while
+    /// generating: air macro-cells and the topmost solid macro-cell of each
+    /// column carry full skylight while deeper cells go dark.
+    ///
+    /// Returns `None` when the entire 32³ macro-volume is air (sky stacks),
+    /// saving the mesh task and the render entity.
+    pub fn generate_lod_chunk(&self, coord: IVec3, level: LodLevel) -> Option<LodChunk> {
         let origin = coord * CHUNK_SIZE as i32;
         let s = level.step() as i32;
         let dim = level.grid_dim();
         let mut chunk = LodChunk::new(level);
+        let mut any_solid = false;
         for gz in 0..dim as i32 {
             for gx in 0..dim as i32 {
                 // Sample the heightmap once per macro-column, at its center.
+                // The slope finite-difference radius matches the macro-cell
+                // step so the crust material sees the slope at macro scale
+                // (a per-column slope would scatter cliff speckles on hills).
                 let wx = origin.x + gx * s + s / 2;
                 let wz = origin.z + gz * s + s / 2;
-                let h = self.surface_height(wx, wz);
+                let sample = self.sample_column_at(wx, wz, s);
+                let h = sample.height;
+                let surface = self.surface_material(&sample);
+                let band = Self::subsurface_material(surface);
                 for gy in 0..dim as i32 {
-                    let y0 = gy * s;
-                    let center = y0 + s / 2;
-                    let cell = if gy > 0 && h < center {
+                    let center = origin.y + gy * s + s / 2;
+                    // Solid: the surface reaches this cell's center. The
+                    // ground-floor bottom cell is always solid (terrain fills
+                    // from y = 0), so a ground column is never empty.
+                    let solid = h >= center || (coord.y == 0 && gy == 0);
+                    let cell = if !solid {
                         // Fully above the surface: air, fully sky-exposed.
                         LodCell {
                             block_id: 0,
                             light: crate::chunk::LightLevel::FULL_SKY.0,
                         }
                     } else {
-                        // Solid: the surface reaches this cell's center (the
-                        // bottom cell is always solid — terrain fills from
-                        // y = 0, so a column is never empty). Centering the
-                        // test on the cell keeps the surface height unbiased
-                        // (±s/2 instead of 0..+s): a bottom-edge test biases
-                        // every ring upward by up to its step, and since the
-                        // coarser (farther) ring has the bigger bias, it
-                        // systematically pokes above the finer ring along
-                        // the whole boundary — pale fogged slivers.
+                        any_solid = true;
                         // The topmost solid cell — surface reaches its center
                         // but not the next cell's — is the column's surface:
-                        // grass + full sky, exactly like the Lod0 crust. The
-                        // cell just below it keeps a dirt band, stone deeper.
-                        let surface = h < center + s;
-                        let block_id = if surface {
-                            GRASS
+                        // strata crust + full sky, exactly like the Lod0
+                        // crust. The cell just below keeps a band, stone
+                        // deeper.
+                        let at_surface = h < center + s;
+                        let block_id = if at_surface {
+                            surface
                         } else if h < center + 2 * s {
-                            DIRT
+                            band
                         } else {
                             STONE
                         };
-                        let sky = if surface { MAX_LIGHT } else { 0 };
+                        let sky = if at_surface { MAX_LIGHT } else { 0 };
                         LodCell {
                             block_id,
                             light: crate::chunk::LightLevel::ZERO.with_skylight(sky).0,
@@ -148,13 +533,18 @@ impl TerrainConfig {
                 }
             }
         }
-        chunk
+        any_solid.then_some(chunk)
     }
+}
+
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Path B entry point: coarse terrain sample of `chunk_coord` at `level` for
 /// a world seeded with `seed`, without ever materializing the Lod0 grid.
-pub fn sample_terrain_lod(chunk_coord: IVec3, level: LodLevel, seed: u64) -> LodChunk {
+pub fn sample_terrain_lod(chunk_coord: IVec3, level: LodLevel, seed: u64) -> Option<LodChunk> {
     let config = TerrainConfig { seed: seed as u32, ..TerrainConfig::default() };
     config.generate_lod_chunk(chunk_coord, level)
 }
@@ -163,37 +553,38 @@ pub fn sample_terrain_lod(chunk_coord: IVec3, level: LodLevel, seed: u64) -> Lod
 mod tests {
     use super::*;
 
-    #[test]
-    fn generation_is_deterministic() {
-        let cfg = TerrainConfig { seed: 42, ..TerrainConfig::default() };
-        let a = cfg.generate_chunk_cells(IVec3::new(0, 0, 0));
-        let b = cfg.generate_chunk_cells(IVec3::new(0, 0, 0));
-        assert_eq!(a, b);
-        let other = TerrainConfig { seed: 43, ..TerrainConfig::default() }.generate_chunk_cells(IVec3::new(0, 0, 0));
-        assert_ne!(a, other);
+    fn gen(seed: u32) -> TerrainGenerator {
+        TerrainConfig { seed, ..TerrainConfig::default() }.generator()
     }
 
     #[test]
-    fn columns_are_solid_up_to_surface_height() {
-        let cfg = TerrainConfig::default();
-        let cells = cfg.generate_chunk_cells(IVec3::new(2, 0, -1));
-        let origin = IVec3::new(2, 0, -1) * CHUNK_SIZE as i32;
-        for lz in 0..CHUNK_SIZE as i32 {
-            for lx in 0..CHUNK_SIZE as i32 {
-                let h = cfg.surface_height(origin.x + lx, origin.z + lz);
-                for ly in 0..CHUNK_SIZE as i32 {
-                    let cell = cells[Chunk::index(IVec3::new(lx, ly, lz))];
-                    if ly <= h {
-                        assert!(!cell.is_air(), "({lx},{ly},{lz}) below surface must be solid");
-                        if ly == h {
-                            assert_eq!(cell.block_id, GRASS);
-                        }
-                    } else {
-                        assert!(cell.is_air(), "({lx},{ly},{lz}) above surface must be air");
-                    }
-                }
+    fn generation_is_deterministic() {
+        let a = TerrainConfig { seed: 42, ..TerrainConfig::default() }.generator();
+        let b = TerrainConfig { seed: 42, ..TerrainConfig::default() }.generator();
+        let c = TerrainConfig { seed: 43, ..TerrainConfig::default() }.generator();
+        assert_eq!(a.generate_chunk_cells(IVec3::new(0, 0, 0)), b.generate_chunk_cells(IVec3::new(0, 0, 0)));
+        assert_eq!(a.generate_lod_chunk(IVec3::new(2, 1, -3), LodLevel::Lod2).map(|c| c.cells),
+                   b.generate_lod_chunk(IVec3::new(2, 1, -3), LodLevel::Lod2).map(|c| c.cells));
+        // The height field itself must differ between seeds (chunk 0 can be
+        // uniformly stone under either seed, so compare heights directly).
+        let ha: Vec<i32> = (0..16).map(|x| a.surface_height(x, x * 3)).collect();
+        let hc: Vec<i32> = (0..16).map(|x| c.surface_height(x, x * 3)).collect();
+        assert_ne!(ha, hc, "different seeds must produce different height fields");
+    }
+
+    #[test]
+    fn height_range_spans_mountains_and_valleys() {
+        let g = gen(42);
+        let (mut max_h, mut min_h) = (i32::MIN, i32::MAX);
+        for x in (0..512).step_by(3) {
+            for z in (0..512).step_by(3) {
+                let h = g.surface_height(x, z);
+                max_h = max_h.max(h);
+                min_h = min_h.min(h);
             }
         }
+        assert!(max_h > 120, "region must contain mountains, max height was {max_h}");
+        assert!(min_h < g.config.sea_level, "region must contain sub-sea valleys, min was {min_h}");
     }
 
     #[test]
@@ -207,74 +598,253 @@ mod tests {
         }
     }
 
+    #[test]
+    fn steep_slopes_expose_cliff_rock() {
+        let g = gen(42);
+        let mut steep = 0;
+        for x in 0..256 {
+            for z in 0..256 {
+                let s = g.sample_column(x, z);
+                if s.slope > CLIFF_SLOPE {
+                    steep += 1;
+                    assert_eq!(
+                        g.surface_material(&s),
+                        CLIFF_ROCK,
+                        "steep column ({x},{z}) slope {} must be cliff rock",
+                        s.slope
+                    );
+                }
+            }
+        }
+        assert!(steep > 100, "dramatic terrain must produce steep slopes, got {steep}");
+    }
+
+    #[test]
+    fn high_peaks_are_snow_capped() {
+        let g = gen(42);
+        let mut snowy = 0;
+        for x in (0..512).step_by(2) {
+            for z in (0..512).step_by(2) {
+                let s = g.sample_column(x, z);
+                if s.height >= g.config.snow_line_y && s.slope <= CLIFF_SLOPE {
+                    snowy += 1;
+                    assert_eq!(g.surface_material(&s), SNOW);
+                }
+            }
+        }
+        assert!(snowy > 0, "peaks above the snow line must carry snow caps");
+    }
+
+    #[test]
+    fn sub_sea_columns_get_sand_beaches() {
+        let g = gen(42);
+        for x in 0..256 {
+            for z in 0..256 {
+                let s = g.sample_column(x, z);
+                if s.height <= g.config.sea_level && s.slope <= SCREE_SLOPE {
+                    assert_eq!(g.surface_material(&s), SAND, "sub-sea flat must be sand");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn columns_are_solid_up_to_surface_height() {
+        // Overhang carving is removal-only: nothing above the surface height
+        // is ever solid, and with carving off every column is solid up to it.
+        let cfg = TerrainConfig { seed: 11, overhangs: false, ..TerrainConfig::default() };
+        let g = cfg.generator();
+        let coord = IVec3::new(2, 0, -1);
+        let cells = g.generate_chunk_cells(coord).unwrap();
+        let origin = coord * CHUNK_SIZE as i32;
+        for lz in 0..CHUNK_SIZE as i32 {
+            for lx in 0..CHUNK_SIZE as i32 {
+                let h = g.surface_height(origin.x + lx, origin.z + lz);
+                for ly in 0..CHUNK_SIZE as i32 {
+                    let cell = cells[Chunk::index(IVec3::new(lx, ly, lz))];
+                    if ly <= h {
+                        assert!(!cell.is_air(), "({lx},{ly},{lz}) below surface must be solid");
+                    } else {
+                        assert!(cell.is_air(), "({lx},{ly},{lz}) above surface must be air");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overhangs_never_add_cells_above_the_surface() {
+        let g = gen(42);
+        for cz in 0..3 {
+            for cx in 0..3 {
+                let coord = IVec3::new(cx, 0, cz);
+                let cells = g.generate_chunk_cells(coord).unwrap();
+                let origin = coord * CHUNK_SIZE as i32;
+                for lz in 0..CHUNK_SIZE as i32 {
+                    for lx in 0..CHUNK_SIZE as i32 {
+                        let h = g.surface_height(origin.x + lx, origin.z + lz);
+                        for ly in (h + 1)..CHUNK_SIZE as i32 {
+                            assert!(
+                                cells[Chunk::index(IVec3::new(lx, ly, lz))].is_air(),
+                                "overhang carving must never raise the surface"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sky_chunks_are_skipped() {
+        // max_height = 220 < 7 * 32 = 224: the top chunk row is pure sky.
+        let g = gen(42);
+        for cz in -2..=2 {
+            for cx in -2..=2 {
+                assert!(
+                    g.generate_chunk_cells(IVec3::new(cx, 7, cz)).is_none(),
+                    "chunk row above max_height must be AllAir"
+                );
+                for level in [LodLevel::Lod1, LodLevel::Lod3] {
+                    assert!(
+                        g.generate_lod_chunk(IVec3::new(cx, 7, cz), level).is_none(),
+                        "{level:?} chunk row above max_height must be AllAir"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_max_bound_is_conservative() {
+        let g = gen(42);
+        for cz in -4..4 {
+            for cx in -4..4 {
+                let bound = g.column_max_bound(cx, cz);
+                let origin = IVec3::new(cx, 0, cz) * CHUNK_SIZE as i32;
+                for lz in 0..CHUNK_SIZE as i32 {
+                    for lx in 0..CHUNK_SIZE as i32 {
+                        let h = g.surface_height(origin.x + lx, origin.z + lz);
+                        assert!(h <= bound, "height {h} exceeded bound {bound} for column ({cx},{cz})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_sample_biomes_are_consistent() {
+        let g = gen(42);
+        let mut seen = [false; 5];
+        for x in (0..512).step_by(4) {
+            for z in (0..512).step_by(4) {
+                let s = g.sample_column(x, z);
+                let idx = match s.biome {
+                    BiomeKind::Basin => 0,
+                    BiomeKind::Lowland => 1,
+                    BiomeKind::Highland => 2,
+                    BiomeKind::Cliff => 3,
+                    BiomeKind::AlpinePeak => 4,
+                };
+                seen[idx] = true;
+                if s.height >= g.config.snow_line_y {
+                    assert_eq!(s.biome, BiomeKind::AlpinePeak);
+                } else if s.slope > CLIFF_SLOPE {
+                    assert_eq!(s.biome, BiomeKind::Cliff);
+                }
+            }
+        }
+        assert!(seen.iter().all(|s| *s), "dramatic terrain must produce every biome: {seen:?}");
+    }
+
     // -- Coarse (LOD) sampling --------------------------------------------------
 
     #[test]
     fn lod_sampling_is_deterministic_and_matches_lod0_shape() {
         let cfg = TerrainConfig { seed: 11, ..TerrainConfig::default() };
         let coord = IVec3::new(3, 0, -2);
-        let a = cfg.generate_lod_chunk(coord, LodLevel::Lod1);
-        let b = cfg.generate_lod_chunk(coord, LodLevel::Lod1);
+        let a = cfg.generate_lod_chunk(coord, LodLevel::Lod1).unwrap();
+        let b = cfg.generate_lod_chunk(coord, LodLevel::Lod1).unwrap();
         assert_eq!(a.cells, b.cells);
-        assert_eq!(sample_terrain_lod(coord, LodLevel::Lod1, 11).cells, a.cells);
+        assert_eq!(sample_terrain_lod(coord, LodLevel::Lod1, 11).unwrap().cells, a.cells);
 
         // The coarse grid agrees with the Lod0 heightmap per macro-column:
         // every cell whose center is at or below the surface is solid (plus
-        // the always-solid bottom cell), everything above is air.
+        // the always-solid ground-floor bottom cell), everything above is air.
+        let g = cfg.generator();
         let origin = coord * CHUNK_SIZE as i32;
         let s = LodLevel::Lod1.step() as i32;
         for gz in 0..a.dim as i32 {
             for gx in 0..a.dim as i32 {
-                let h = cfg.surface_height(origin.x + gx * s + s / 2, origin.z + gz * s + s / 2);
+                let h = g.surface_height(origin.x + gx * s + s / 2, origin.z + gz * s + s / 2);
                 for gy in 0..a.dim as i32 {
                     let cell = a.get(IVec3::new(gx, gy, gz));
-                    let center = gy * s + s / 2;
-                    if gy > 0 && h < center {
+                    let center = origin.y + gy * s + s / 2;
+                    if h < center && !(coord.y == 0 && gy == 0) {
                         assert!(cell.is_air(), "({gx},{gy},{gz}) above surface must be air");
                         assert_eq!(cell.skylight(), MAX_LIGHT, "air carries full skylight");
                     } else {
                         assert!(!cell.is_air(), "({gx},{gy},{gz}) below surface must be solid");
                     }
                 }
-                // No column is ever fully air while the surface exists in it,
-                // and the topmost solid macro-cell keeps the grass crust.
+                // No ground column is ever fully air while the surface exists
+                // in it. When the surface lies inside this chunk, the topmost
+                // solid macro-cell is the column's crust (strata material at
+                // full sky); when the terrain continues into the chunk above,
+                // the topmost cell here is buried band/stone instead.
                 let top = (0..a.dim as i32)
                     .rev()
                     .find(|&gy| !a.get(IVec3::new(gx, gy, gz)).is_air());
                 let gy = top.expect("column with a surface must have a solid macro-cell");
                 let cell = a.get(IVec3::new(gx, gy, gz));
                 assert!(
-                    gy == 0 || gy * s + s / 2 <= h,
+                    gy == 0 || origin.y + gy * s + s / 2 <= h,
                     "crust cell center must be at/below the surface"
                 );
-                assert_eq!(cell.block_id, GRASS, "surface macro-cell keeps the grass crust");
-                assert_eq!(cell.skylight(), MAX_LIGHT);
+                if h < origin.y + CHUNK_SIZE as i32 {
+                    assert!(
+                        matches!(cell.block_id, GRASS | SNOW | CLIFF_ROCK | SAND),
+                        "surface macro-cell must keep a strata crust, got {}",
+                        cell.block_id
+                    );
+                    assert_eq!(cell.skylight(), MAX_LIGHT);
+                }
             }
         }
     }
 
     #[test]
-    fn coarse_crust_is_grass_at_every_level() {
+    fn coarse_crust_is_strata_at_every_level() {
         // The surface/material tests inside `generate_lod_chunk` must stay
-        // consistent with its solidity test at *every* step size: a surface
-        // test tuned for Lod1 silently gave Lod2/Lod3 columns a dirt crust
-        // (red speckles across the distant terrain) while Lod1 tests passed.
-        let cfg = TerrainConfig { seed: 11, ..TerrainConfig::default() };
+        // consistent with its solidity test at *every* step size and at every
+        // vertical chunk of the stack: a surface test tuned for Lod1 silently
+        // gave Lod2/Lod3 columns a dirt crust (red speckles across the
+        // distant terrain) while Lod1 tests passed. For each macro-column the
+        // crust must live in the chunk that contains the surface height.
+        let g = gen(11);
         for level in [LodLevel::Lod1, LodLevel::Lod2, LodLevel::Lod3] {
+            let s = level.step() as i32;
             for cz in -4..4 {
                 for cx in -4..4 {
-                    let coord = IVec3::new(cx, 0, cz);
-                    let chunk = cfg.generate_lod_chunk(coord, level);
-                    for gz in 0..chunk.dim as i32 {
-                        for gx in 0..chunk.dim as i32 {
+                    let origin = IVec3::new(cx, 0, cz) * CHUNK_SIZE as i32;
+                    for gz in 0..level.grid_dim() as i32 {
+                        for gx in 0..level.grid_dim() as i32 {
+                            let h = g.surface_height(origin.x + gx * s + s / 2, origin.z + gz * s + s / 2);
+                            // The crust sits on the topmost solid macro-cell:
+                            // the largest macro center at or below the surface.
+                            let top_center = (h - s / 2).div_euclid(s) * s + s / 2;
+                            let cy = top_center.div_euclid(CHUNK_SIZE as i32);
+                            let chunk = g
+                                .generate_lod_chunk(IVec3::new(cx, cy, cz), level)
+                                .expect("chunk containing the surface has terrain");
                             let top = (0..chunk.dim as i32)
                                 .rev()
                                 .find(|&gy| !chunk.get(IVec3::new(gx, gy, gz)).is_air());
                             let cell = chunk.get(IVec3::new(gx, top.unwrap(), gz));
-                            assert_eq!(
-                                cell.block_id,
-                                GRASS,
-                                "{level:?} ({cx},{cz}) column ({gx},{gz}) lost its grass crust"
+                            assert!(
+                                matches!(cell.block_id, GRASS | SNOW | CLIFF_ROCK | SAND),
+                                "{level:?} ({cx},{cy},{cz}) column ({gx},{gz}) lost its strata crust (got {})",
+                                cell.block_id
                             );
                         }
                     }
@@ -284,29 +854,25 @@ mod tests {
     }
 
     #[test]
-    fn coarse_columns_never_punch_holes() {
+    fn coarse_ground_columns_never_punch_holes() {
         // Valleys clamped near min_height used to fall below the lowest
         // macro-cell *center* at Lod2/Lod3, leaving fully-air macro-columns —
-        // black holes punched through the distant terrain.
-        let cfg = TerrainConfig { seed: 5, ..TerrainConfig::default() };
+        // black holes punched through the distant terrain. Only the ground
+        // floor (`cy = 0`) guarantees a solid bottom cell; upper stacks are
+        // allowed (and expected) to be air where the surface does not reach.
+        let g = gen(5);
         for level in [LodLevel::Lod1, LodLevel::Lod2, LodLevel::Lod3] {
-            let s = level.step() as i32;
             for cz in -6..6 {
                 for cx in -6..6 {
                     let coord = IVec3::new(cx, 0, cz);
-                    let chunk = cfg.generate_lod_chunk(coord, level);
-                    let origin = coord * CHUNK_SIZE as i32;
+                    let chunk = g.generate_lod_chunk(coord, level).unwrap();
                     for gz in 0..chunk.dim as i32 {
                         for gx in 0..chunk.dim as i32 {
-                            let h = cfg.surface_height(
-                                origin.x + gx * s + s / 2,
-                                origin.z + gz * s + s / 2,
-                            );
                             let solid = (0..chunk.dim as i32)
                                 .any(|gy| !chunk.get(IVec3::new(gx, gy, gz)).is_air());
                             assert!(
                                 solid,
-                                "{level:?} column ({gx},{gz}) of {coord:?} (h={h}) is fully air"
+                                "{level:?} ground column ({gx},{gz}) of {coord:?} is fully air"
                             );
                         }
                     }
@@ -316,9 +882,61 @@ mod tests {
     }
 
     #[test]
-    fn lod_sampling_covers_every_level() {        let cfg = TerrainConfig { seed: 3, ..TerrainConfig::default() };
+    fn coarse_silhouette_matches_lod0_at_peaks() {
+        // The topmost solid macro-cell of the coarse chunk containing a
+        // column's surface must sit within one macro-cell of the Lod0 surface
+        // height — distant mountains keep the same silhouette as up close
+        // (±s/2 centering bias).
+        let g = gen(42);
+        let level = LodLevel::Lod1;
+        let s = level.step() as i32;
+        let mut checked_peaks = 0;
+        for cz in -4..4 {
+            for cx in -4..4 {
+                let origin = IVec3::new(cx, 0, cz) * CHUNK_SIZE as i32;
+                for gz in 0..level.grid_dim() as i32 {
+                    for gx in 0..level.grid_dim() as i32 {
+                        let wx = origin.x + gx * s + s / 2;
+                        let wz = origin.z + gz * s + s / 2;
+                        let h = g.surface_height(wx, wz);
+                        if h < 120 {
+                            continue; // only mountain peaks
+                        }
+                        checked_peaks += 1;
+                        // The crust sits on the largest macro center at or
+                        // below the surface, possibly in the chunk below the
+                        // one containing `h` itself.
+                        let top_center = (h - s / 2).div_euclid(s) * s + s / 2;
+                        let cy = top_center.div_euclid(CHUNK_SIZE as i32);
+                        let chunk = g.generate_lod_chunk(IVec3::new(cx, cy, cz), level).unwrap();
+                        let top = (0..chunk.dim as i32)
+                            .rev()
+                            .find(|&gy| !chunk.get(IVec3::new(gx, gy, gz)).is_air())
+                            .unwrap();
+                        let center = cy * CHUNK_SIZE as i32 + top * s + s / 2;
+                        assert_eq!(
+                            center, top_center,
+                            "coarse top must be the largest macro center at/below the surface"
+                        );
+                        assert!(
+                            (center - h).abs() <= s,
+                            "peak silhouette drifted: lod top center {center}, lod0 height {h}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked_peaks > 0, "seed 42 must contain peaks above 120 near the origin");
+    }
+
+    #[test]
+    fn lod_sampling_covers_every_level() {
+        let cfg = TerrainConfig { seed: 3, ..TerrainConfig::default() };
         for level in LodLevel::ALL {
-            let chunk = cfg.generate_lod_chunk(IVec3::new(-1, 0, 5), level);
+            if level == LodLevel::Lod0 {
+                continue;
+            }
+            let chunk = cfg.generate_lod_chunk(IVec3::new(-1, 0, 5), level).unwrap();
             assert_eq!(chunk.dim, level.grid_dim());
             assert_eq!(chunk.cells.len(), level.grid_dim().pow(3));
             assert!(

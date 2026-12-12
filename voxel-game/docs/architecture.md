@@ -19,7 +19,7 @@ voxel-game/
 │   │       ├── mesher.rs       # padded snapshot + greedy sub-face meshing, AO
 │   │       ├── lod.rs          # LodLevel/LodChunk downsampling + override map
 │   │       ├── raycast.rs      # DDA raycast + anchor resolution
-│   │       └── terrain.rs      # deterministic Perlin heightmap generation
+│   │       └── terrain.rs      # deterministic multi-noise terrain generation
 │   └── voxel_client/           # Bevy presentation layer
 │       ├── assets/shaders/voxel_light.wesl  # custom vertex/fragment shader
 │       └── src/
@@ -96,7 +96,7 @@ into per-vertex values. The client only tints them with the day-night colors.
 - `lighting.md` — dual-channel propagation, incremental relight, dirty lists
 - `mesher.md` — padded snapshots, culling, greedy merge, AO, UV rules
 - `raycast.md` — DDA + anchor math
-- `terrain.md` — heightmap generation
+- `terrain.md` — multi-noise terrain generation (mountains, cliffs, strata)
 - `lod.md` — LOD rings: downsampling, coarse meshing, ring scheduler, fog
 - `client-world-sync.md` — resources, channels, mesh pipeline
 - `player-controls.md` — bindings, physics, interaction

@@ -18,8 +18,9 @@ pub const TEXTURE_SIZE: u32 = 16;
 const BLOCK_MIP_LEVELS: u32 = 5;
 
 /// Layers in the block texture array: one per `block_id`, with `0` reserved
-/// for the magenta "unknown block" layer.
-pub const BLOCK_LAYERS: u32 = 8;
+/// for the magenta "unknown block" layer. Sized to a power of two above the
+/// highest material ID (`SAND = 9`) so new strata never fold onto layer 0.
+pub const BLOCK_LAYERS: u32 = 16;
 
 /// Texture-array layer for a block id. Ids outside the palette fold back onto
 /// layer 0 (magenta) rather than sampling a neighbor's pixels.
@@ -148,6 +149,9 @@ pub fn block_color(id: u16) -> [f32; 4] {
         4 => [0.72, 0.55, 0.34], // wood
         5 => [1.00, 0.80, 0.40], // lantern (emissive)
         6 => [1.00, 0.91, 0.58], // glowstone (emissive)
+        7 => [0.94, 0.96, 0.98], // snow (alpine caps)
+        8 => [0.38, 0.38, 0.42], // cliff rock (exposed steep slopes)
+        9 => [0.83, 0.76, 0.55], // sand / scree
         _ => [1.0, 0.0, 1.0],    // unknown: magenta
     };
     [rgb[0], rgb[1], rgb[2], 1.0]

@@ -59,26 +59,31 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
 
 `build_lod(app, seed)` exercises the ring pipeline end to end (`lod.md`):
 
-- Terrain streams across the circular Lod0 disk (`radius = 8`, 225 chunks);
+- Terrain streams across the circular Lod0 disk (`radius = 8`, ≥ 225 columns,
+  each a vertical chunk stack up to its terrain bound);
   `LodConfig { lod3_radius: 32, .. }` fills circular Lod1–Lod3 rings out to 32
-  chunks (`lod_disk_count(32) − lod_disk_count(8)` coarse chunks converge under
-  the 16-task budget).
-- Fixed camera at `(-40, 150, -40)` looking at `(120, 75, 120)`: a high
-  oblique view — the angle where LOD seams, cracks, and shading artifacts
+  chunks (≥ `lod_disk_count(32) − lod_disk_count(8)` coarse chunks, again as
+  vertical stacks, converging under the 16-task budget).
+- Fixed camera at `(-60, max_height + 40, -60)` = `(-60, 260, -60)` looking at
+  `(160, 90, 160)` with `far = 4000`: a high oblique view above the tallest
+  mountains — the angle where LOD seams, cracks, and shading artifacts
   cannot hide — showing Lod0 detail near, the ring grid mid-frame, and the
   fogged horizon band. `ClearColor` = sky, `DayNight::frozen(0.5)`.
 - Once the center chunk loads, a 1×1 / 2×2 / 4×4 diorama is placed on the
   heightmap surface (each block sits on the highest column under its
   footprint, so placement can't be obstructed).
-- Capture fires at wall-clock ≥ 6 s once every Lod0 chunk has a mesh AND
-  the coarse ring count has converged, with a 40 s fallback so the gate can
-  never hang.
+- Capture fires at wall-clock ≥ 6 s once the mesh counts pass their disk
+  lower bounds AND both pipelines are quiescent (`TerrainStream::is_quiet` +
+  `LodWorldManager::is_quiet`) and stable for 45 frames — vertical stacks
+  arrive in waves, so exact counts are no longer meaningful — with a 40 s
+  fallback so the gate can never hang.
 
 **Check in the PNG**: terrain unbroken to the horizon (no voids/cracks at
 ring boundaries), the far edge faded into the sky color by the material fog,
-grass crust intact at every level (distant hills green, not stone-grey or
-dirt-brown), no magenta, diorama blocks correctly scaled and flush with the
-ground. Small step-walls at ring boundaries are expected (height
+strata intact at every level (lowlands green, sea-level basins sand-flat,
+steep mountain faces cliff-rock grey, peaks snow-capped — no grey speckles
+scattered over gentle hills), no magenta, diorama blocks correctly scaled and
+flush with the ground. Small step-walls at ring boundaries are expected (height
 quantization) — they should be shaded side faces, not holes.
 
 ## Failure triage

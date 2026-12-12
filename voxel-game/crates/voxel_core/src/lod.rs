@@ -14,7 +14,7 @@
 //!   into the coarser one with a surface-biased dominant-material rule so
 //!   distant hills keep their grass tops instead of averaging to stone grey.
 //! * **Direct coarse sampling**
-//!   ([`crate::terrain::TerrainConfig::generate_lod_chunk`) evaluates the
+//!   ([`crate::terrain::TerrainGenerator::generate_lod_chunk`) evaluates the
 //!   procedural heightmap at macro resolution for chunks never loaded at Lod0.
 //!
 //! [`ChunkOverrideMap`] remembers player-modified chunks after their Lod0

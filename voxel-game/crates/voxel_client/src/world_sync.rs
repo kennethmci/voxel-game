@@ -5,6 +5,8 @@
 //! results are streamed back over a channel and applied to chunk entities.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -13,8 +15,8 @@ use bevy::tasks::AsyncComputeTaskPool;
 
 use voxel_core::chunk::Chunk;
 use voxel_core::mesher::{self, ChunkMesh, PaddedChunk};
-use voxel_core::terrain::TerrainConfig;
-use voxel_core::types::CellData;
+use voxel_core::terrain::TerrainGenerator;
+use voxel_core::types::{CellData, CHUNK_SIZE};
 use voxel_core::world::VoxelWorld;
 
 use crate::material::{self, VoxelLightMaterial};
@@ -56,24 +58,38 @@ impl Default for MeshChannel {
 #[derive(Resource)]
 pub struct StreamingCenter(pub IVec3);
 
+/// Max terrain chunk-generation tasks spawned per frame (sorted closest
+/// first) so rapid flight over mountains never spikes frame time.
+const STREAM_SPAWN_BUDGET: usize = 24;
+
 /// Terrain generation streaming state: which chunks were requested and the
-/// channel carrying generated cell arrays back to the main world.
+/// channel carrying generated cell arrays back to the main world. Columns
+/// stream a vertical stack `cy ∈ y_chunks` (mountains span several chunks
+/// vertically); chunks strictly above the local terrain bound are never
+/// requested at all.
 #[derive(Resource)]
 pub struct TerrainStream {
-    pub config: TerrainConfig,
+    pub generator: Arc<TerrainGenerator>,
     pub radius: i32,
+    /// Vertical chunk range streamed for every column in the disk.
+    pub y_chunks: RangeInclusive<i32>,
     generated: HashSet<IVec3>,
-    tx: mpsc::Sender<(IVec3, Vec<CellData>)>,
-    rx: Mutex<mpsc::Receiver<(IVec3, Vec<CellData>)>>,
+    /// Cached per-column max-height bounds (chunk columns are static).
+    col_bounds: HashMap<(i32, i32), i32>,
+    /// Tasks spawned but not yet delivered (used by the LOD smoke gate).
+    inflight: Arc<AtomicUsize>,
+    tx: mpsc::Sender<(IVec3, Option<Vec<CellData>>)>,
+    rx: Mutex<mpsc::Receiver<(IVec3, Option<Vec<CellData>>)>>,
 }
 
 /// Installs the world-sync pipeline for `world`. When `terrain` is given,
-/// chunks are also streamed in around [`StreamingCenter`] on the compute pool,
-/// out to `lod0_radius` chunks (the full-detail core of the LOD rings).
+/// chunk columns are streamed in around [`StreamingCenter`] on the compute
+/// pool, out to `lod0_radius` chunks (the full-detail core of the LOD rings),
+/// vertically from `0` up to each column's terrain bound.
 pub fn build(
     app: &mut App,
     world: VoxelWorld,
-    terrain: Option<TerrainConfig>,
+    terrain: Option<Arc<TerrainGenerator>>,
     lod0_radius: i32,
 ) {
     material::build(app);
@@ -82,12 +98,16 @@ pub fn build(
         .init_resource::<ChunkEntities>()
         .add_systems(Startup, setup_block_assets)
         .add_systems(Update, (queue_dirty_chunks, receive_meshes).chain());
-    if let Some(config) = terrain {
+    if let Some(generator) = terrain {
+        let y_chunks = 0..=generator.y_chunk_max();
         let (tx, rx) = mpsc::channel();
         app.insert_resource(StreamingCenter(IVec3::ZERO)).insert_resource(TerrainStream {
-            config,
+            generator,
             radius: lod0_radius.max(1),
+            y_chunks,
             generated: HashSet::new(),
+            col_bounds: HashMap::new(),
+            inflight: Arc::new(AtomicUsize::new(0)),
             tx,
             rx: Mutex::new(rx),
         });
@@ -118,7 +138,8 @@ fn setup_block_assets(
 }
 
 /// Requests terrain generation for every unloaded chunk within the circular
-/// Lod0 stream disk around [`StreamingCenter`].
+/// Lod0 stream disk around [`StreamingCenter`], across each column's vertical
+/// stack up to its cached height bound.
 fn stream_terrain(
     world: Res<SharedWorld>,
     center: Res<StreamingCenter>,
@@ -126,42 +147,70 @@ fn stream_terrain(
 ) {
     let (radius, center) = (stream.radius, center.0);
     let world = world.0.lock().unwrap();
+    let mut candidates: Vec<(i32, IVec3)> = Vec::new();
     for dz in -radius..=radius {
         for dx in -radius..=radius {
-            let coord = center + IVec3::new(dx, 0, dz);
-            if !voxel_core::lod::in_lod_disk(center, coord, radius) {
+            let column = center + IVec3::new(dx, 0, dz);
+            if !voxel_core::lod::in_lod_disk(center, column, radius) {
                 continue;
             }
-            if stream.generated.contains(&coord) || world.is_loaded(coord) {
-                continue;
+            let bound = match stream.col_bounds.get(&(column.x, column.z)) {
+                Some(&b) => b,
+                None => {
+                    let b = stream.generator.column_max_bound(column.x, column.z);
+                    stream.col_bounds.insert((column.x, column.z), b);
+                    b
+                }
+            };
+            let top_cy = (bound / CHUNK_SIZE as i32).min(*stream.y_chunks.end());
+            for cy in *stream.y_chunks.start()..=top_cy {
+                let coord = IVec3::new(column.x, cy, column.z);
+                if stream.generated.contains(&coord) || world.is_loaded(coord) {
+                    continue;
+                }
+                candidates.push((voxel_core::lod::column_distance_sq(center, column), coord));
             }
-            stream.generated.insert(coord);
-            let config = stream.config.clone();
-            let tx = stream.tx.clone();
-            AsyncComputeTaskPool::get()
-                .spawn(async move {
-                    let cells = config.generate_chunk_cells(coord);
-                    let _ = tx.send((coord, cells));
-                })
-                .detach();
         }
+    }
+    // Closest columns first so the ground under the player lands before the
+    // distant ring, and cap per-frame spawns to keep frame time flat.
+    candidates.sort_by_key(|(d2, _)| *d2);
+    for (_, coord) in candidates.into_iter().take(STREAM_SPAWN_BUDGET) {
+        stream.generated.insert(coord);
+        let generator = stream.generator.clone();
+        let tx = stream.tx.clone();
+        let inflight = stream.inflight.clone();
+        inflight.fetch_add(1, Ordering::Relaxed);
+        AsyncComputeTaskPool::get()
+            .spawn(async move {
+                let cells = generator.generate_chunk_cells(coord);
+                inflight.fetch_sub(1, Ordering::Relaxed);
+                let _ = tx.send((coord, cells));
+            })
+            .detach();
     }
 }
 
 /// Inserts generated chunks into the world (marks them dirty for meshing).
-/// Already-meshed horizontal neighbors are re-dirtied too: a chunk meshed
-/// while a neighbor was missing emitted its boundary faces against the air
-/// halo, and once the neighbor lands those faces sit buried in solid ground,
-/// poking out as dark seam lines. Re-meshing the neighbor pair culls them.
+/// Already-meshed neighbors are re-dirtied too: a chunk meshed while a
+/// neighbor was missing emitted its boundary faces against the air halo, and
+/// once the neighbor lands those faces sit buried in solid ground, poking out
+/// as dark seam lines. Re-meshing the neighbor pair culls them. Vertical
+/// neighbors matter as much as horizontal ones now that columns stack.
 fn receive_terrain(world: Res<SharedWorld>, stream: Res<TerrainStream>) {
     let mut world = world.0.lock().unwrap();
     while let Ok((coord, cells)) = stream.rx.lock().unwrap().try_recv() {
+        let Some(cells) = cells else {
+            continue; // AllAir: never inserted, never meshed.
+        };
         world.insert_chunk(Chunk::with_cells(coord, cells));
         let neighbors: Vec<IVec3> = [
             coord + IVec3::new(1, 0, 0),
             coord + IVec3::new(-1, 0, 0),
             coord + IVec3::new(0, 0, 1),
             coord + IVec3::new(0, 0, -1),
+            coord + IVec3::new(0, 1, 0),
+            coord + IVec3::new(0, -1, 0),
         ]
         .into_iter()
         .filter(|&n| world.is_loaded(n))
@@ -175,6 +224,11 @@ impl TerrainStream {
     /// LOD manager released its Lod0 memory.
     pub fn forget(&mut self, coord: IVec3) {
         self.generated.remove(&coord);
+    }
+
+    /// `true` when no generation task is in flight (LOD smoke gate).
+    pub fn is_quiet(&self) -> bool {
+        self.inflight.load(Ordering::Relaxed) == 0
     }
 }
 
