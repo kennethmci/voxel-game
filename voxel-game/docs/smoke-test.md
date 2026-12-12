@@ -106,11 +106,18 @@ Run with logging: `RUST_LOG=warn ./target/debug/voxel_client --smoke-test`
 For reproducing a user's interactive-mode screenshot headlessly (the debug
 HUD gives the exact numbers):
 
-- `VOXEL_SHOT=1` — capture the primary window at wall-clock ≥ 5 s into
-  `hud_check.png`, wait for `ScreenshotCaptured`, then exit `Success`.
+- `VOXEL_SHOT=1` — capture the primary window 5 s after teleport into
+  `hud_check.png`, wait for `ScreenshotCaptured`, then exit `Success`. Mouse
+  and gamepad look (and gamepad Start-to-exit) are ignored in shot mode so
+  phantom/stray input cannot drift the camera.
 - `VOXEL_SHOT_VIEW="x,y,z,yaw_deg,pitch_deg"` — teleport the player there
-  (flying, zero velocity) on the first frame before the capture, so the HUD
-  readout of a shared screenshot can be matched exactly:
+  (flying, zero velocity) so the HUD readout of a shared screenshot can be
+  matched exactly.
+- `VOXEL_SHOT_DELAY=secs` — optional delay (default `0`) before teleporting,
+  letting the LOD rings converge around spawn first to exercise ring-shift
+  transitions.
+- `VOXEL_NO_LOD=1` — interactive debug flag that skips installing
+  `lod_manager` (Lod0 only).
 
 ```sh
 VOXEL_SHOT=1 VOXEL_SHOT_VIEW="-205.7,149.1,-143.2,-17,-24" \

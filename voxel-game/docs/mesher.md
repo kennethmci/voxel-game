@@ -124,9 +124,11 @@ with the same greedy cover, at `scale = level.step()`:
   below, or `y == 0`) extrudes a downward quad hanging `SKIRT_DROP · scale`
   below its bottom edge — sealing T-junction cracks where the finer surface
   sits lower.
-- **Seam nudge**: boundary faces on skirted sides are offset outward by
-  `SEAM_NUDGE` (0.05) so the coarse face wins depth against coplanar
-  finer-ring faces instead of z-fighting.
+- **Seam nudge**: every vertex on a skirted boundary plane (boundary wall,
+  skirt, top/bottom, and perpendicular side edges) is offset outward by
+  `SEAM_NUDGE` (0.05), keeping the coarse chunk watertight while overlapping
+  the adjacent finer ring to defeat both coplanar z-fighting and T-junction
+  cracks along the seam.
 
 ## Test map
 

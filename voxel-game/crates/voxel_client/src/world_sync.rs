@@ -144,10 +144,24 @@ fn stream_terrain(
 }
 
 /// Inserts generated chunks into the world (marks them dirty for meshing).
+/// Already-meshed horizontal neighbors are re-dirtied too: a chunk meshed
+/// while a neighbor was missing emitted its boundary faces against the air
+/// halo, and once the neighbor lands those faces sit buried in solid ground,
+/// poking out as dark seam lines. Re-meshing the neighbor pair culls them.
 fn receive_terrain(world: Res<SharedWorld>, stream: Res<TerrainStream>) {
     let mut world = world.0.lock().unwrap();
     while let Ok((coord, cells)) = stream.rx.lock().unwrap().try_recv() {
         world.insert_chunk(Chunk::with_cells(coord, cells));
+        let neighbors: Vec<IVec3> = [
+            coord + IVec3::new(1, 0, 0),
+            coord + IVec3::new(-1, 0, 0),
+            coord + IVec3::new(0, 0, 1),
+            coord + IVec3::new(0, 0, -1),
+        ]
+        .into_iter()
+        .filter(|&n| world.is_loaded(n))
+        .collect();
+        world.mark_dirty(&neighbors);
     }
 }
 

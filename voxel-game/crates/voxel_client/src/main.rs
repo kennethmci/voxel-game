@@ -69,7 +69,9 @@ fn build_interactive(app: &mut App, seed: u32) {
         Some(config.clone()),
         lod.lod0_radius,
     );
-    lod_manager::build(app, lod, config.clone());
+    if std::env::var("VOXEL_NO_LOD").is_err() {
+        lod_manager::build(app, lod, config.clone());
+    }
     player::build(app);
     add_shot_hook(app);
 
@@ -94,25 +96,31 @@ fn build_interactive(app: &mut App, seed: u32) {
 }
 
 /// Headless screenshot hook for debugging shared views:
-/// `VOXEL_SHOT=1` captures the window after 5 s and exits;
-/// `VOXEL_SHOT_VIEW="x,y,z,yaw_deg,pitch_deg"` teleports the player there
-/// (flying) on the first frame, so a screenshot's HUD readout can be
-/// reproduced exactly.
+/// `VOXEL_SHOT=1` captures the window 5 s after teleport (default t=0) and exits;
+/// `VOXEL_SHOT_VIEW="x,y,z,yaw_deg,pitch_deg"` teleports the player there (flying),
+/// and optional `VOXEL_SHOT_DELAY=secs` waits before teleporting (so LOD rings
+/// first converge around spawn, exercising ring-shift transitions).
 fn add_shot_hook(app: &mut App) {
     if std::env::var("VOXEL_SHOT").is_err() {
         return;
     }
+    let delay: f32 = std::env::var("VOXEL_SHOT_DELAY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
     use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
     #[derive(Resource, Default)]
     struct ShotState(bool);
     app.init_resource::<ShotState>().add_systems(
         Update,
         (
-            |mut players: Query<(&mut Transform, &mut player::Player)>,
-             mut done: Local<bool>| {
-                if std::mem::replace(&mut *done, true) {
+            move |time: Res<Time>,
+                  mut players: Query<(&mut Transform, &mut player::Player)>,
+                  mut done: Local<bool>| {
+                if *done || time.elapsed_secs() < delay {
                     return;
                 }
+                *done = true;
                 let Ok(view) = std::env::var("VOXEL_SHOT_VIEW") else { return };
                 let v: Vec<f32> =
                     view.split(',').filter_map(|s| s.trim().parse().ok()).collect();
@@ -127,11 +135,11 @@ fn add_shot_hook(app: &mut App) {
                     p.velocity = Vec3::ZERO;
                 }
             },
-            |time: Res<Time>,
-             mut commands: Commands,
-             mut fired: Local<bool>,
-             shot: Res<ShotState>| {
-                if !*fired && time.elapsed_secs() > 5.0 {
+            move |time: Res<Time>,
+                  mut commands: Commands,
+                  mut fired: Local<bool>,
+                  shot: Res<ShotState>| {
+                if !*fired && time.elapsed_secs() > delay + 5.0 {
                     *fired = true;
                     commands
                         .spawn(Screenshot::primary_window())

@@ -925,9 +925,11 @@ fn emit_border_skirts(mesh: &mut ChunkMesh, grid: &PaddedLodGrid, opts: &LodMesh
     }
 }
 
-/// Pushes boundary faces on skirted sides `SEAM_NUDGE` outward so a coarse
-/// face that lands exactly in the same plane as a finer-ring face always wins
-/// the depth test instead of z-fighting with it.
+/// Pushes every vertex on a skirted boundary plane `SEAM_NUDGE` outward so the
+/// coarse chunk stays watertight (top, bottom, perpendicular side faces, and
+/// boundary wall + skirt all move together) and overlaps the adjacent finer
+/// ring by `SEAM_NUDGE` — defeating both coplanar z-fighting and T-junction
+/// cracks along the ring seam.
 fn apply_seam_nudge(mesh: &mut ChunkMesh, dim: usize, opts: &LodMeshOptions) {
     let outer = dim as f32 * opts.scale;
     let sides = [
@@ -941,7 +943,7 @@ fn apply_seam_nudge(mesh: &mut ChunkMesh, dim: usize, opts: &LodMeshOptions) {
             continue;
         }
         for v in mesh.vertices.iter_mut() {
-            if v.normal[axis] * sign > 0.0 && (v.position[axis] - plane).abs() < 1e-4 {
+            if (v.position[axis] - plane).abs() < 1e-4 {
                 v.position[axis] += sign * SEAM_NUDGE;
             }
         }
@@ -1510,6 +1512,19 @@ mod tests {
             let n = glam::Vec3::from(skirted.vertices[tri[0] as usize].normal);
             assert!(cross.dot(n) > 0.0, "skirt winding must face outward");
         }
+
+        // Top face on the skirted boundary extends out to meet the nudged side
+        // wall so no SEAM_NUDGE-wide slot opens along the top edge.
+        let top_max_x = skirted
+            .vertices
+            .iter()
+            .filter(|v| v.normal == [0.0, 1.0, 0.0])
+            .map(|v| v.position[0])
+            .fold(f32::MIN, f32::max);
+        assert!(
+            (top_max_x - plane).abs() < 1e-4,
+            "top face must meet nudged boundary wall at {plane}, got {top_max_x}"
+        );
 
         // Unflagged sides keep exactly their own faces.
         assert_eq!(

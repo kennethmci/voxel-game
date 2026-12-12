@@ -146,16 +146,25 @@ fn grab_on_click(
     }
 }
 
+/// Headless screenshot mode (`VOXEL_SHOT=1`): ignore gamepad input so a
+/// phantom/virtual pad can't drift the view or trigger Start-to-exit during
+/// automated captures.
+fn shot_mode() -> bool {
+    static SHOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHOT.get_or_init(|| std::env::var("VOXEL_SHOT").is_ok())
+}
+
 /// Escape (or gamepad Start) closes the game.
 fn exit_on_escape(
     keys: Res<ButtonInput<KeyCode>>,
     gamepads: Query<&Gamepad>,
     mut commands: Commands,
 ) {
-    let start = gamepads
-        .iter()
-        .next()
-        .is_some_and(|g| g.digital().just_pressed(GamepadButton::Start));
+    let start = !shot_mode()
+        && gamepads
+            .iter()
+            .next()
+            .is_some_and(|g| g.digital().just_pressed(GamepadButton::Start));
     if keys.just_pressed(KeyCode::Escape) || start {
         commands.write_message(AppExit::Success);
     }
@@ -194,6 +203,10 @@ fn mouse_look(
     mut players: Query<&mut Player>,
     mut motion: MessageReader<MouseMotion>,
 ) {
+    if shot_mode() {
+        motion.clear();
+        return;
+    }
     let Ok(mut player) = players.single_mut() else {
         return;
     };
@@ -216,6 +229,9 @@ fn gamepad_look(
     mut players: Query<&mut Player>,
     time: Res<Time>,
 ) {
+    if shot_mode() {
+        return;
+    }
     let Some(gamepad) = gamepads.iter().next() else {
         return;
     };
@@ -727,8 +743,8 @@ fn update_debug_hud(
         t.translation.x,
         t.translation.y,
         t.translation.z,
-        t.translation.x.floor() as i32 / 32,
-        t.translation.z.floor() as i32 / 32,
+        (t.translation.x.floor() as i32).div_euclid(32),
+        (t.translation.z.floor() as i32).div_euclid(32),
         p.yaw.to_degrees(),
         p.pitch.to_degrees(),
         fps,

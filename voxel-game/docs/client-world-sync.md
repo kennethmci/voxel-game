@@ -43,9 +43,11 @@ Two independent chains:
 1. **`stream_terrain`** — for each unloaded, not-yet-requested chunk within
    `radius` of `StreamingCenter`: mark requested, clone config+tx, generate
    `generate_chunk_cells` on the compute pool, send back.
-2. **`receive_terrain`** — drain and `world.insert_chunk(Chunk::with_cells(..))`;
-   `insert_chunk` relights the new chunk against its loaded neighbors and marks
-   affected chunks dirty, so the mesh pipeline picks them up on its next
+2. **`receive_terrain`** — drain and `world.insert_chunk(Chunk::with_cells(..))`,
+   then mark any already-loaded horizontal neighbors dirty so boundary faces
+   emitted before the new chunk arrived are re-meshed and culled.
+   `insert_chunk` relights the new chunk against its loaded neighbors and
+   marks affected chunks dirty, so the mesh pipeline picks them up on its next
    `queue_dirty_chunks` run.
 
 There is no unloading in `world_sync` itself — chunk retirement lives in the

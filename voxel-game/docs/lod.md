@@ -75,9 +75,11 @@ before regenerating procedurally, so built megastructures stay visible.
   finer ring extrude a downward quad (hangs `SKIRT_DROP · scale` with
   `SKIRT_DROP = 0.5` below the bottommost exposed cell of each boundary
   column) to seal T-junction cracks where the finer surface is lower.
-- **Seam nudge**: boundary faces on skirted sides are pushed `SEAM_NUDGE =
-  0.05` outward so the coarse face wins the depth test against coplanar
-  finer-ring faces instead of z-fighting.
+- **Seam nudge**: every vertex lying on a skirted boundary plane (side wall,
+  skirt, top/bottom, and perpendicular side edges) is pushed `SEAM_NUDGE =
+  0.05` outward so the coarse mesh stays watertight (no top-edge slot) and
+  overlaps the adjacent finer ring to eliminate both coplanar z-fighting and
+  T-junction cracks.
 
 ## Client: `voxel_client::lod_manager`
 
@@ -87,19 +89,28 @@ terrain)`) converges the rendered set onto the ring plan around
 
 | system | job |
 |---|---|
-| `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue level changes/new coarse builds closest-first, ≤ 16 concurrent tasks |
-| `receive_lod_meshes` | drain finished `(coord, level, LodChunk, ChunkMesh)`; one entity per coord, `Mesh3d` handle swapped in place (never a hole between levels) |
-| `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
+| `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue new chunks, level changes, and boundary-signature (`LodMeshSig`) changes closest-first, ≤ 16 concurrent tasks |
+| `receive_lod_meshes` | drain finished `(coord, sig, LodChunk, ChunkMesh)`, discard completions made stale in flight (outside all rings or already covered by Lod0), and swap `Mesh3d` in place on the coord's entity (never a hole between levels) |
+| `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; re-dirty surviving horizontal Lod0 neighbors so they re-emit their outer boundary faces; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
 | `sync_lod_fog` | push `fog_start = 0.55·edge`, `fog_end = 0.98·edge` (`edge = lod3_radius·32`), `fog_color = SKY_COLOR` into the block material |
 
 `LodConfig` defaults: radii 6 / 14 / 30 / 48 chunks (Chebyshev distance);
 `level_at(d)` maps distance → target level, `None` beyond the outer ring.
 
-Source priority per coarse build: `ChunkOverrideMap` (player edits) → live
-modified Lod0 chunk (downsampled while still loaded; a Lod1 copy is cached
-for the future) → `generate_lod_chunk` (procedural). Same-level neighbors
-already in the cache supply meshing halos; skirt flags mark sides whose
-neighbor ring is finer.
+Each rendered coarse chunk records its `LodMeshSig` (level + 4-bit same-level
+halo mask + 4-bit finer-ring skirt mask). When `StreamingCenter` shifts, a
+chunk that stays at the same `LodLevel` but moves onto or off a ring boundary
+gets a new signature and is queued for re-meshing (reusing its cached
+`LodChunk`), preventing missing side walls along shifted seams.
+
+Source priority per coarse build: cached same-level `LodChunk` (for signature-
+only rebuilds) → `ChunkOverrideMap` (player edits) → live modified Lod0 chunk
+(downsampled while still loaded; a Lod1 copy is cached for the future) →
+`generate_lod_chunk` (procedural). Same-level neighbor halos are determined
+strictly from the **current ring plan** (never from a transitioning neighbor's
+stale rendered level), reusing cached same-level neighbors or generating
+missing ones asynchronously on the compute pool so culling never depends on
+build order. Skirt flags mark sides whose neighbor ring is finer.
 
 System order: the chain runs `.after(world_sync::receive_meshes)` so coarse
 retirements observe this frame's Lod0 mesh arrivals (same-frame swap).
