@@ -65,12 +65,11 @@ before regenerating procedurally, so built megastructures stay visible.
   multiplied by `scale = level.step()`, so a coarse quad tiles the texture
   like its full-detail equivalent (UV phase is irrelevant under `Repeat`).
   Greedy merging works on `(block_id, light)` equality — flat coarse terrain
-  collapses to one quad per macro-face. Two shading adjustments vs Lod0:
-  **AO is skipped** (it models 1-cell creases; at macro scale it would carve
-  `scale`-wide crevices into every height step), and face shades are pulled
-  toward full brightness by `LOD_SHADE_BLEND` (a macro face integrates light
-  over a huge patch, so side/top contrast shrinks — otherwise every
-  quantization step reads as a dark contour line).
+  collapses to one quad per macro-face. **AO is skipped** (`ao = 1.0`, since it
+  models 1-cell creases; at macro scale it would carve `scale`-wide crevices
+  into every height step), while raw `face_shade` is kept so `VoxelLightMaterial`
+  fades both Lod0 AO and directional side-face contrast continuously by camera
+  distance across every ring boundary.
 - **Border skirts** (`skirts: [bool; 4]`, `LOD_SIDES` order): sides facing a
   finer ring extrude a downward quad (hangs `SKIRT_DROP · scale` with
   `SKIRT_DROP = 0.5` below the bottommost exposed cell of each boundary
@@ -92,7 +91,7 @@ terrain)`) converges the rendered set onto the ring plan around
 | `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue new chunks, level changes, and boundary-signature (`LodMeshSig`) changes closest-first, ≤ 16 concurrent tasks |
 | `receive_lod_meshes` | drain finished `(coord, sig, LodChunk, ChunkMesh)`, discard completions made stale in flight (outside all rings or already covered by Lod0), and swap `Mesh3d` in place on the coord's entity (never a hole between levels) |
 | `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; re-dirty surviving horizontal Lod0 neighbors so they re-emit their outer boundary faces; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
-| `sync_lod_fog` | push `fog_start = 0.55·edge`, `fog_end = 0.98·edge` (`edge = lod3_radius·32`), `fog_color = SKY_COLOR` into the block material |
+| `sync_lod_fog` | push `detail_fade_start = 0.22·lod0_edge`, `detail_fade_end = lod0_edge − 32`, `fog_start = 0.55·edge`, `fog_end = 0.98·edge` (`edge = lod3_radius·32`), `fog_color = SKY_COLOR` into the block material |
 
 `LodConfig` defaults: radii 6 / 14 / 30 / 48 chunks (Chebyshev distance);
 `level_at(d)` maps distance → target level, `None` beyond the outer ring.

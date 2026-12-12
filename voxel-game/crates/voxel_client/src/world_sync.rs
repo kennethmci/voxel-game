@@ -110,6 +110,8 @@ fn setup_block_assets(
         fog_start: 1e9,
         fog_end: 1e9 + 1.0,
         fog_color: LinearRgba::WHITE,
+        detail_fade_start: 1e9,
+        detail_fade_end: 1e9 + 1.0,
         block_atlas: atlas,
     });
     commands.insert_resource(BlockAssets { material });
@@ -228,8 +230,8 @@ pub fn receive_meshes(
 
 /// Converts the core's pure mesh into a Bevy `Mesh`.
 ///
-/// `ATTRIBUTE_COLOR` carries light (not material color): `r` skylight, `g`
-/// blocklight, `b` face shade, all pre-multiplied by the vertex's AO. Block
+/// `ATTRIBUTE_COLOR` carries light (not material color): `r` skylight * ao,
+/// `g` blocklight * ao, `b` raw face shade, `a` raw ao (`0.45..=1.0`). Block
 /// identity moves to the custom float attribute the material uses as a
 /// texture-array layer index. Normals are dropped: the shader is unlit.
 pub fn to_bevy_mesh(cm: &ChunkMesh) -> Mesh {

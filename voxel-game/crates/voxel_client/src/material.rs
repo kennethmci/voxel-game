@@ -8,13 +8,13 @@
 //!
 //! Bindings (material group 3):
 //!   0 uniform  `sun_color` / `torch_color` / `min_ambient` / `fog_start` /
-//!              `fog_end` / `fog_color`
-//!   3 texture  16x16 block texture array, one layer per `block_id`
-//!   4 sampler  nearest + repeat, so `uv > 1.0` tiles without bleeding
+//!              `fog_end` / `fog_color` / `detail_fade_start` / `detail_fade_end`
+//!   3 texture  16x16 mipmapped block texture array, one layer per `block_id`
+//!   4 sampler  nearest mag + trilinear min/mip + repeat, so `uv > 1.0` tiles without bleeding
 //!
 //! Vertex attributes (see [`ATTRIBUTE_BLOCK`] and `world_sync::to_bevy_mesh`):
-//!   0 position, 1 light (`r` sky, `g` blocklight, `b` face shade), 2 uv,
-//!   3 block id as a float layer index.
+//!   0 position, 1 light (`r` sky*ao, `g` blocklight*ao, `b` face shade, `a` ao),
+//!   2 uv, 3 block id as a float layer index.
 
 use bevy::{
     mesh::{MeshVertexAttribute, MeshVertexBufferLayoutRef},
@@ -63,6 +63,16 @@ pub struct VoxelLightMaterial {
     /// coarse-LOD ring loading at the horizon is invisible.
     #[uniform(0)]
     pub fog_color: LinearRgba,
+    /// Camera distance where baked voxel AO and full side-face contrast begin
+    /// fading toward the flatter coarse-LOD shading curve. Defaults to `1e9`
+    /// (disabled) for close-up diorama scenes.
+    #[uniform(0)]
+    pub detail_fade_start: f32,
+    /// Camera distance where voxel AO reaches `1.0` and side-face contrast
+    /// matches the coarse LOD baseline — placed strictly inside the Lod0 ring
+    /// so the Lod0 -> Lod1 seam has zero shading discontinuity.
+    #[uniform(0)]
+    pub detail_fade_end: f32,
     /// 16x16 texture array, layer index == `block_id`.
     #[texture(3, dimension = "2d_array")]
     #[sampler(4)]

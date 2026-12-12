@@ -457,21 +457,34 @@ fn unload_far_lod0(
     }
 }
 
-/// Pushes the outer-ring distance fog into the block material so chunk ring
-/// loading at the horizon disappears into the sky color.
+/// Pushes the outer-ring distance fog and the Lod0 micro-shading fade band
+/// into the block material so Lod0 AO/riser contrast reaches the coarse-LOD
+/// curve strictly inside the Lod0 boundary and distant rings disappear into the
+/// sky color.
 fn sync_lod_fog(
     mgr: Res<LodWorldManager>,
     assets: Res<BlockAssets>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
 ) {
     let Some(mut mat) = materials.get_mut(&assets.material) else { return };
-    let edge = mgr.config.lod3_radius * CHUNK_SIZE as i32;
-    let (start, end) = (edge as f32 * 0.55, edge as f32 * 0.98);
+    let chunk = CHUNK_SIZE as f32;
+    let lod0_edge = mgr.config.lod0_radius as f32 * chunk;
+    let detail_start = lod0_edge * 0.22;
+    let detail_end = (lod0_edge - chunk).max(detail_start + 1.0);
+    let edge = mgr.config.lod3_radius as f32 * chunk;
+    let (start, end) = (edge * 0.55, edge * 0.98);
     let color = SKY_COLOR.to_linear();
-    if mat.fog_start != start || mat.fog_end != end || mat.fog_color != color {
+    if mat.fog_start != start
+        || mat.fog_end != end
+        || mat.fog_color != color
+        || mat.detail_fade_start != detail_start
+        || mat.detail_fade_end != detail_end
+    {
         mat.fog_start = start;
         mat.fog_end = end;
         mat.fog_color = color;
+        mat.detail_fade_start = detail_start;
+        mat.detail_fade_end = detail_end;
     }
 }
 

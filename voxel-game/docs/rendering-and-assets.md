@@ -16,11 +16,13 @@ gone; the mesher's color is now lighting, not material.
 
 ## `textures.rs`
 
-- `block_texture_array() -> Image`: `BLOCK_LAYERS = 8` layers of 16×16, layer
-  `i` = the deterministic speckle pattern tinted by `block_color(i)`. Built
-  with `Image::new_fill(Extent3d { depth_or_array_layers: 8 }, D2, pixel,
-  Rgba8UnormSrgb, default())` then `image.data = Some(Vec<u8>)` (layer-major,
-  then row-major). Sampler: `ImageSamplerDescriptor::nearest()` with
+- `block_texture_array() -> Image`: `BLOCK_LAYERS = 8` layers of 16×16 with a
+  full 5-level sRGB-correct mip chain (`16 → 8 → 4 → 2 → 1`, layer-major),
+  layer `i` = the deterministic speckle pattern tinted by `block_color(i)`.
+  Built with `Image::new_fill(Extent3d { depth_or_array_layers: 8 }, D2, pixel,
+  Rgba8UnormSrgb, default())`, `mip_level_count = 5`, then
+  `image.data = Some(Vec<u8>)`. Sampler: `mag_filter = Nearest` (crisp close-up
+  texels), `min_filter = Linear`, `mipmap_filter = Linear`, and
   `address_mode_u/v = Repeat`.
 - `block_layer(id) -> u32`: layer for a block id; ids ≥ `BLOCK_LAYERS` fold
   back onto layer 0, which is magenta.
@@ -47,9 +49,9 @@ Material bind group (group 3):
 
 | binding | kind | contents |
 |---|---|---|
-| 0 | uniform | `sun_color`, `torch_color`, `min_ambient`, `fog_start`, `fog_end`, `fog_color` — all six Rust fields are `#[uniform(0)]` so the derive merges them into ONE buffer; the WGSL member names must match the Rust field names |
-| 3 | texture | `#[texture(3, dimension = "2d_array")]` block array |
-| 4 | sampler | nearest + repeat |
+| 0 | uniform | `sun_color`, `torch_color`, `min_ambient`, `fog_start`, `fog_end`, `fog_color`, `detail_fade_start`, `detail_fade_end` — all eight Rust fields are `#[uniform(0)]` so the derive merges them into ONE buffer; the WGSL member names must match the Rust field names |
+| 3 | texture | `#[texture(3, dimension = "2d_array")]` mipmapped block array |
+| 4 | sampler | nearest mag + trilinear min/mip + repeat |
 
 `enable_prepass() -> false` and `enable_shadows() -> false`: lighting is baked
 into the vertices, so there is nothing for a depth/normal prepass or a shadow
@@ -66,17 +68,23 @@ needed.
 Shading model (fragment):
 
 ```
-albedo = textureSample(array, sampler, uv, i32(block + 0.5))
-direct = sun_color.rgb * light.r + torch_color.rgb * light.g
-color  = albedo.rgb * (direct * light.b + min_ambient)
-color  = mix(color, fog_color, saturate((dist - fog_start) / (fog_end - fog_start)))
+albedo   = textureSample(array, sampler, uv, i32(block + 0.5))
+detail_t = smoothstep(detail_fade_start, detail_fade_end, dist)
+far_t    = smoothstep(detail_fade_end, fog_end, dist)
+ao_gain  = mix(light.a, 1.0, detail_t) / light.a
+shade    = mix(light.b, 1.0, 0.70 * detail_t + 0.16 * far_t)
+direct   = (sun_color.rgb * light.r + torch_color.rgb * light.g) * ao_gain
+color    = albedo.rgb * (direct * shade + min_ambient)
+color    = mix(color, fog_color, saturate((dist - fog_start) / (fog_end - fog_start)))
 ```
 
-`light.b` (the face shade) dims the direct term only; `min_ambient` is the
-floor that keeps unlit geometry from going pure black. The material's own
-linear distance fog blends fragments toward `fog_color` by camera distance
-(`view.world_position`); defaults `fog_start = 1e9, fog_end = 1e9+1` make it
-a no-op, and the LOD manager pushes real values (see `lod.md`). Optional
+`light.b` (the raw directional face shade) dims the direct term only, and
+`light.a` carries the baked vertex AO (`0.45..=1.0`, `1.0` on coarse LOD);
+over `[detail_fade_start, detail_fade_end]` (placed inside the Lod0 ring by
+`sync_lod_fog`), AO fades to `1.0` and side-face contrast softens so Lod0 and
+Lod1 meet with zero shading discontinuity even from high altitude. Defaults
+`1e9 / 1e9+1` disable both fades and distance fog for the close-up diorama
+smoke test. Optional
 Bevy fog and tonemapping are applied under `@if(DISTANCE_FOG)` /
 `@if(TONEMAP_IN_SHADER)`, whose defines the mesh pipeline already pushes.
 

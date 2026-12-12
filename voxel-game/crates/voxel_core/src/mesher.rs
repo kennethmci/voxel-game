@@ -33,7 +33,9 @@ use crate::types::{CellData, FaceDir, CHUNK_SIZE, PADDED_SIZE, PADDED_VOLUME};
 use crate::world::VoxelWorld;
 
 /// Flat 34^3 snapshot of a chunk plus a 1-cell halo from its 26 neighbors.
-/// Unloaded neighbor cells read as air (and dark).
+/// Unloaded neighbor cells read as air whose light extrapolates from the
+/// chunk's adjacent boundary column so the outer edge of the loaded Lod0 region
+/// does not paint a dark seam against the coarse LOD rings.
 pub struct PaddedChunk {
     cells: Vec<CellData>,
     /// Packed light parallel to `cells`, so lighting stays lock-free too.
@@ -68,6 +70,8 @@ impl PaddedChunk {
     /// Copies the chunk at `coord` plus its 1-cell halo from `world`.
     pub fn from_world(world: &VoxelWorld, coord: IVec3) -> Self {
         let origin = coord * CHUNK_SIZE as i32 - IVec3::ONE;
+        let own_chunk = world.chunk(coord);
+        let max_local = CHUNK_SIZE as i32 - 1;
         let mut cells = vec![CellData::AIR; PADDED_VOLUME];
         let mut light = vec![0u8; PADDED_VOLUME];
         for z in 0..PADDED_SIZE as i32 {
@@ -76,7 +80,37 @@ impl PaddedChunk {
                     let global = origin + IVec3::new(x, y, z);
                     let i = Self::index(IVec3::new(x, y, z));
                     cells[i] = world.get_cell(global).unwrap_or(CellData::AIR);
-                    light[i] = world.get_light(global).unwrap_or(LightLevel::ZERO).0;
+                    light[i] = match world.get_light(global) {
+                        Some(l) => l.0,
+                        None => match own_chunk {
+                            Some(chunk) => {
+                                // Extrapolate light from the nearest boundary column of
+                                // `coord`: air halo cells above terrain stay sky-lit, and
+                                // the top 1-2 surface blocks poking above a quantized
+                                // Lod1 neighbor read sky light from the air just above
+                                // them instead of painting a black cliff seam, while
+                                // sealed underground interiors remain dark.
+                                let lx = (x - 1).clamp(0, max_local);
+                                let ly = (y - 1).clamp(0, max_local);
+                                let lz = (z - 1).clamp(0, max_local);
+                                let near = IVec3::new(lx, ly, lz);
+                                if chunk.get(near).is_air() {
+                                    chunk.get_light(near).0
+                                } else {
+                                    let mut inherited = LightLevel::ZERO;
+                                    for dy in 1..=2 {
+                                        let above = IVec3::new(lx, (ly + dy).min(max_local), lz);
+                                        if chunk.get(above).is_air() {
+                                            inherited = chunk.get_light(above);
+                                            break;
+                                        }
+                                    }
+                                    inherited.0
+                                }
+                            }
+                            None => LightLevel::ZERO.0,
+                        },
+                    };
                 }
             }
         }
@@ -360,7 +394,7 @@ impl ChunkMesh {
     ) {
         let base = self.vertices.len() as u32;
         let n = dir.normal();
-        let shade = lod_shade(face_shade(dir));
+        let shade = face_shade(dir);
         // Flat lighting: the cell's own aggregated light, no AO (the skirt is
         // a crack seal, not terrain silhouette).
         let corner = VertexLight {
@@ -424,15 +458,19 @@ struct VertexLight {
 }
 
 impl VertexLight {
-    /// Normalized `[skylight, blocklight, face shade, 1.0]` for the client.
+    /// Normalized `[skylight * ao, blocklight * ao, face_shade, ao]` for the
+    /// client.
     ///
-    /// Solid cells are already excluded from the divisors, so walls cannot bleed
-    /// darkness into the open air they enclose.
+    /// Carrying the raw `ao` factor (`0.45..=1.0`) in alpha lets the block
+    /// material un-bake AO smoothly over distance so full-detail terrain
+    /// matches AO-free coarse LOD rings at their seam without altering close-up
+    /// shading. Solid cells are already excluded from the divisors, so walls
+    /// cannot bleed darkness into the open air they enclose.
     fn color(self, shade: f32) -> [f32; 4] {
         let ao = AO_CURVE[self.ao as usize];
         let sky = self.sky_sum as f32 / self.sky_n.max(1) as f32 / 15.0 * ao;
         let block = self.block_sum as f32 / self.block_n.max(1) as f32 / 15.0 * ao;
-        [sky, block, shade, 1.0]
+        [sky, block, shade, ao]
     }
 }
 
@@ -702,20 +740,6 @@ pub const SKIRT_DROP: f32 = 0.5;
 /// face at the same ring boundary plane.
 pub const SEAM_NUDGE: f32 = 0.05;
 
-/// How far coarse face shades are pulled toward full brightness (0 = keep the
-/// full-detail contrast, 1 = every face fully lit). A macro face integrates
-/// skylight and bounce over a `scale × scale` patch of terrain, so its
-/// effective illumination is far closer to a top face than a single 1×1 side
-/// face is; keeping the full-detail side contrast turns every height-
-/// quantization step into a dark contour line and distant plains into a
-/// squiggle mess.
-pub const LOD_SHADE_BLEND: f32 = 0.65;
-
-/// Coarse face shade: the full-detail shade pulled toward 1.0.
-pub const fn lod_shade(base: f32) -> f32 {
-    base + (1.0 - base) * LOD_SHADE_BLEND
-}
-
 /// Meshes a padded coarse grid at `scale` world units per macro-cell.
 ///
 /// Structurally this is [`mesh_padded`] on a `dim³` grid with every position
@@ -825,7 +849,7 @@ pub fn mesh_lod(grid: &PaddedLodGrid, opts: &LodMeshOptions) -> ChunkMesh {
                     let mut dimv = IVec3::ONE;
                     dimv[face.u_axis] = w as i32;
                     dimv[face.v_axis] = h as i32;
-                    mesh.push_quad_scaled(face, min, dimv, scale, id, quad, lod_shade(face.shade));
+                    mesh.push_quad_scaled(face, min, dimv, scale, id, quad, face.shade);
                 }
             }
         }
@@ -1293,6 +1317,28 @@ mod tests {
             "flat open ground must read as full skylight"
         );
         assert!(top.iter().all(|v| v.color[1] == 0.0), "nothing emits here");
+
+        // Even vertices sitting directly on the unloaded -X/-Z chunk border
+        // must stay at full skylight so the outer Lod0 ring edge does not draw
+        // a 50%-dark seam line against Lod1.
+        let border_top: Vec<&MeshVertex> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.normal == [0.0, 1.0, 0.0] && v.position[1] == 4.0)
+            .collect();
+        assert!(
+            border_top.iter().all(|v| v.color[0] == 1.0),
+            "unloaded outer chunk boundary must not darken open-sky ground"
+        );
+        let border_riser: Vec<&MeshVertex> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.normal == [-1.0, 0.0, 0.0] && v.position[1] >= 3.0)
+            .collect();
+        assert!(
+            border_riser.iter().all(|v| v.color[0] == 1.0),
+            "top surface block wall facing an unloaded LOD ring must stay sky-lit"
+        );
     }
 
     #[test]
@@ -1335,8 +1381,12 @@ mod tests {
             .collect();
         let max = top.iter().fold(0.0f32, |m, v| m.max(v.color[0]));
         let min = top.iter().fold(1.0f32, |m, v| m.min(v.color[0]));
+        let min_ao = top.iter().fold(1.0f32, |m, v| m.min(v.color[3]));
+        let max_ao = top.iter().fold(0.0f32, |m, v| m.max(v.color[3]));
         assert_eq!(max, 1.0, "open ground keeps full light");
+        assert_eq!(max_ao, 1.0, "open ground carries ao = 1.0 in alpha");
         assert!(min < max, "corners beside the pillar must be occluded ({min})");
+        assert_eq!(min, min_ao, "alpha channel carries the exact baked AO factor");
         assert!(min >= AO_CURVE[0], "AO never drops below the curve floor");
     }
 

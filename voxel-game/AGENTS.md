@@ -66,11 +66,12 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   Per-corner AO `[0.45, 0.65, 0.82, 1.0]`, smooth light averaged over the 4
   exterior cells (solids skipped), quad diagonal flipped on corner AO.
   UVs tile `[0, S]` with `Repeat`.
-- Vertex `color` = `[skylight·ao, blocklight·ao, face_shade, 1]` — that is
-  LIGHTING, not material. Block identity is a custom `Float32` vertex
-  attribute used as a **texture-array layer index** (one 16×16 layer per
-  `block_id`); never a packed 2D sprite sheet. Unknown `block_id` renders
-  magenta on purpose.
+- Vertex `color` = `[skylight·ao, blocklight·ao, face_shade, ao]` — that is
+  LIGHTING, not material (`ao` in alpha lets the shader fade micro-scale AO and
+  side-face contrast smoothly before the Lod0→Lod1 boundary). Block identity is
+  a custom `Float32` vertex attribute used as a **texture-array layer index**
+  (one mipmapped 16×16 layer per `block_id`); never a packed 2D sprite sheet.
+  Unknown `block_id` renders magenta on purpose.
 - Chunks render with a hand-written custom `Material` (`material.rs` +
   `assets/shaders/voxel_light.wesl`, WESL not WGSL): no Bevy PBR lighting,
   no prepass, no shadows. See the gotchas doc before touching bindings —

@@ -63,7 +63,7 @@ exactly the ones `VoxelLightMaterial::specialize` declares:
 | attribute | format | source |
 |---|---|---|
 | `ATTRIBUTE_POSITION` | Float32x3 | `v.position` (local chunk space) |
-| `ATTRIBUTE_COLOR` | Float32x4 | `v.color` — **light**, not material: r skylight, g blocklight, b face shade, a = 1 |
+| `ATTRIBUTE_COLOR` | Float32x4 | `v.color` — **light**, not material: r `skylight·ao`, g `blocklight·ao`, b raw face shade, a `ao` (`0.45..=1.0`) |
 | `ATTRIBUTE_UV_0` | Float32x2 | `v.uv` |
 | `material::ATTRIBUTE_BLOCK` | Float32 | `textures::block_layer(v.block_id)` as a float texture-array layer index |
 

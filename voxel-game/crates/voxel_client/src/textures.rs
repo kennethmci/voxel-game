@@ -8,12 +8,14 @@
 //! color, which frees `ATTRIBUTE_COLOR` for the lighting channels.
 
 use bevy::{
-    image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
+    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 
 pub const TEXTURE_SIZE: u32 = 16;
+/// Full mip chain for `16x16` tiles (`16 -> 8 -> 4 -> 2 -> 1`).
+const BLOCK_MIP_LEVELS: u32 = 5;
 
 /// Layers in the block texture array: one per `block_id`, with `0` reserved
 /// for the magenta "unknown block" layer.
@@ -37,14 +39,36 @@ fn speckle(x: u32, y: u32) -> u8 {
     }
 }
 
-/// The block palette as a `BLOCK_LAYERS`-deep 16x16 texture array: layer `i`
-/// is the speckle pattern tinted by [`block_color(i)`]. Nearest filtering and
-/// Repeat addressing so `uv > 1.0` tiles without bleeding.
+fn srgb_u8_to_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(l: f32) -> u8 {
+    let l = l.clamp(0.0, 1.0);
+    let s = if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5) as u8
+}
+
+/// The block palette as a `BLOCK_LAYERS`-deep 16x16 mipmapped texture array:
+/// layer `i` is the speckle pattern tinted by [`block_color(i)`] followed by
+/// its energy-preserving sRGB mip chain (`16 -> 8 -> 4 -> 2 -> 1`, layer-major).
+/// Nearest magnification keeps close-up texels crisp, while trilinear
+/// minification/mipmapping eliminates sub-pixel border shimmer on distant hills.
 pub fn block_texture_array() -> Image {
-    let mut data =
-        Vec::with_capacity((TEXTURE_SIZE * TEXTURE_SIZE * 4 * BLOCK_LAYERS) as usize);
+    // 256 + 64 + 16 + 4 + 1 = 341 pixels per layer across 5 mip levels.
+    let mut data = Vec::with_capacity((341 * 4 * BLOCK_LAYERS) as usize);
     for layer in 0..BLOCK_LAYERS {
         let tint = block_color(layer as u16);
+        let mut lin = Vec::with_capacity((TEXTURE_SIZE * TEXTURE_SIZE) as usize);
         for y in 0..TEXTURE_SIZE {
             for x in 0..TEXTURE_SIZE {
                 let v = speckle(x, y) as f32 / 255.0;
@@ -55,7 +79,39 @@ pub fn block_texture_array() -> Image {
                     255,
                 ];
                 data.extend_from_slice(&px);
+                lin.push([
+                    srgb_u8_to_linear(px[0]),
+                    srgb_u8_to_linear(px[1]),
+                    srgb_u8_to_linear(px[2]),
+                ]);
             }
+        }
+        let mut size = TEXTURE_SIZE;
+        while size > 1 {
+            let next_size = size / 2;
+            let mut next = Vec::with_capacity((next_size * next_size) as usize);
+            for y in 0..next_size {
+                for x in 0..next_size {
+                    let i00 = ((2 * y) * size + (2 * x)) as usize;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + size as usize;
+                    let i11 = i01 + 1;
+                    let avg = [
+                        0.25 * (lin[i00][0] + lin[i10][0] + lin[i01][0] + lin[i11][0]),
+                        0.25 * (lin[i00][1] + lin[i10][1] + lin[i01][1] + lin[i11][1]),
+                        0.25 * (lin[i00][2] + lin[i10][2] + lin[i01][2] + lin[i11][2]),
+                    ];
+                    data.extend_from_slice(&[
+                        linear_to_srgb_u8(avg[0]),
+                        linear_to_srgb_u8(avg[1]),
+                        linear_to_srgb_u8(avg[2]),
+                        255,
+                    ]);
+                    next.push(avg);
+                }
+            }
+            lin = next;
+            size = next_size;
         }
     }
     let mut image = Image::new_fill(
@@ -69,10 +125,14 @@ pub fn block_texture_array() -> Image {
         TextureFormat::Rgba8UnormSrgb,
         default(),
     );
+    image.texture_descriptor.mip_level_count = BLOCK_MIP_LEVELS;
     image.data = Some(data);
     image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
         address_mode_u: ImageAddressMode::Repeat,
         address_mode_v: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Nearest,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
         ..ImageSamplerDescriptor::nearest()
     });
     image

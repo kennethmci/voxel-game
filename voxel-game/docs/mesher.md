@@ -10,9 +10,13 @@ mismatched block sizes, continuous UV tiling, and per-vertex baked lighting
 Copies the chunk's 32³ cells **and their packed light bytes** plus a 1-cell
 halo from the 26 neighbors into two flat 34³ arrays (`index = x + y·34 +
 z·34²`, padded coords `0..34`, inner cells at `p + 1`). Unloaded neighbor
-cells read as air and dark. The halo is what lets a block straddling a chunk
-seam cull faces correctly on BOTH sides, and it is also what makes the light
-sampled at a chunk border correct.
+cells read as air whose light extrapolates from the nearest boundary column of
+the chunk (air above terrain stays sky-lit and the top 1–2 surface blocks pick
+up sky light from the air cell above them, while sealed subterranean interiors
+stay dark) so the outer edge of the Lod0 ring never paints a black seam against
+Lod1. The halo is what lets a block straddling a chunk seam cull faces
+correctly on BOTH sides, and it is also what makes the light sampled at a chunk
+border correct.
 
 `PaddedChunk::get(p)` → `CellData`, `PaddedChunk::get_light(p)` → `LightLevel`.
 
@@ -59,7 +63,9 @@ For a corner of a sub-face whose air side is `forward`:
   multiplied by the AO factor.
 
 `push_quad` emits the four vertices with `color = [sky·ao, block·ao,
-face_shade, 1.0]` and picks the triangulation diagonal from the corner AO:
+face_shade, ao]` (carrying the raw `ao` factor in alpha so the block material
+can fade micro-scale AO smoothly over distance) and picks the triangulation
+diagonal from the corner AO:
 `[0,1,2, 2,3,0]` when `ao0 + ao2 > ao1 + ao3`, else `[1,2,3, 3,0,1]`, so the
 diagonal always runs between the two *brighter* corners and the AO gradient
 never cuts across a disagreement.
@@ -115,10 +121,10 @@ with the same greedy cover, at `scale = level.step()`:
   `(block_id, light)` equality and multiplies positions and UVs by `scale`,
   so a coarse quad tiles the texture like its full-detail equivalent and flat
   coarse terrain collapses to one quad per macro-face. `corner_light` runs
-  with AO disabled (macro-scale AO would model `scale`-wide crevices), and
-  face shades go through `lod_shade` (pull toward 1.0 by
-  `LOD_SHADE_BLEND = 0.65`) so height-step walls don't read as dark contour
-  lines across the coarse rings.
+  with AO disabled (`ao = 1.0`; macro-scale AO would model `scale`-wide
+  crevices), and faces keep raw `face_shade` in channel B — the block material
+  fades both Lod0 AO and directional side-face contrast continuously with
+  camera distance so coarse and fine rings meet with identical shading.
 - **Border skirts**: for each side flagged in `skirts` (facing a finer ring),
   the bottommost exposed cell of a boundary column (air outward AND air
   below, or `y == 0`) extrudes a downward quad hanging `SKIRT_DROP · scale`
