@@ -166,6 +166,7 @@ pub fn build(
     material::build(app);
     crate::atmosphere::build(app);
     crate::lighting::build(app);
+    crate::weather::build(app);
     app.insert_resource(SharedWorld(Arc::new(Mutex::new(world))))
         .init_resource::<MeshChannel>()
         .init_resource::<ChunkEntities>()

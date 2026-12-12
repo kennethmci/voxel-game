@@ -14,6 +14,7 @@ mod sky;
 mod smoke_test;
 mod textures;
 mod water;
+mod weather;
 mod world_sync;
 
 use bevy::prelude::*;
@@ -37,6 +38,9 @@ fn main() {
         arg_val(&args, "--lighting-quality").and_then(lighting::LightingQuality::parse);
     let cli_water_quality =
         arg_val(&args, "--water-quality").and_then(water::WaterQuality::parse);
+    let cli_weather = arg_val(&args, "--weather").and_then(weather::WeatherKind::parse);
+    let cli_weather_quality =
+        arg_val(&args, "--weather-quality").and_then(weather::WeatherQuality::parse);
 
     let mut app = App::new();
     app.add_plugins(
@@ -75,6 +79,8 @@ fn main() {
             cli_stream_quality,
             cli_lighting_quality,
             cli_water_quality,
+            cli_weather,
+            cli_weather_quality,
         );
     }
     // The smoke gates honor `--lighting-quality` too, so the Low (no shadow
@@ -107,6 +113,8 @@ fn build_interactive(
     cli_stream_quality: Option<world_sync::StreamQuality>,
     cli_lighting_quality: Option<lighting::LightingQuality>,
     cli_water_quality: Option<water::WaterQuality>,
+    cli_weather: Option<weather::WeatherKind>,
+    cli_weather_quality: Option<weather::WeatherQuality>,
 ) {
     let config = TerrainConfig { seed, ..default() };
     let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
@@ -141,6 +149,24 @@ fn build_interactive(
     water::build(app, config.sea_level as f32);
     if let Some(q) = cli_water_quality {
         app.world_mut().resource_mut::<water::WaterConfig>().quality = q;
+    }
+    // GPU precipitation (rain/snow streaks + ground splashes + roof
+    // occlusion). Interactive default: auto-cycling weather starting clear.
+    weather::build_visuals(app, config.snow_line_y as f32);
+    if let Some(q) = cli_weather_quality {
+        app.world_mut().resource_mut::<weather::WeatherConfig>().quality = q;
+    }
+    {
+        let mut w = app.world_mut().resource_mut::<weather::WeatherState>();
+        match cli_weather {
+            // `--weather <kind>` pins the sky (no auto-cycle) for testing and
+            // `VOXEL_SHOT` verification shots.
+            Some(kind) => {
+                w.auto_cycle = false;
+                w.snap_to(kind);
+            }
+            None => w.auto_cycle = true,
+        }
     }
     atmosphere::add_time_controls(app);
     player::build(app);

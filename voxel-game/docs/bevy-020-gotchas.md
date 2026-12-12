@@ -168,6 +168,18 @@ alone.
 - **WGSL has no swizzle assignment**: `color.rgb += x` is a *parse* error
   (`cannot assign to this expression`), not a type error. Write
   `color = vec4<f32>(color.rgb + x, color.a)`.
+- **`R32Float` textures are non-filterable**: `textureSample` on one is a
+  validation error. Read it with `textureLoad(tex, vec2<i32>, 0)` (legal in
+  the *vertex* stage, unlike `textureSample`) and clamp the texel coords
+  yourself. The weather roof-height map (`weather.rs` + `rain.wesl` /
+  `splash.wesl`) works exactly like this: `#[texture(1)]` with no sampler.
+- **Camera-following FX meshes need `NoFrustumCulling`**
+  (`bevy::camera::visibility::NoFrustumCulling`): the rain/splash meshes are
+  positioned entirely in the vertex shader from seeds packed into POSITION,
+  so their CPU-side `Aabb` is a tiny [0,1]³ at the origin and they get
+  frustum-culled the moment the camera looks anywhere else. `NoCpuCulling` is
+  NOT the escape hatch here — it only applies to the GPU-preprocessing /
+  meshlet path, which this project does not enable.
 - **Custom vertex attributes** need three coordinated pieces: a
   `MeshVertexAttribute::new("Name", <high random id>, VertexFormat::Float32)`
   constant, `mesh.insert_attribute(ATTR, data)`, and a `specialize` that

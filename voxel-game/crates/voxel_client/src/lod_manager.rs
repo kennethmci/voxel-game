@@ -690,10 +690,13 @@ pub(crate) fn fog_band(cfg: &LodConfig) -> (f32, f32) {
 /// into the block material so Lod0 AO/riser contrast reaches the coarse-LOD
 /// curve strictly inside the Lod0 boundary and distant rings disappear into
 /// the sky. Geometry only: `fog_color` is owned by `atmosphere.rs` (single
-/// source of truth), so day/night and weather never fight this system.
+/// source of truth), so day/night and weather never fight this system. The
+/// weather's `fog_density_mult` (read as data, `Option` so modes without
+/// weather are untouched) pulls the whole band in for misty storm horizons.
 pub(crate) fn sync_lod_fog(
     mgr: Res<LodWorldManager>,
     assets: Res<BlockAssets>,
+    weather: Option<Res<crate::weather::WeatherState>>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
 ) {
     let Some(mut mat) = materials.get_mut(&assets.material) else { return };
@@ -701,7 +704,10 @@ pub(crate) fn sync_lod_fog(
     let lod0_edge = mgr.config.lod0_radius as f32 * chunk;
     let detail_start = lod0_edge * 0.22;
     let detail_end = (lod0_edge - chunk).max(detail_start + 1.0);
+    let density =
+        weather.as_ref().map(|w| w.fog_density_mult.max(0.05)).unwrap_or(1.0);
     let (start, end) = fog_band(&mgr.config);
+    let (start, end) = (start / density, end / density);
     if mat.fog_start != start
         || mat.fog_end != end
         || mat.detail_fade_start != detail_start

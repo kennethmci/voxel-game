@@ -28,6 +28,7 @@ voxel-game/
 │           ├── world_sync.rs   # async mesh pipeline + terrain streaming
 │           ├── lod_manager.rs  # concentric LOD ring scheduler + fog sync
 │           ├── atmosphere.rs   # day-night clock + AtmosphereState (all sky colors)
+│           ├── weather.rs      # weather state machine + GPU rain/snow + splashes
 │           ├── sky.rs          # sky dome + raymarched cloud layer + ClearColor
 │           ├── material.rs     # VoxelLightMaterial (custom block material)
 │           ├── player.rs       # first-person controller + interaction + HUD
@@ -75,6 +76,10 @@ voxel-game/
                      atmosphere's fog_color, sampled from the block texture array
 sky dome + cloud slab: same AtmosphereState (gradient, sun/moon/stars; clouds
                      raymarched, dissolving into the same fog)
+weather: WeatherState (state machine) ──► atmosphere modifiers, block wetness
+                    (params0.z), water rain ripples (params0.w), fog band ÷
+                    fog_density_mult; GPU rain/splash draw calls read a
+                    64×64 roof-height map (exact voxel-column occlusion)
 ```
 
 The world lives in `Arc<Mutex<VoxelWorld>>` (`SharedWorld`). Locks are held
@@ -100,10 +105,14 @@ into per-vertex values. The client only tints them with the day-night colors.
    - `stream_terrain` → `receive_terrain` (when terrain streaming is enabled)
 3. `lod_manager` (after `receive_meshes`): `plan_lod_transitions` →
    `receive_lod_meshes` → `unload_far_lod0` → `sync_lod_fog`
-4. `atmosphere` (after `sync_lod_fog`): `advance_day_night` →
+4. `weather` (all modes, from `world_sync::build`): `advance_weather_system`
+   → `sync_weather_modifiers` (`.before(evaluate_atmosphere)`); interactive
+   visuals run after `evaluate_atmosphere`: `update_rain_heightmap` →
+   `follow_rain` → `sync_rain_fx`
+5. `atmosphere` (after `sync_lod_fog`): `advance_day_night` →
    `evaluate_atmosphere` → `sync_voxel_material` / `sync_directional_light` /
    `sync_ambient_light`
-5. `sky` (after `evaluate_atmosphere`): `follow_camera` → `sync_sky_uniforms`
+6. `sky` (after `evaluate_atmosphere`): `follow_camera` → `sync_sky_uniforms`
    → `sync_cloud_uniforms` → `sync_clear_color`
 
 `atmosphere.rs` is the single source of truth for every sky-driven color: the
@@ -124,7 +133,7 @@ colors from the clock themselves.
 - `client-world-sync.md` — resources, channels, mesh pipeline
 - `player-controls.md` — bindings, physics, interaction
 - `rendering-and-assets.md` — texture array, custom material, atmosphere
-  (day-night), sky dome & clouds
+  (day-night), weather (rain/snow), sky dome & clouds
 - `smoke-test.md` — the screenshot verification harness
 - `bevy-020-gotchas.md` — API landmines hit the hard way
 - `build-and-toolchain.md` — linker, profiles, feature flags

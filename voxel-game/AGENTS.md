@@ -59,6 +59,7 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
 | Player controls, physics, interaction, break debris | `voxel_client/{player,debris}.rs` | `docs/player-controls.md` |
 | Custom light material, texture array | `voxel_client/{material,textures}.rs` + `assets/shaders/voxel_light.wesl` | `docs/rendering-and-assets.md` |
 | Day-night clock, `AtmosphereState`, sky dome, cloud layer + shadows | `voxel_client/{atmosphere,sky}.rs` + `assets/shaders/{sky_dome,clouds}.wesl` | `docs/rendering-and-assets.md` |
+| Weather state machine, GPU rain/snow + splashes, roof occlusion | `voxel_client/weather.rs` + `assets/shaders/{rain,splash}.wesl` | `docs/rendering-and-assets.md` |
 | Screenshot verification harness | `voxel_client/smoke_test.rs` | `docs/smoke-test.md` |
 | Bevy 0.20 API landmines (read before debugging!) | — | `docs/bevy-020-gotchas.md` |
 | Linker, profiles, features, CLI | `.cargo/config.toml`, `Cargo.toml` | `docs/build-and-toolchain.md` |
@@ -122,6 +123,16 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   shader adds a real-time direct sun/moon term (CSM shadows), GGX specular,
   hemisphere sky bounce, HDR emissive (→ bloom), height-mist aerial fog and
   Mie in-scatter on top of the baked GI; cameras run `Hdr` + `Tonemapping::AgX`.
+- Weather: `WeatherKind::{Clear,Overcast,Rain,Storm}` profiles on `WeatherState`
+  (interactive auto-cycles; both smoke gates pin Clear — Clear is the neutral
+  identity so baselines don't move); GPU rain/snow + ground splashes are two
+  draw calls occluded by a 64×64 `R32Float` roof-height map (`textureLoad` in
+  the vertex shader, rebuilt on cell change / dirty chunks); wetness drives the
+  block material's `params0.z`, rain drives water `params0.w`; storms write
+  `WeatherAtmosphereModifiers` (clouds/fog/sun + lightning flash) and scale
+  `sync_lod_fog`'s band. `WeatherQuality::{Low,Medium,High}` particle budgets
+  (`WeatherConfig::quality`), `--weather` / `--weather-quality` on the CLI,
+  `F6` cycles live.
 - `AssetPlugin::file_path` is baked from `env!("CARGO_MANIFEST_DIR")` in
   `main.rs` — do NOT remove it. Without it, launching `./target/debug/
   voxel_client` directly can't find `assets/shaders/voxel_light.wesl`, and

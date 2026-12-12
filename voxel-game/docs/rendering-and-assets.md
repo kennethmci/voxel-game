@@ -138,8 +138,10 @@ over `[detail_fade_start, detail_fade_end]` (placed inside the Lod0 ring by
 normal-map perturbation fades to flat so Lod0 and Lod1 meet with zero shading
 discontinuity even from high altitude. Defaults `1e9 / 1e9+1` disable both
 fades and distance fog for the close-up diorama smoke test. The wetness hook
-(`params0.z`, written by the future weather plan) slicks sky-exposed up-faces
-(roughness → 0.12, albedo ×0.85). Optional Bevy fog and tonemapping are
+(`params0.z`, written by `weather.rs`) slicks sky-exposed up-faces — gated by
+`smoothstep(0.6, 0.95)` on the baked skylight channel so dry cave interiors
+never change — (roughness → 0.12, albedo ×0.78). Optional Bevy fog and
+tonemapping are
 applied under `@if(DISTANCE_FOG)` / `@if(TONEMAP_IN_SHADER)`, whose defines
 the mesh pipeline already pushes.
 
@@ -181,6 +183,64 @@ material's fog to a day/night-scaled blue-green murk while
 `UnderwaterState::eyes_submerged` (written by `player.rs`), and restores the
 owners' values the frame the camera breaches the surface. `underwater_overlay`
 fades a full-screen cyan UI tint in with eye depth.
+
+## Weather (`weather.rs` + `assets/shaders/{rain,splash}.wesl`)
+
+`WeatherState` is the single source of truth for the weather mix: a state
+machine over four regimes (`WeatherKind::{Clear, Overcast, Rain, Storm}`),
+each a data-driven `WeatherProfile` (rain intensity, cloud coverage ×,
+cloud darkness, fog density ×, sun dimming, wind strength, lightning rate).
+`advance` interpolates the live values toward the target profile over
+`transition_secs` (12 s), tracks `wetness` (+0.08/s × rain, −0.025/s while
+dry, so ground stays damp long after the rain stops), drifts the wind
+direction, and fires multi-flicker lightning envelopes (~0.35 s) at
+`lightning_rate` during storms. `auto_cycle` (random dwell, then a random
+new target) is the interactive default; both smoke gates stay `Clear` with
+`auto_cycle = false`, and `Clear` is the neutral identity, so the baseline
+PNGs are pixel-identical to a weatherless build.
+
+Every frame the live values fan out: `sync_weather_modifiers` writes
+`atmosphere::WeatherAtmosphereModifiers` (incl. `lightning`, which brightens
+the whole sky stack for a strike), `sync_wetness` writes `params0.z` on the
+block material, `sync_water_rain` writes `params0.w` on the water material
+(raindrop ripples; `water.wesl` preserves the channel), and
+`lod_manager::sync_lod_fog` divides its fog band by `fog_density_mult` so
+storms pull the mist in without a second fog owner. `weather::build` runs in
+every mode (state machine + syncs, from `world_sync::build`);
+`weather::build_visuals` (interactive only) adds the precipitation draw
+calls and `WeatherConfig`.
+
+Precipitation is 100% GPU-driven — two draw calls, zero per-particle CPU:
+
+- **Roof occlusion**: a 64×64 `R32Float` heightmap around the camera stores
+  the highest opaque cell Y per voxel column (exact top-down scan of the
+  loaded Lod0 chunks, rebuilt only when the camera crosses a cell boundary
+  or a window chunk is dirty). Both shaders `textureLoad` it in the vertex
+  stage (R32Float is non-filterable — no sampler) and collapse any particle
+  below the surface: rain never falls through roofs, caves, or overhangs,
+  and splashes snap to the real exposed surface.
+- **Rain/snow streaks** (`rain.wesl`): one static mesh of streak quads whose
+  POSITION carries a deterministic seed and UV_0 the quad corner. The vertex
+  shader hides particles whose hash exceeds `rain_intensity` (smooth
+  drizzle→downpour density), wraps them modulo a 48×32×48 camera box, clips
+  against the heightmap, and billboards each streak along camera-right ×
+  velocity. Above the terrain snow line (`WeatherConfig::snow_line_y`) a
+  smoothstep blend slows the fall to a quarter, shrinks streaks into
+  tumbling flakes, and adds a lateral wobble. Near-lens, box-edge, and
+  top-of-box fades hide the volume walls; the fragment draws a soft streak
+  profile (`ax²·√ay`) tinted by fog/sun mix + lightning flash.
+- **Ground splashes** (`splash.wesl`): pooled horizontal quads wrapped in a
+  24×24 XZ box (snapped to whole cells so rings never shimmer under sub-cell
+  camera motion), snapped to `roof + 0.03`, animating staggered expanding
+  ring phases (`fract(t·2.8 + hash)`); roofs far above the camera are
+  skipped.
+
+Quality: `WeatherQuality::{Low, Medium, High}` presets on `WeatherConfig`
+(streaks 2500/6000/8000, splashes 400/1000/2000) — switching swaps the two
+static meshes once at runtime, no recompile; `--weather-quality
+low|medium|high` on the CLI. `--weather clear|overcast|rain|storm` pins a
+regime instantly (`snap_to`, auto-cycle off) for testing and `VOXEL_SHOT`
+verification shots; `F6` cycles the target live.
 
 ## Lighting quality (`lighting.rs`)
 
@@ -232,10 +292,12 @@ resources:
   `time_scale` + `paused` (debug keys), and `day_count` (completed days,
   drives the moon phase). Hooks for later plans: `clock_24h() -> (hour, min)`,
   `phase() -> DayPhase`, `sun_altitude()`.
-- `WeatherAtmosphereModifiers` — the weather-plan hook, currently the neutral
-  identity: `cloud_coverage = 1.0`, `cloud_darkness = 0.0`,
-  `fog_density_mult = 1.0`, `sun_dimming = 1.0`. Every field is consumed by
-  `evaluate`, so a weather plan only has to write this resource.
+- `WeatherAtmosphereModifiers` — written every frame by `weather.rs`:
+  `cloud_coverage` (multiplier), `cloud_darkness`, `fog_density_mult`,
+  `sun_dimming`, and `lightning` (a 0..1 flash that briefly brightens the
+  whole sky/sun/fog/cloud stack). The default is the neutral identity, so a
+  weatherless build — and both smoke gates, which pin `Clear` — evaluates
+  exactly as it did before weather existed.
 - `AtmosphereState` — everything the renderer needs, evaluated once per frame
   by the pure `evaluate(time, day_count, weather)`: `sun_dir` / `moon_dir`
   (unit vectors; the sun arcs from `+X` east over a 20°-tilted plane),
@@ -334,8 +396,10 @@ on/off).
   (`atmosphere.rs`) — nothing else writes them. The old `player::SKY_COLOR`
   constant is gone (its value lives on as the noon keyframe).
 - Fog *geometry* (`fog_start`/`fog_end`, `detail_fade_*`) is still pushed by
-  `lod_manager::sync_lod_fog` sized to the outer LOD ring (`lod.md`); the
-  atmosphere chain runs after it so colors always land on current geometry.
+  `lod_manager::sync_lod_fog` sized to the outer LOD ring (`lod.md`), divided
+  by the weather's `fog_density_mult` (read as data via `Option<Res<
+  WeatherState>>`, so modes without weather are untouched); the atmosphere
+  chain runs after it so colors always land on current geometry.
 - The underwater override (`water::sync_underwater_fog`) runs *after* both and
   is the only exception to the split: while the eyes are submerged it writes
   the fog triple directly, and on the breach frame restores exactly what the

@@ -65,6 +65,8 @@ cargo run -p voxel_client -- --cloud-quality low    # cloud raymarch preset (low
 cargo run -p voxel_client -- --lod-quality low      # LOD draw-distance preset (low|medium|high)
 cargo run -p voxel_client -- --stream-quality high  # streaming budget preset (low|medium|high)
 cargo run -p voxel_client -- --lighting-quality low # shadows/bloom/specular preset (low|medium|high)
+cargo run -p voxel_client -- --weather storm        # pin weather (clear|overcast|rain|storm)
+cargo run -p voxel_client -- --weather-quality high # rain/snow particle budget (low|medium|high)
 ```
 
 ## Verification commands (in order)

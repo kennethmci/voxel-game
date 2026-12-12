@@ -135,6 +135,9 @@ pub struct WeatherAtmosphereModifiers {
     pub fog_density_mult: f32,
     /// Sun/moon light multiplier (storms mute the sun; 1.0 = clear).
     pub sun_dimming: f32,
+    /// Lightning flash `0..=1` (decaying spike; briefly brightens the whole
+    /// sky/sun/fog stack — 0.0 = no strike).
+    pub lightning: f32,
 }
 
 impl Default for WeatherAtmosphereModifiers {
@@ -144,6 +147,7 @@ impl Default for WeatherAtmosphereModifiers {
             cloud_darkness: 0.0,
             fog_density_mult: 1.0,
             sun_dimming: 1.0,
+            lightning: 0.0,
         }
     }
 }
@@ -436,6 +440,11 @@ pub fn evaluate(
 
     let dim = weather.sun_dimming;
     let dark = 1.0 - weather.cloud_darkness.clamp(0.0, 1.0);
+    // Lightning: a brief HDR punch through the storm — sky, fog, sun and
+    // clouds all brighten together for the flash envelope's ~0.35 s.
+    let flash = weather.lightning.clamp(0.0, 1.0);
+    let flash_scale = 1.0 + flash * 1.6;
+    let flash_sun = dim + flash * 1.5;
     let lin = |c: [f32; 3], scale: f32| LinearRgba::new(c[0] * scale, c[1] * scale, c[2] * scale, 1.0);
 
     let ambient_scale = 0.25 + 0.75 * sun_elevation.clamp(0.0, 1.0);
@@ -449,21 +458,21 @@ pub fn evaluate(
         sun_dir,
         moon_dir: -sun_dir,
         sun_elevation,
-        zenith_color: lin(k.zenith, 1.0),
-        horizon_color: lin(k.horizon, 1.0),
-        sun_disc_color: lin(k.sun_disc, dim),
-        fog_color: lin(k.fog, 1.0),
-        sun_light_color: lin(k.sun_light, dim),
+        zenith_color: lin(k.zenith, flash_scale),
+        horizon_color: lin(k.horizon, flash_scale),
+        sun_disc_color: lin(k.sun_disc, flash_sun),
+        fog_color: lin(k.fog, flash_scale),
+        sun_light_color: lin(k.sun_light, flash_sun),
         torch_light_color: lin(k.torch, 1.0),
-        min_ambient: k.min_ambient,
+        min_ambient: k.min_ambient + flash * 0.05,
         sky_ambient_color: LinearRgba::new(
-            sky_ambient[0],
-            sky_ambient[1],
-            sky_ambient[2],
+            sky_ambient[0] * flash_scale,
+            sky_ambient[1] * flash_scale,
+            sky_ambient[2] * flash_scale,
             1.0,
         ),
-        cloud_lit_color: lin(k.cloud_lit, dark),
-        cloud_shadow_color: lin(k.cloud_shadow, dark),
+        cloud_lit_color: lin(k.cloud_lit, dark * (1.0 + flash)),
+        cloud_shadow_color: lin(k.cloud_shadow, dark * (1.0 + flash)),
         cloud_coverage: (BASE_CLOUD_COVERAGE * weather.cloud_coverage).clamp(0.0, 1.0),
         cloud_speed: CLOUD_WIND_SPEED,
         star_visibility: k.star,
@@ -759,6 +768,7 @@ mod tests {
             cloud_darkness: 0.5,
             fog_density_mult: 1.8,
             sun_dimming: 0.5,
+            lightning: 0.0,
         };
         let a = evaluate(0.5, 0, &clear);
         let b = evaluate(0.5, 0, &storm);
@@ -766,6 +776,19 @@ mod tests {
         assert!((b.cloud_lit_color.red - a.cloud_lit_color.red * 0.5).abs() < 1e-6);
         assert!(b.cloud_coverage > a.cloud_coverage);
         assert_eq!(b.fog_density_mult, 1.8);
+    }
+
+    #[test]
+    fn lightning_flash_brightens_the_whole_sky_stack() {
+        let calm = evaluate(0.5, 0, &WeatherAtmosphereModifiers::default());
+        let strike = WeatherAtmosphereModifiers { lightning: 1.0, ..default() };
+        let lit = evaluate(0.5, 0, &strike);
+        assert!(lit.fog_color.red > calm.fog_color.red);
+        assert!(lit.zenith_color.blue > calm.zenith_color.blue);
+        assert!(lit.sun_light_color.red > calm.sun_light_color.red);
+        assert!(lit.sky_ambient_color.green > calm.sky_ambient_color.green);
+        // A zero flash is exactly the identity (smoke-test stability).
+        assert_eq!(calm, evaluate(0.5, 0, &WeatherAtmosphereModifiers { lightning: 0.0, ..default() }));
     }
 
     #[test]

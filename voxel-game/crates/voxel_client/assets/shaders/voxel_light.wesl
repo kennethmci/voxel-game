@@ -165,11 +165,13 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let cam_to_world = view_bindings::view.world_position.xyz - input.world_position;
     let v = cam_to_world / max(dist, 1e-4);
 
-    // Weather wetness hook: sky-exposed faces get slick (low roughness) and
-    // slightly darker albedo so rain-soaked stone and grass gleam.
-    let wet = material.params0.z * step(0.5, input.light.r) * step(0.5, n0.y);
+    // Weather wetness hook (`params0.z`, written by `weather.rs`): faces with
+    // a strong baked skylight channel are sky-exposed, so they get slick (low
+    // roughness) and visibly darker albedo while rain-soaked, dry cave
+    // interiors (skylight < 0.6) stay untouched.
+    let wet = material.params0.z * smoothstep(0.6, 0.95, input.light.r) * step(0.5, n0.y);
     let roughness = clamp(mix(pbr.b, 0.12, wet), 0.05, 1.0);
-    let albedo_rgb = albedo.rgb * mix(1.0, 0.85, wet);
+    let albedo_rgb = albedo.rgb * mix(1.0, 0.78, wet);
 
     // Linear distance fog factor computed early so fully fogged horizon
     // fragments can skip cloud shadows and shadow-map lookups.
