@@ -14,17 +14,20 @@ every move candidate collides), walk mode, yaw 45°.
 | input | action |
 |---|---|
 | left click (first) | grab the mouse + hide the cursor (look controls activate; Wayland only delivers raw mouse motion while grabbed) |
-| Esc | close the game |
+| Esc / O | toggle real-time Graphics Settings screen (unlocks cursor; Resume / Quit Game inside) |
+| F3 | toggle top-left debug HUD visibility |
 | mouse | look (yaw free, pitch clamped ±89°) |
+| mouse wheel | cycle active hotbar block slot |
 | W/A/S/D | move in the yaw plane |
 | Space | fly up / jump (walk, when grounded) / swim up (in water) |
 | Shift | fly down |
 | F | toggle fly ↔ walk |
-| 1 / 2 / 3 | selected block size S1 / S2 / S4 (`SelectedSize` resource) |
+| 1..9 | select hotbar block slot (Stone, Dirt, Grass, Wood, Lantern, Glowstone, Snow, Cliff Rock, Sand) |
+| Tab / R / [ / ] | cycle selected block size S1 / S2 / S4 (`Hotbar::size` / `SelectedSize`) |
 | F6 | cycle weather target (debug; disables the auto-cycle) |
-| Shift+1 / 2 / 3 / 4 | snap weather to clear / overcast / rain / storm (debug; plain `1..3` stay on block size) |
+| Shift+1 / 2 / 3 / 4 | snap weather to clear / overcast / rain / storm (debug; plain `1..9` select hotbar slots) |
 | left click (grabbed) | break the targeted block (whole block, any size) — takes multiple hits |
-| right click (grabbed) | place stone (id 1) of the selected size flush to the face |
+| right click (grabbed) | place the active hotbar block at the selected size flush to the face |
 
 ## Block breaking & placement rules
 
@@ -67,9 +70,10 @@ every move candidate collides), walk mode, yaw 45°.
 | B (East) | fly down |
 | X (West) | toggle fly ↔ walk |
 | Y (North) | cycle block size S1 → S2 → S4 |
+| D-Pad Left / Right | cycle active hotbar block slot |
 | LT / L2 | break targeted block (analog, > 0.3; works un-grabbed) |
-| RT / R2 | place stone (analog, > 0.3; works un-grabbed) |
-| Start | close the game |
+| RT / R2 | place active hotbar block (analog, > 0.3; works un-grabbed) |
+| Start | toggle real-time Graphics Settings screen |
 | (landing) | rumble pulse, strength ∝ impact speed |
 
 Only the first connected gamepad is used (`gamepads.iter().next()`).
