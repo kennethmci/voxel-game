@@ -5,6 +5,28 @@ mismatched block sizes, continuous UV tiling, and per-vertex baked lighting
 (smooth skylight/blocklight + ambient occlusion). Pure: operates on
 `PaddedChunk` snapshots, no world access, thread-safe.
 
+## Two passes: opaque + water
+
+`mesh_padded_split(&padded) -> ChunkMeshes { opaque, water }` runs the greedy
+cover twice, once per `Pass`:
+
+| pass | owns a face when… | a neighbor hides the face when… |
+|---|---|---|
+| `Opaque` | `is_opaque(cell)` | `is_opaque(neighbor)` |
+| `Water` | `is_fluid(cell)` | `!is_air(neighbor)` |
+
+So opaque faces expose against air **and water** (a lake bed is visible
+through the ocean), while water-water and water-solid contacts are interior
+and culled (a flat ocean merges to exactly **1 quad per chunk**). The
+opaque-only entry points (`mesh_padded`, `mesh_chunk`, `mesh_lod`) keep their
+old signatures; `mesh_chunk_split` / `mesh_lod_split` return `ChunkMeshes`.
+`LightGrid::solid_at` means **opaque** everywhere, so water never occludes AO
+corners or dilutes smooth-light averages.
+
+Water `+Y` faces sink by `WATER_TOP_RECESS = 0.12` below the cell top when air
+is above (a meniscus so shorelines read as a surface, not full cubes); side
+faces stay flush, and coarse water gets no recess/skirt interplay.
+
 ## Step 1 — `PaddedChunk::from_world(world, coord)`
 
 Copies the chunk's 32³ cells **and their packed light bytes** plus a 1-cell
@@ -154,6 +176,12 @@ with the same greedy cover, at `scale = level.step()`:
   sealed lantern box lights only channel G; both triangulation diagonals
   occur once AO varies.
 - Winding: every triangle's geometric normal matches its vertex normal.
+- Water gates: pass separation (water cells emit only in the water pass and
+  vice versa); water-water and water-solid contacts cull (flat ocean = 1 top
+  quad per chunk); the `+Y` face of a water cell under air sinks by
+  `WATER_TOP_RECESS` while side faces stay flush; a lake bed keeps its opaque
+  faces exposed against water; water never acts as an AO occluder; the LOD
+  split pass emits scaled water quads.
 - LOD gates: a lone macro-cell yields 6 scaled quads with UVs spanning
   `0..scale`; greedy merge collapses an 8×8×4 solid box to 6 macro-face
   quads; a skirted boundary column emits a skirt quad hanging `0.5·scale`

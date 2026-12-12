@@ -463,6 +463,37 @@ mod tests {
     }
 
     #[test]
+    fn downsampling_preserves_water_surfaces() {
+        // Stone floor `y = 0..=27` under a 4-unit water column `y = 28..=31`:
+        // the topmost macro-cell of every column must come out as WATER at
+        // every level, so distant oceans keep their surface.
+        let mut chunk = Chunk::new(IVec3::ZERO);
+        let stone = CellData { block_id: crate::terrain::STONE, size: 1, anchor_offset: 0 };
+        let water = CellData { block_id: crate::blocks::WATER, size: 1, anchor_offset: 0 };
+        chunk.fill_box(IVec3::new(0, 0, 0), IVec3::new(31, 27, 31), stone);
+        chunk.fill_box(IVec3::new(0, 28, 0), IVec3::new(31, 31, 31), water);
+        for z in 0..CHUNK_SIZE as i32 {
+            for x in 0..CHUNK_SIZE as i32 {
+                chunk.set_light(IVec3::new(x, 31, z), LightLevel::ZERO.with_skylight(13));
+            }
+        }
+        for level in [LodLevel::Lod1, LodLevel::Lod2, LodLevel::Lod3] {
+            let lod = LodChunk::from_chunk(&chunk, level);
+            let top = level.grid_dim() as i32 - 1;
+            for z in 0..lod.dim as i32 {
+                for x in 0..lod.dim as i32 {
+                    let cell = lod.get(IVec3::new(x, top, z));
+                    assert_eq!(
+                        cell.block_id,
+                        crate::blocks::WATER,
+                        "{level:?} top macro-cell ({x},{top},{z}) must keep the water surface"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn light_aggregation_keeps_brightest_channel_values() {
         let mut chunk = Chunk::new(IVec3::ZERO);
         chunk.set(

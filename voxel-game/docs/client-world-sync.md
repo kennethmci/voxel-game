@@ -13,8 +13,8 @@ material and the day-night cycle are registered by whoever owns the world.
 | resource | contents |
 |---|---|
 | `SharedWorld` | `Arc<Mutex<VoxelWorld>>` — the one world handle everyone shares |
-| `MeshChannel` | `mpsc` of `(IVec3, Mesh)` (Bevy mesh built in the task); receiver is `Mutex`-wrapped (Resource needs Sync) |
-| `ChunkEntities` | `HashMap<IVec3, Entity>` — one mesh entity per chunk, updated in place |
+| `MeshChannel` | `mpsc` of `(IVec3, Mesh, Option<Mesh>)` (opaque + optional water mesh, both built in the task); receiver is `Mutex`-wrapped (Resource needs Sync) |
+| `ChunkEntities` | `map: HashMap<IVec3, Entity>` — one mesh entity per chunk, updated in place; `water: HashMap<IVec3, Entity>` — optional blended water **child** entity per chunk (only for chunks whose water pass is non-empty; despawns cascade with the parent) |
 | `BlockAssets` | the shared `Handle<VoxelLightMaterial>` (see rendering-and-assets.md) |
 | `StreamingCenter` | chunk coord terrain streaming orbits (player system writes it) |
 | `StreamConfig` | `quality: StreamQuality` (`Low`/`Medium`/`High` = ×0.5/×1/×2 on every per-frame pipeline budget; `Medium` = the shipped values) — the settings-screen seam for streaming smoothness vs load speed |
@@ -31,14 +31,18 @@ Two independent chains:
 1. **`queue_dirty_chunks`** — under the world lock: for up to
    `SNAPSHOT_BUDGET` (4) of the `dirty_chunk_coords()`, snapshot
    `PaddedChunk::from_world`, `clear_dirty` (dirty clears at *snapshot* time;
-   later edits re-dirty), clone the channel tx, spawn `mesh_padded` +
+   later edits re-dirty), clone the channel tx, spawn `mesh_padded_split` +
    `to_bevy_mesh` on `AsyncComputeTaskPool` (pure — no locks in the task),
-   `.detach()`. The budget caps the ~1.3 ms-per-chunk snapshot cost per frame;
+   `.detach()`. The water mesh is sent as `None` when the chunk's water pass
+   is empty. The budget caps the ~1.3 ms-per-chunk snapshot cost per frame;
    leftover dirty chunks wait a frame.
 2. **`receive_meshes`** (`pub`, so `lod_manager` chains after it) — drain up
    to `MESH_APPLY_BUDGET` (16) with `try_recv`; `meshes.add` + spawn a chunk
    entity (`Mesh3d` + `MeshMaterial3d` + `Transform` at `coord * 32`) on first
    sight, else `insert(Mesh3d)` to swap the handle on the existing entity.
+   The water pass rides along as a `ChildOf` entity with the `WaterMaterial`:
+   spawned only when the chunk has water, swapped in place on re-meshes, and
+   despawned when a re-mesh drains the water (e.g. the player fills the pond).
 
 ### Terrain streaming (only when `terrain` is Some)
 

@@ -31,14 +31,17 @@ and writes; the flood/darken machinery is shared.
 1. `sky_tops` / `column_top` find, per `(cx, cz)` chunk column, the highest
    loaded chunk top `((c.y + 1) * 32).min(world.max_y)`, so column scans never
    walk into unloaded space above the loaded stack.
-2. `scan_column` walks down from the top of the world and gives every air cell
-   above (and including the first unobstructed run) level 15 — straight-down
-   skylight does **not** decay. The scan stops at the first solid cell. The
-   walk is chunk-wise (one world-map lookup per chunk-column, then direct
-   array access per cell), because a per-cell `world.get_cell` walk costs ~3
-   hash lookups per cell and dominated streamed-chunk insertion cost.
-3. `flood` then spreads those seeds sideways and upward with the usual −1 per
-   step, so light bends around corners and into caves.
+2. `scan_column` walks down from the top of the world carrying a running level:
+   air cells above (and including the first unobstructed run) get level 15 —
+   straight-down skylight does **not** decay through air. **Water decays it:
+   each fluid cell the column passes subtracts `light_opacity(WATER) = 2`**, so
+   an open-sky ocean surface reads 13 and dims −2 per cell of depth. The scan
+   stops at the first opaque cell (fluids are passable and keep the walk
+   going). The walk is chunk-wise (one world-map lookup per chunk-column, then
+   direct array access per cell), because a per-cell `world.get_cell` walk
+   costs ~3 hash lookups per cell and dominated streamed-chunk insertion cost.
+3. `flood` then spreads those seeds sideways and upward, so light bends around
+   corners and into caves.
 
 Light never enters an unloaded chunk, and never crosses one: a chunk that
 isn't loaded is a wall. `light_does_not_leak_through_unloaded_chunks` guards it.
@@ -46,18 +49,22 @@ isn't loaded is a wall. `light_does_not_leak_through_unloaded_chunks` guards it.
 ### Blocklight
 
 `emission_seeds` scans every loaded chunk for cells with
-`light_emission(block_id) > 0`, seeds them at that level, and floods with −1
-per step in all six directions.
+`light_emission(block_id) > 0`, seeds them at that level, and floods in all
+six directions (water carries blocklight too, at the water step cost).
 
 ## Propagation primitives
 
 - `flood(world, channel, queue, touched)` — additive BFS. Each queued
-  `(pos, level)` tries to push `level − 1` into each air neighbor; a neighbor
-  only accepts a strictly higher value than it already holds (classic
-  Minecraft-style additive flood fill).
+  `(pos, level)` tries to push `level − cost(neighbor)` into every
+  **light-passable** neighbor (air or fluid; opaque solids and unloaded cells
+  are walls); a neighbor only accepts a strictly higher value than it already
+  holds (classic Minecraft-style additive flood fill). The step cost is
+  `light_step_cost`: `1` per air cell, `2` per water cell — so the BFS fixed
+  point is `max over paths of 15 − Σ costs`, and lateral entry into a pool
+  from open-sky air yields 13 at any depth beside the rim.
 - `darken(world, channel, seeds, touched)` — removal pass. Drains every seeded
   cell to 0 and collects the still-lit cells on the boundary of the drained
-  region; those become the seeds for the re-flood.
+  region; those become the seeds for the re-flood (same passable/cost rules).
 - `push_lit` / `push_current` seed a queue from known levels or by re-reading
   the stored value (used when a pass may have drained the position in between).
 
@@ -101,6 +108,10 @@ by the darkness pass. Getting this backwards leaves stale light behind, which
 - Skylight: full 15 above the first solid and 0 below it; idempotent relight;
   no leak through unloaded chunks; a late-inserted chunk receives (and returns)
   light across the seam and matches a full rebuild exactly.
+- Water: an open-sky pool reads `15 − 2·depth` down its center column (wide
+  pools so the vertical sun path dominates), lateral entry from rim air yields
+  13 at any depth, and a covered pool stays dark; blocklight dims −2 per water
+  cell crossing an ocean.
 - Blocklight: −1 per step falloff, emission-radius cutoff, glowstone brighter
   than a lantern, solid cells keep only their own emission.
 - Placement: capping a roof hole drains the room behind it; a roof shadows the

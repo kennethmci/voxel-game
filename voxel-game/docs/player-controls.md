@@ -17,7 +17,7 @@ every move candidate collides), walk mode, yaw 45°.
 | Esc | close the game |
 | mouse | look (yaw free, pitch clamped ±89°) |
 | W/A/S/D | move in the yaw plane |
-| Space | fly up / jump (walk, when grounded) |
+| Space | fly up / jump (walk, when grounded) / swim up (in water) |
 | Shift | fly down |
 | F | toggle fly ↔ walk |
 | 1 / 2 / 3 | selected block size S1 / S2 / S4 (`SelectedSize` resource) |
@@ -101,6 +101,25 @@ Text rendering needs the `bevy_text` + `default_font` bevy features (with
 `bevy-020-gotchas.md`). The `°` glyph is missing from the FiraMono subset,
 hence `deg`.
 
+## Swimming & underwater (`water.rs` coupling)
+
+Collision uses `blocks::is_collidable`, so water is swim-through (solids only
+collide). `apply_movement` samples fluid cells at the eye, waist, and feet
+each frame and publishes `water::UnderwaterState { body_in_water,
+eyes_submerged, depth }`:
+
+- **`body_in_water` (not flying):** gravity drops to `GRAVITY × 0.25`, vertical
+  drag `×(1 − 2.5·dt)`, sink speed capped at −4 / swim-up at +4.5, holding
+  `Space`/A kicks upward (+14·dt), horizontal speed drops to `WALK_SPEED ×
+  0.55`, and a fresh `Space` press while not fully submerged gives a
+  `JUMP_SPEED × 0.7` boost so you can hop onto shore blocks.
+- **`eyes_submerged`:** `water::sync_underwater_fog` collapses the block
+  material's fog to `2..36` units of deep blue-green and `underwater_overlay`
+  fades in a full-screen cyan tint (alpha `0.10 + 0.02·depth`, capped 0.30);
+  both restore the instant the camera breaches the surface.
+- Interaction rays pass through water by default (`raycast::RaycastFilter::
+  hit_fluids = false`), so digging and placing work while submerged.
+
 ## Constants (player.rs)
 
 `GRAVITY 24`, `JUMP_SPEED 8`, `FLY_SPEED 20`, `WALK_SPEED 6`,
@@ -149,8 +168,9 @@ hence `deg`.
 12. `update_debug_hud` — updates the top-left position, chunk, yaw/pitch,
     and smoothed FPS text.
 
-Startup spawns the crosshair, crack overlay, and debug HUD
-(`spawn_crosshair`, `spawn_crack_overlay`, `spawn_debug_hud`).
+Startup spawns the underwater tint, crosshair, crack overlay, and debug HUD
+(`spawn_underwater_tint`, `spawn_crosshair`, `spawn_crack_overlay`,
+`spawn_debug_hud`).
 `debris::build(app)` also registers `debris_physics` (unchained `Update`).
 All world access goes through `SharedWorld`'s mutex, locked per system,
 never across systems.

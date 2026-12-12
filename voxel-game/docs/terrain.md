@@ -66,17 +66,21 @@ Surface material by elevation and slope (checked in order):
 `generate_chunk_cells(coord) -> Option<Vec<CellData>>` fills solid `y ∈
 [bottom, min(h, top)]` per column with those strata (one `ColumnSample` per
 column, 1,024 per chunk, not 32,768) and returns `None` for whole-chunk sky
-(`max h < bottom`) so streaming skips allocation/insertion/meshing entirely.
-On steep slopes (`slope > CLIFF_SLOPE`) the 3D `overhang` field carves ledges
-out of cells within 12 of the surface — **removal-only**, so `height` stays a
-hard ceiling and the sky-chunk test stays exact. `column_max_bound(cx, cz)`
-(max over a 5×5 sample grid + margin 20, capped at `max_height`) is the
-streaming pre-check that bounds each column's vertical chunk stack without
-generating anything.
+(`max h < bottom` **and** `bottom > sea_level`) so streaming skips
+allocation/insertion/meshing entirely. **Water fills every column's
+`(h, sea_level]`** with `WATER` (id 10), so ocean/lake basins generate as
+water columns; a fully-submerged chunk row below the sea line always
+generates. On steep slopes (`slope > CLIFF_SLOPE`) the 3D `overhang` field
+carves ledges out of cells within 12 of the surface — **removal-only**, so
+`height` stays a hard ceiling and the sky-chunk test stays exact.
+`column_max_bound(cx, cz)` (max over a 5×5 sample grid + margin 20, capped at
+`max_height`, floored at `sea_level`) is the streaming pre-check that bounds
+each column's vertical chunk stack without generating anything.
 
-Material IDs: `STONE=1, DIRT=2, GRASS=3` unchanged; new `SNOW=7`,
-`CLIFF_ROCK=8`, `SAND=9` — kept in sync with `textures::BLOCK_LAYERS = 16`
-and `block_color` in the client.
+Material IDs come from `voxel_core::blocks` (re-exported here):
+`STONE=1, DIRT=2, GRASS=3` unchanged; `SNOW=7`, `CLIFF_ROCK=8`, `SAND=9`,
+`WATER=10` — kept in sync with `textures::BLOCK_LAYERS = 16` and
+`block_color` in the client.
 
 ### Coarse sampling (`generate_lod_chunk` / `sample_terrain_lod`)
 
@@ -86,9 +90,11 @@ step)` per macro-column; a macro-cell is solid when the surface reaches its
 vertical center (the ground-floor bottom cell is always solid). The topmost
 solid cell of the column keeps the strata crust at full skylight — the crust
 lives in whichever vertical chunk contains the surface, not always `cy = 0`.
-`generate_lod_chunk(coord, level)` returns `None` when the whole 32³
-macro-volume is air (sky stack). `sample_terrain_lod(coord, level, seed)` is
-the free-function entry point.
+Non-solid macro-cells whose center sits at or below `sea_level` become
+`WATER` up to the coarse sea line (skylight `15 − 2·depth`, saturating), so
+distant oceans keep their surface at every ring. `generate_lod_chunk(coord,
+level)` returns `None` when the whole 32³ macro-volume is air (sky stack).
+`sample_terrain_lod(coord, level, seed)` is the free-function entry point.
 
 The client streams via `Chunk::with_cells` + `VoxelWorld::insert_chunk` (on a
 compute-pool task, so the insert-time relight never touches the main thread)

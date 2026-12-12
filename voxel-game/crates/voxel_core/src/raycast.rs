@@ -1,12 +1,14 @@
 //! 3D DDA raycasting (Amanatides & Woo) with multi-size anchor resolution.
 //!
 //! The ray steps through 1x1x1 cells along `(origin, direction)` up to
-//! `max_distance` world units. On the first non-air cell, the owning block's
-//! anchor is recovered from the cell's packed `anchor_offset`, so a hit on
-//! any sub-cell of a 2x2x2 or 4x4x4 block resolves to the whole block.
+//! `max_distance` world units. On the first cell its [`RaycastFilter`] stops
+//! on (by default: non-air, non-fluid), the owning block's anchor is recovered
+//! from the cell's packed `anchor_offset`, so a hit on any sub-cell of a
+//! 2x2x2 or 4x4x4 block resolves to the whole block.
 
 use glam::{IVec3, Vec3};
 
+use crate::blocks;
 use crate::types::{BlockSize, CellData};
 use crate::world::VoxelWorld;
 
@@ -23,8 +25,33 @@ pub struct RaycastHit {
     pub face_normal: IVec3,
 }
 
-fn resolve_hit(hit_cell: IVec3, cell: CellData) -> Option<RaycastHit> {
-    if cell.is_air() {
+/// What a ray may stop on. The default (`hit_fluids: false`) lets interaction
+/// rays pass straight through water, so players can break and place blocks
+/// underwater without the water surface eating their aim; a water tool sets
+/// `hit_fluids: true` to target the water itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RaycastFilter {
+    /// `true` when fluid cells (water) count as hits.
+    pub hit_fluids: bool,
+}
+
+impl RaycastFilter {
+    /// Everything except fluids — the interaction default.
+    pub const DEFAULT: Self = Self { hit_fluids: false };
+    /// Every non-air cell, fluids included.
+    pub const ALL: Self = Self { hit_fluids: true };
+
+    #[inline]
+    fn stops_on(&self, cell: CellData) -> bool {
+        if cell.is_air() {
+            return false;
+        }
+        self.hit_fluids || !blocks::is_fluid(cell.block_id)
+    }
+}
+
+fn resolve_hit(hit_cell: IVec3, cell: CellData, filter: &RaycastFilter) -> Option<RaycastHit> {
+    if !filter.stops_on(cell) {
         return None;
     }
     Some(RaycastHit {
@@ -36,7 +63,8 @@ fn resolve_hit(hit_cell: IVec3, cell: CellData) -> Option<RaycastHit> {
     })
 }
 
-/// Casts a ray through `world`, returning the first solid cell hit.
+/// Casts a ray through `world`, returning the first solid cell hit (fluids
+/// pass through — see [`RaycastFilter`]).
 ///
 /// Cells in unloaded chunks are treated as air. If the origin is inside a
 /// solid cell the cast reports no hit (camera buried in geometry).
@@ -45,6 +73,17 @@ pub fn raycast(
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
+) -> Option<RaycastHit> {
+    raycast_filtered(world, origin, direction, max_distance, &RaycastFilter::DEFAULT)
+}
+
+/// [`raycast`] with an explicit stop filter.
+pub fn raycast_filtered(
+    world: &VoxelWorld,
+    origin: Vec3,
+    direction: Vec3,
+    max_distance: f32,
+    filter: &RaycastFilter,
 ) -> Option<RaycastHit> {
     let dir = direction.normalize_or_zero();
     if dir == Vec3::ZERO {
@@ -57,7 +96,7 @@ pub fn raycast(
         origin.z.floor() as i32,
     );
     // Buried origin: no meaningful entry face.
-    if world.get_cell(cell).is_some_and(|c| !c.is_air()) {
+    if world.get_cell(cell).is_some_and(|c| filter.stops_on(c)) {
         return None;
     }
 
@@ -118,7 +157,7 @@ pub fn raycast(
         let face_normal = -step_axis;
 
         if let Some(data) = world.get_cell(cell) {
-            if let Some(mut hit) = resolve_hit(cell, data) {
+            if let Some(mut hit) = resolve_hit(cell, data, filter) {
                 hit.face_normal = face_normal;
                 return Some(hit);
             }
@@ -256,5 +295,42 @@ mod tests {
         assert_eq!(hit.block_anchor, IVec3::new(10, 10, 10));
         // Entered through one of the three negative faces.
         assert_eq!(hit.face_normal.x.min(hit.face_normal.y).min(hit.face_normal.z), -1);
+    }
+
+    // -- Fluid filter -----------------------------------------------------------
+
+    #[test]
+    fn default_raycast_passes_through_water() {
+        let mut world = world_with_chunks(&[IVec3::ZERO]);
+        // A water column in front of a stone block.
+        for y in 8..12 {
+            world.place_block(IVec3::new(12, y, 10), blocks::WATER, BlockSize::S1).unwrap();
+        }
+        world.place_block(IVec3::new(16, 10, 10), 1, BlockSize::S1).unwrap();
+        // Horizontal shot at y = 10.5: the water is invisible, the stone hits.
+        let hit = raycast(&world, Vec3::new(5.5, 10.5, 10.5), Vec3::X, 20.0).unwrap();
+        assert_eq!(hit.block_id, 1);
+        assert_eq!(hit.hit_cell, IVec3::new(16, 10, 10));
+    }
+
+    #[test]
+    fn hit_fluids_filter_stops_on_water() {
+        let mut world = world_with_chunks(&[IVec3::ZERO]);
+        world.place_block(IVec3::new(12, 10, 10), blocks::WATER, BlockSize::S1).unwrap();
+        world.place_block(IVec3::new(16, 10, 10), 1, BlockSize::S1).unwrap();
+        let hit = raycast_filtered(
+            &world,
+            Vec3::new(5.5, 10.5, 10.5),
+            Vec3::X,
+            20.0,
+            &RaycastFilter::ALL,
+        )
+        .unwrap();
+        assert_eq!(hit.block_id, blocks::WATER);
+        assert_eq!(hit.hit_cell, IVec3::new(12, 10, 10));
+        assert_eq!(hit.face_normal, IVec3::NEG_X);
+        // A buried origin in water still reports no hit under the default
+        // filter (water is not a stopper), but does under ALL.
+        assert!(raycast(&world, Vec3::new(12.5, 10.5, 10.5), Vec3::X, 20.0).is_some());
     }
 }

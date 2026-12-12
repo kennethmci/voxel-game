@@ -3,6 +3,7 @@
 //! This crate must never depend on Bevy: `cargo test -p voxel_core` runs in
 //! milliseconds without a window or GPU context.
 
+pub mod blocks;
 pub mod chunk;
 pub mod lighting;
 pub mod lod;

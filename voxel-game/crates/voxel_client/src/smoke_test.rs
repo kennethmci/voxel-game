@@ -183,6 +183,10 @@ pub fn build_lod(app: &mut App, seed: u32) {
     };
     world_sync::build(app, VoxelWorld::new(), Some(generator.clone()), lod.lod0_radius);
     lod_manager::build(app, lod, generator.clone());
+    // Water is part of this gate: the streamed terrain carries oceans and
+    // lakes through every ring, so the shot exercises the water material
+    // (waves, Fresnel, depth tint, fog) end to end.
+    crate::water::build(app, generator.config.sea_level as f32);
     // The sky dome + cloud layer are part of this gate: the shot must show the
     // sky gradient and clouds dissolving into the horizon fog with no seam.
     crate::sky::build(app);

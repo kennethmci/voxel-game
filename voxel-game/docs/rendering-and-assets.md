@@ -17,7 +17,7 @@ gone; the mesher's color is now lighting, not material.
 ## `textures.rs`
 
 - `block_texture_array() -> Image`: `BLOCK_LAYERS = 16` layers of 16×16 (a
-  power of two above the highest material ID, `SAND = 9`, so new strata never
+  power of two above the highest material ID, `WATER = 10`, so new strata never
   fold onto layer 0) with a
   full 5-level sRGB-correct mip chain (`16 → 8 → 4 → 2 → 1`, layer-major),
   layer `i` = the deterministic speckle pattern tinted by `block_color(i)`.
@@ -33,7 +33,9 @@ gone; the mesher's color is now lighting, not material.
   `emissive`. The single row a new block type adds; `block_color` and the PBR
   array both read it so albedo and micro-surface can never drift apart.
 - `block_color(id) -> [f32; 4]` palette: 1 stone, 2 dirt, 3 grass, 4 wood,
-  5 lantern, 6 glowstone, 7 snow, 8 cliff rock, 9 sand/scree;
+  5 lantern, 6 glowstone, 7 snow, 8 cliff rock, 9 sand/scree, 10 water
+  (the fluid's albedo for debris; the rendered surface itself is the
+  `WaterMaterial` shader, not this layer);
   **unknown ids → magenta** (deliberate debug
   fallback — magenta in a screenshot means a block_id/palette bug, not a
   material bug). Terrain IDs (terrain.rs `STONE/DIRT/GRASS/SNOW/CLIFF_ROCK/SAND`)
@@ -140,6 +142,39 @@ fades and distance fog for the close-up diorama smoke test. The wetness hook
 (roughness → 0.12, albedo ×0.85). Optional Bevy fog and tonemapping are
 applied under `@if(DISTANCE_FOG)` / `@if(TONEMAP_IN_SHADER)`, whose defines
 the mesh pipeline already pushes.
+
+## Water (`water.rs` + `assets/shaders/water.wesl`)
+
+The second custom voxel material: renders the mesher's **water pass** meshes
+in Bevy's transparent pass (`AlphaMode::Blend`, `cull_mode: None` via
+`specialize`, and — unlike the block material — `enable_prepass() == false`
+and `enable_shadows() == false`: transparent water must not write the depth
+prepass it measures thickness against, and the default prepass vertex shader
+would not match the voxel vertex layout). Water meshes reuse the block
+material's five vertex attributes (`to_bevy_mesh` is shared), so `specialize`
+installs the same layout. All uniforms share binding 0 (one merged buffer;
+the WGSL struct order must match the Rust fields exactly); binding 1/2 reuse
+the shared cloud-noise texture as the wave flow noise.
+
+The fragment shader evaluates: scrolling multi-octave wave normals (finite
+differences of the flow noise, horizontal faces only), Schlick Fresnel
+(`F = 0.02 + 0.98·(1−N·V)⁵`) against a sky-gradient reflection plus a tight
+sun/moon glitter lobe, **Beer-Lambert depth absorption** (shallow turquoise →
+deep navy; water thickness = shadow-prepass scene depth − surface depth, with
+the baked skylight channel as a buried-face fallback), shoreline foam where
+the column is thin, a glassy dark underside when viewed from below, and the
+same linear distance fog as `voxel_light.wesl` so oceans merge into the sky.
+
+Quality: `WaterQuality::{Low, Medium, High}` presets on `WaterConfig`
+(wave octaves 1/2/3, wave amplitude, sparkle gain, foam gain) — all consumed
+as uniforms, so switching needs no recompile; `--water-quality low|medium|high`
+on the CLI. `water::sync_water_material` mirrors `AtmosphereState` colors and
+the block material's current fog band into the water material each frame
+(it never owns them); `sync_underwater_fog` overrides the block material's
+fog to a short blue-green murk while `UnderwaterState::eyes_submerged`
+(written by `player.rs`) and restores the owners' values the frame the camera
+breaches the surface. `underwater_overlay` fades a full-screen cyan UI tint in
+with eye depth.
 
 ## Lighting quality (`lighting.rs`)
 
@@ -285,6 +320,10 @@ on/off).
 - Fog *geometry* (`fog_start`/`fog_end`, `detail_fade_*`) is still pushed by
   `lod_manager::sync_lod_fog` sized to the outer LOD ring (`lod.md`); the
   atmosphere chain runs after it so colors always land on current geometry.
+- The underwater override (`water::sync_underwater_fog`) runs *after* both and
+  is the only exception to the split: while the eyes are submerged it writes
+  the fog triple directly, and on the breach frame restores exactly what the
+  owners would have written (via `lod_manager::fog_band` + `AtmosphereState`).
 - The smoke test deliberately has neither sky module nor fog (dark background
   keeps geometry/tiling verification unambiguous); the LOD smoke test runs
   the full sky + cloud chain.

@@ -3,14 +3,21 @@
 //! Every cell carries two 4-bit channels (see [`LightLevel`]):
 //!
 //! * **skylight** — exposure to the sky. A column scan paints `15` into every
-//!   air cell above the first solid cell; the remainder of the world is lit by
-//!   a 6-way BFS that loses one level per step.
+//!   air cell above the first light-blocking cell; water transmits skylight
+//!   with a `-2` attenuation per cell of depth (see
+//!   [`light_opacity`](crate::blocks::light_opacity)), so sunlit lakes glow
+//!   brightly at the shallows and darken naturally toward the bottom. The
+//!   remainder of the world is lit by a 6-way BFS.
 //! * **blocklight** — light from emissive blocks ([`light_emission`]), seeded
 //!   from the emitting blocks themselves and spread by the same BFS.
 //!
-//! Propagation only ever runs over *loaded* cells: an unloaded neighbor is not
-//! air, so light never leaks into the void, and it is recomputed for a chunk
-//! when that chunk's neighbors arrive ([`relight_chunk`]).
+//! Propagation runs over *loaded*, light-passable cells (air and fluids; see
+//! [`light_passable`](crate::blocks::light_passable)): an unloaded neighbor or
+//! an opaque solid is not passable, so light never leaks into the void, and it
+//! is recomputed for a chunk when that chunk's neighbors arrive
+//! ([`relight_chunk`]). Each BFS step costs the target cell's
+//! [`light_step_cost`](crate::blocks::light_step_cost) — 1 through air, 2
+//! through water.
 //!
 //! Three entry points cover every mutation path:
 //!
@@ -29,6 +36,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use glam::IVec3;
 
+use crate::blocks;
 use crate::chunk::{light_emission, LightLevel, MAX_LIGHT};
 use crate::types::{BlockSize, CHUNK_SIZE};
 use crate::world::VoxelWorld;
@@ -109,7 +117,8 @@ fn column_top(world: &VoxelWorld, tops: &HashMap<(i32, i32), i32>, x: i32, z: i3
 
 /// What one column scan changed.
 struct ColumnScan {
-    /// Air cells newly raised to full skylight.
+    /// Cells newly raised (air to full skylight, water to its attenuated
+    /// depth level).
     lit: Vec<IVec3>,
     /// Cells whose skylight was cleared, with the level they lost.
     darkened: Vec<(IVec3, u8)>,
@@ -117,10 +126,12 @@ struct ColumnScan {
 
 /// Recomputes direct sky exposure for the column `(x, z)`.
 ///
-/// Air above the first solid cell becomes `15`; air below it keeps whatever the
-/// BFS gave it, except a stale `15` (the column just lost its path to the sky)
-/// which is cleared and reported so the darkness pass can drain what it used to
-/// light.
+/// Air above the first light-blocking cell becomes `15`; water transmits the
+/// running sky level with `-light_opacity` per cell (so the first water cell
+/// under open sky stores `13`, the next `11`, ... until the column goes dark);
+/// the remainder keeps whatever the BFS gave it, except a stale `15` (the
+/// column just lost its path to the sky) which is cleared and reported so the
+/// darkness pass can drain what it used to light.
 ///
 /// The walk is chunk-wise (topmost chunk first): one world-map lookup per
 /// chunk-column, then direct array access per cell. Walking cell-by-cell
@@ -140,7 +151,9 @@ fn scan_column(
     let cs = CHUNK_SIZE as i32;
     let (cx, cz) = (x.div_euclid(cs), z.div_euclid(cs));
     let local_xz = IVec3::new(x.rem_euclid(cs), 0, z.rem_euclid(cs));
-    let mut exposed = true;
+    // Running skylight level while descending: `15` under open sky, attenuated
+    // by `light_opacity` per water cell, `0` below the first opaque solid.
+    let mut level: u8 = MAX_LIGHT;
     for cy in ((world.min_y).div_euclid(cs)..=(top - 1).div_euclid(cs)).rev() {
         let ccoord = IVec3::new(cx, cy, cz);
         let y_lo = world.min_y.max(cy * cs);
@@ -151,14 +164,29 @@ fn scan_column(
             let local = local_xz + IVec3::Y * y.rem_euclid(cs);
             let pos = IVec3::new(x, y, z);
             let old = chunk.get_light(local).skylight();
-            if !chunk.get(local).is_air() {
+            let id = chunk.get(local).block_id;
+            let opacity = blocks::light_opacity(id);
+            if opacity >= MAX_LIGHT {
+                // Opaque solid: caps the column and stores nothing.
                 if old != 0 {
                     chunk.set_skylight(local, 0);
                     changed = true;
                     scan.darkened.push((pos, old));
                 }
-                exposed = false;
-            } else if exposed {
+                level = 0;
+            } else if blocks::is_fluid(id) {
+                // Water transmits skylight, dimming as it carries it down.
+                level = level.saturating_sub(opacity);
+                if old != level {
+                    chunk.set_skylight(local, level);
+                    changed = true;
+                    if level > 0 {
+                        scan.lit.push(pos);
+                    } else if old > 0 {
+                        scan.darkened.push((pos, old));
+                    }
+                }
+            } else if level == MAX_LIGHT {
                 if old != MAX_LIGHT {
                     chunk.set_skylight(local, MAX_LIGHT);
                     changed = true;
@@ -194,17 +222,20 @@ fn needs_spread(world: &VoxelWorld, pos: IVec3, ch: Channel, val: u8) -> bool {
 // -- Flood fills ------------------------------------------------------------
 
 /// Additive 6-way BFS. Each `(pos, level)` seed already stores `level`; light
-/// flows into air cells holding less, dropping one per step. Because light only
-/// ever rises, seeds may arrive in any order and a plain FIFO queue suffices.
+/// flows into light-passable cells (air and fluids) holding less, dropping by
+/// the target cell's step cost each move (1 through air, 2 through water).
+/// Because light only ever rises, seeds may arrive in any order and a plain
+/// FIFO queue suffices.
 fn flood(world: &mut VoxelWorld, ch: Channel, queue: &mut VecDeque<(IVec3, u8)>, touched: &mut Touched) {
     while let Some((pos, level)) = queue.pop_front() {
-        let next = level.saturating_sub(1);
-        if next == 0 {
-            continue;
-        }
         for d in NEIGHBORS {
             let npos = pos + d;
-            if !world.is_air_at(npos) {
+            let Some(cell) = world.get_cell(npos) else { continue };
+            if !blocks::light_passable(cell.block_id) {
+                continue;
+            }
+            let next = level.saturating_sub(blocks::light_step_cost(cell.block_id));
+            if next == 0 {
                 continue;
             }
             if level_of(world, npos, ch) >= next {
@@ -219,9 +250,11 @@ fn flood(world: &mut VoxelWorld, ch: Channel, queue: &mut VecDeque<(IVec3, u8)>,
 /// Drains light that can no longer be reached.
 ///
 /// Each `(pos, old_level)` seed is a cell whose light was just zeroed. A
-/// neighbor holding *less* than the seed could only have been lit through it, so
-/// it is zeroed and queued in turn; a neighbor holding at least as much has its
-/// own support and is returned as a re-lit seed.
+/// passable neighbor holding *less than the seed minus its step cost* could
+/// only have been lit through it, so it is zeroed and queued in turn; a
+/// neighbor holding at least as much as the seed could have supplied has its
+/// own support and is returned as a re-lit seed. (Draining is deliberately
+/// conservative — anything over-drained flows back in from the boundary.)
 ///
 /// Returns the surviving boundary (positions, current values are re-read by the
 /// caller so stale entries are harmless).
@@ -235,14 +268,17 @@ fn darken(
     while let Some((pos, level)) = queue.pop_front() {
         for d in NEIGHBORS {
             let npos = pos + d;
-            if !world.is_air_at(npos) {
+            let Some(cell) = world.get_cell(npos) else { continue };
+            if !blocks::light_passable(cell.block_id) {
                 continue;
             }
             let neighbor = level_of(world, npos, ch);
             if neighbor == 0 {
                 continue;
             }
-            if neighbor < level {
+            // `npos` could have been lit through `pos` iff its value is at
+            // most `level - cost(npos)`; anything higher has other support.
+            if neighbor.saturating_add(blocks::light_step_cost(cell.block_id)) <= level {
                 set_level_of(world, npos, ch, 0, touched);
                 queue.push_back((npos, neighbor));
             } else {
@@ -714,6 +750,73 @@ mod tests {
         IVec3::new((min.x + max.x) / 2, min.y + 1, (min.z + max.z) / 2)
     }
 
+    // -- Water attenuation ------------------------------------------------------
+
+    /// A `w × w` water pool, `depth` cells deep, sitting on the floor with its
+    /// surface at `surface_y`, min corner at `(x0, z0)`. Wide enough that the
+    /// interior columns see no lateral open-sky air at depth.
+    fn pool(world: &mut VoxelWorld, x0: i32, z0: i32, surface_y: i32, w: i32, depth: i32) {
+        for x in x0..x0 + w {
+            for z in z0..z0 + w {
+                for y in surface_y - depth..surface_y {
+                    world.place_block(IVec3::new(x, y, z), blocks::WATER, BlockSize::S1).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skylight_attenuates_two_per_water_cell() {
+        let mut world = floored(&[IVec3::ZERO]);
+        // A 12x12 pool, 6 cells deep (y = 4..10), surface at y = 9. Wide
+        // enough that in the center column the vertical sun path always beats
+        // the lateral path sneaking in through the pool's air-lit rim.
+        pool(&mut world, 10, 10, 10, 12, 6);
+        // Air above the surface stays full sky.
+        assert_eq!(world.skylight_at(IVec3::new(16, 10, 16)), MAX_LIGHT);
+        // Center column: each cell of depth costs 2 — 13 at the surface
+        // (y = 9), then 11, 9, 7, 5, 3 down to the floor.
+        for (i, y) in (4..10).rev().enumerate() {
+            assert_eq!(
+                world.skylight_at(IVec3::new(16, y, 16)),
+                13 - 2 * i as u8,
+                "water cell y={y} (depth {} from the surface)",
+                i + 1
+            );
+        }
+        // The floor under the pool stays dark: nothing reaches it.
+        assert_eq!(world.skylight_at(IVec3::new(16, 3, 16)), 0);
+    }
+
+    #[test]
+    fn deep_water_goes_dark_and_shallows_stay_bright() {
+        let mut world = floored(&[IVec3::ZERO]);
+        // A 16x16 pool, 10 cells deep: 13, 11, ..., 1, then dark.
+        pool(&mut world, 8, 8, 14, 16, 10);
+        assert_eq!(world.skylight_at(IVec3::new(16, 13, 16)), 13, "shallowest is brightest");
+        assert_eq!(world.skylight_at(IVec3::new(16, 7, 16)), 1, "last lit depth");
+        assert_eq!(world.skylight_at(IVec3::new(16, 6, 16)), 0, "deep water goes dark");
+        assert_eq!(world.skylight_at(IVec3::new(16, 4, 16)), 0, "the bottom stays dark");
+    }
+
+    #[test]
+    fn removing_water_restores_full_skylight_below() {
+        let mut world = floored(&[IVec3::ZERO]);
+        pool(&mut world, 16, 16, 8, 6, 4);
+        assert!(world.skylight_at(IVec3::new(19, 7, 19)) < MAX_LIGHT, "water dims");
+        // Break the interior surface cell: the freed cell is open sky again.
+        world.remove_block_at(IVec3::new(19, 7, 19)).unwrap();
+        assert_eq!(world.skylight_at(IVec3::new(19, 7, 19)), MAX_LIGHT);
+        assert_eq!(
+            snapshot(&world),
+            {
+                world.relight_all();
+                snapshot(&world)
+            },
+            "breaking water must match a full relight"
+        );
+    }
+
     // -- Incremental placement ------------------------------------------------
 
     #[test]
@@ -858,7 +961,10 @@ mod tests {
             let z = 2 + next(28) as i32;
             let y = 4 + next(12) as i32;
             let size = BlockSize::ALL[next(3) as usize];
-            let id = [STONE, LANTERN, GLOWSTONE][next(3) as usize];
+            // Water included: placing/removing translucent fluid cells must
+            // keep the incremental passes exactly equal to a from-scratch
+            // relight, attenuation and all.
+            let id = [STONE, LANTERN, GLOWSTONE, blocks::WATER][next(4) as usize];
             if next(3) == 0 {
                 let _ = world.place_block(IVec3::new(x, y, z), id, size);
             } else {

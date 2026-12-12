@@ -13,6 +13,7 @@ mod player;
 mod sky;
 mod smoke_test;
 mod textures;
+mod water;
 mod world_sync;
 
 use bevy::prelude::*;
@@ -34,6 +35,8 @@ fn main() {
         arg_val(&args, "--stream-quality").and_then(world_sync::StreamQuality::parse);
     let cli_lighting_quality =
         arg_val(&args, "--lighting-quality").and_then(lighting::LightingQuality::parse);
+    let cli_water_quality =
+        arg_val(&args, "--water-quality").and_then(water::WaterQuality::parse);
 
     let mut app = App::new();
     app.add_plugins(
@@ -71,6 +74,7 @@ fn main() {
             cli_lod_quality,
             cli_stream_quality,
             cli_lighting_quality,
+            cli_water_quality,
         );
     }
     // The smoke gates honor `--lighting-quality` too, so the Low (no shadow
@@ -102,6 +106,7 @@ fn build_interactive(
     cli_lod_quality: Option<lod_manager::LodQuality>,
     cli_stream_quality: Option<world_sync::StreamQuality>,
     cli_lighting_quality: Option<lighting::LightingQuality>,
+    cli_water_quality: Option<water::WaterQuality>,
 ) {
     let config = TerrainConfig { seed, ..default() };
     let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
@@ -130,6 +135,12 @@ fn build_interactive(
     // `--cloud-quality low|medium|high` — the settings-screen seam, CLI form.
     if let Some(q) = cli_cloud_quality {
         app.world_mut().resource_mut::<sky::CloudConfig>().quality = q;
+    }
+    // Water material + underwater camera state; `--water-quality` is the
+    // settings-screen seam, CLI form.
+    water::build(app, config.sea_level as f32);
+    if let Some(q) = cli_water_quality {
+        app.world_mut().resource_mut::<water::WaterConfig>().quality = q;
     }
     atmosphere::add_time_controls(app);
     player::build(app);

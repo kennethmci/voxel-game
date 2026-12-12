@@ -206,11 +206,11 @@ impl LodMeshSig {
     }
 }
 
-/// One finished coarse chunk: signature, grid (for neighbor halos), and mesh
-/// (already converted to a Bevy `Mesh` in the task). `None` grid means the
-/// whole 32³ macro-volume is air (sky stack) and the coord must not be
-/// rendered.
-type LodDone = (IVec3, LodMeshSig, Option<LodChunk>, Option<Mesh>);
+/// One finished coarse chunk: signature, grid (for neighbor halos), and meshes
+/// (already converted to Bevy `Mesh`es in the task; the second is the water
+/// pass). `None` grid means the whole 32³ macro-volume is air (sky stack) and
+/// the coord must not be rendered.
+type LodDone = (IVec3, LodMeshSig, Option<LodChunk>, Option<Mesh>, Option<Mesh>);
 
 /// Drives the concentric LOD rings around the streaming center.
 #[derive(Resource)]
@@ -226,6 +226,9 @@ pub struct LodWorldManager {
     /// One render entity per coarse coord; its `Mesh3d` is swapped on level
     /// changes so transitions never show a hole.
     entities: HashMap<IVec3, Entity>,
+    /// Optional blended water child per coarse coord (only present when the
+    /// chunk's water pass is non-empty; despawns cascade with the parent).
+    water_entities: HashMap<IVec3, Entity>,
     /// Built coarse grids, kept for same-level neighbor halos.
     cache: HashMap<IVec3, LodChunk>,
     /// Coords whose procedural macro-volume is entirely air (sky stacks above
@@ -252,6 +255,7 @@ pub fn build(app: &mut App, config: LodConfig, generator: Arc<TerrainGenerator>)
         rendered: HashMap::new(),
         rendered_sig: HashMap::new(),
         entities: HashMap::new(),
+        water_entities: HashMap::new(),
         cache: HashMap::new(),
         air: HashSet::new(),
         col_tops: HashMap::new(),
@@ -305,6 +309,7 @@ fn plan_lod_transitions(
         if let Some(entity) = mgr.entities.remove(&coord) {
             commands.entity(entity).despawn();
         }
+        mgr.water_entities.remove(&coord);
         mgr.rendered.remove(&coord);
         mgr.rendered_sig.remove(&coord);
         mgr.cache.remove(&coord);
@@ -321,6 +326,7 @@ fn plan_lod_transitions(
         if let Some(entity) = mgr.entities.remove(&coord) {
             commands.entity(entity).despawn();
         }
+        mgr.water_entities.remove(&coord);
         mgr.rendered.remove(&coord);
         mgr.rendered_sig.remove(&coord);
         mgr.cache.remove(&coord);
@@ -470,7 +476,7 @@ fn queue_coarse_build(
             let Some(chunk) = chunk else {
                 // Sky stack: nothing to mesh; the planner records it as air.
                 inflight.fetch_sub(1, Ordering::Relaxed);
-                let _ = tx.send((coord, sig, None, None));
+                let _ = tx.send((coord, sig, None, None, None));
                 return;
             };
             let neighbors: [Option<LodChunk>; 6] = std::array::from_fn(|i| {
@@ -498,12 +504,20 @@ fn queue_coarse_build(
                     neighbors[5].as_ref(),
                 ],
             );
-            let mesh = mesher::mesh_lod(
+            let meshes = mesher::mesh_lod_split(
                 &grid,
                 &LodMeshOptions { scale: level.step() as f32, skirts },
             );
+            let water = (!meshes.water.vertices.is_empty())
+                .then(|| crate::world_sync::to_bevy_mesh(&meshes.water));
             inflight.fetch_sub(1, Ordering::Relaxed);
-            let _ = tx.send((coord, sig, Some(chunk), Some(crate::world_sync::to_bevy_mesh(&mesh))));
+            let _ = tx.send((
+                coord,
+                sig,
+                Some(chunk),
+                Some(crate::world_sync::to_bevy_mesh(&meshes.opaque)),
+                water,
+            ));
         })
         .detach();
 }
@@ -520,6 +534,7 @@ fn receive_lod_meshes(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<BlockAssets>,
+    water: Option<Res<crate::water::WaterAssets>>,
 ) {
     // Drain under the lock, then apply with `mgr` free for mutation.
     let drained: Vec<LodDone> = {
@@ -532,7 +547,7 @@ fn receive_lod_meshes(
         drained
     };
     let center = center.0;
-    for (coord, sig, chunk, mesh) in drained {
+    for (coord, sig, chunk, mesh, water_mesh) in drained {
         mgr.pending.remove(&coord);
         // Discard completions that became irrelevant while in flight (moved
         // outside all rings, or already covered by a live Lod0 mesh).
@@ -552,7 +567,7 @@ fn receive_lod_meshes(
         // Perf: distant coarse rings (Lod2/Lod3) never bloat the shadow map —
         // they still receive shadows and aerial perspective as receivers.
         let shadow_caster = (sig.level as u8) <= crate::lighting::SHADOW_CASTER_MAX_LOD;
-        match mgr.entities.get(&coord).copied() {
+        let parent = match mgr.entities.get(&coord).copied() {
             Some(entity) => {
                 let mut entity = commands.entity(entity);
                 entity.insert(Mesh3d(handle));
@@ -561,6 +576,7 @@ fn receive_lod_meshes(
                 } else {
                     entity.insert(bevy::light::NotShadowCaster);
                 }
+                entity.id()
             }
             None => {
                 let origin = (coord * CHUNK_SIZE as i32).as_vec3();
@@ -574,7 +590,29 @@ fn receive_lod_meshes(
                 }
                 let entity = spawn.id();
                 mgr.entities.insert(coord, entity);
+                entity
             }
+        };
+        // Coarse water child (oceans and lakes reach every ring): same
+        // spawn/swap/despawn dance as the Lod0 pipeline.
+        match (water_mesh, mgr.water_entities.get(&coord).copied()) {
+            (Some(wmesh), Some(child)) => {
+                let h = meshes.add(wmesh);
+                commands.entity(child).insert(Mesh3d(h));
+            }
+            (Some(wmesh), None) => {
+                let Some(water) = water.as_ref() else { continue };
+                let h = meshes.add(wmesh);
+                let child = commands
+                    .spawn((ChildOf(parent), Mesh3d(h), MeshMaterial3d(water.material.clone())))
+                    .id();
+                mgr.water_entities.insert(coord, child);
+            }
+            (None, Some(child)) => {
+                commands.entity(child).despawn();
+                mgr.water_entities.remove(&coord);
+            }
+            (None, None) => {}
         }
         mgr.rendered.insert(coord, sig.level);
         mgr.rendered_sig.insert(coord, sig);
@@ -632,7 +670,18 @@ fn unload_far_lod0(
         if let Some(entity) = chunk_entities.map.remove(&coord) {
             commands.entity(entity).despawn();
         }
+        // The water child rides the parent's despawn; just drop the handle.
+        chunk_entities.water.remove(&coord);
     }
+}
+
+/// The outer-ring fog band `(fog_start, fog_end)` derived from the ring radii
+/// — the single formula shared by [`sync_lod_fog`] and the underwater fog
+/// restore path in `water.rs`.
+pub(crate) fn fog_band(cfg: &LodConfig) -> (f32, f32) {
+    let chunk = CHUNK_SIZE as f32;
+    let edge = cfg.lod3_radius as f32 * chunk;
+    (edge * 0.42, (edge - 2.5 * chunk).max(edge * 0.85))
 }
 
 /// Pushes the outer-ring distance fog and the Lod0 micro-shading fade band
@@ -650,8 +699,7 @@ pub(crate) fn sync_lod_fog(
     let lod0_edge = mgr.config.lod0_radius as f32 * chunk;
     let detail_start = lod0_edge * 0.22;
     let detail_end = (lod0_edge - chunk).max(detail_start + 1.0);
-    let edge = mgr.config.lod3_radius as f32 * chunk;
-    let (start, end) = (edge * 0.42, (edge - 2.5 * chunk).max(edge * 0.85));
+    let (start, end) = fog_band(&mgr.config);
     if mat.fog_start != start
         || mat.fog_end != end
         || mat.detail_fade_start != detail_start

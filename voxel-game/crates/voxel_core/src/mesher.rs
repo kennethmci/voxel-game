@@ -24,9 +24,18 @@
 //!
 //! Vertex positions are in local chunk coordinates (`0..32`); the client
 //! positions the chunk entity at `chunk_coord * CHUNK_SIZE`.
+//!
+//! Meshing emits two render passes ([`mesh_padded_split`]): opaque solids and
+//! blended water. An opaque face is exposed when its neighbor is not opaque
+//! (so lake beds stay visible through water); a water face is exposed only
+//! against air (water-water and water-solid contacts are interior). Water top
+//! faces recess [`WATER_TOP_RECESS`] below their cell so shorelines read as a
+//! meniscus, and a flat, evenly-lit ocean surface greedy-merges to exactly one
+//! quad per chunk.
 
 use glam::IVec3;
 
+use crate::blocks;
 use crate::chunk::LightLevel;
 use crate::lod::{LodCell, LodChunk};
 use crate::types::{CellData, FaceDir, CHUNK_SIZE, PADDED_SIZE, PADDED_VOLUME};
@@ -118,11 +127,13 @@ impl PaddedChunk {
     }
 }
 
-/// What the mesher needs to read from a padded grid: solidity and packed
+/// What the mesher needs to read from a padded grid: opacity and packed
 /// light at padded coordinates. Implemented by both the full-detail
 /// [`PaddedChunk`] and the coarse [`PaddedLodGrid`] so corner-light/AO math is
 /// written exactly once.
 pub trait LightGrid {
+    /// `true` when the cell fully hides neighboring faces and occludes AO —
+    /// opaque solids only; air and water are not solid.
     fn solid_at(&self, p: IVec3) -> bool;
     fn light_at(&self, p: IVec3) -> LightLevel;
 }
@@ -130,7 +141,7 @@ pub trait LightGrid {
 impl LightGrid for PaddedChunk {
     #[inline]
     fn solid_at(&self, p: IVec3) -> bool {
-        !self.get(p).is_air()
+        blocks::is_opaque(self.get(p).block_id)
     }
     #[inline]
     fn light_at(&self, p: IVec3) -> LightLevel {
@@ -288,7 +299,7 @@ impl PaddedLodGrid {
 impl LightGrid for PaddedLodGrid {
     #[inline]
     fn solid_at(&self, p: IVec3) -> bool {
-        !self.get(p).is_air()
+        blocks::is_opaque(self.get(p).block_id)
     }
     #[inline]
     fn light_at(&self, p: IVec3) -> LightLevel {
@@ -336,7 +347,8 @@ impl ChunkMesh {
     /// chunk coords, `dim` its extent per axis (1 along the face normal), and
     /// `uv_base` the min-corner anchor offset along the face's `u`/`v` axes.
     /// `corners` are the four per-vertex light values, in the same order as
-    /// `face.corners`.
+    /// `face.corners`. `recess` sinks a `+Y` face that many units below the
+    /// cell top (the water meniscus); other faces ignore it.
     fn push_quad(
         &mut self,
         face: &FaceSpec,
@@ -345,15 +357,17 @@ impl ChunkMesh {
         uv_base: [f32; 2],
         block_id: u16,
         corners: [VertexLight; 4],
+        recess: f32,
     ) {
         let base = self.vertices.len() as u32;
         let n = face.dir.normal();
+        let sink = if face.dir == FaceDir::Py { recess } else { 0.0 };
         let dims = [dim.x as f32, dim.y as f32, dim.z as f32];
         for (i, c) in face.corners.iter().enumerate() {
             self.vertices.push(MeshVertex {
                 position: [
                     min.x as f32 + c[0] * dims[0],
-                    min.y as f32 + c[1] * dims[1],
+                    min.y as f32 + c[1] * dims[1] - sink,
                     min.z as f32 + c[2] * dims[2],
                 ],
                 normal: [n.x as f32, n.y as f32, n.z as f32],
@@ -391,14 +405,16 @@ impl ChunkMesh {
         block_id: u16,
         corners: [VertexLight; 4],
         shade: f32,
+        recess: f32,
     ) {
         let base = self.vertices.len() as u32;
         let n = face.dir.normal();
+        let sink = if face.dir == FaceDir::Py { recess } else { 0.0 };
         let dims = [dim.x as f32, dim.y as f32, dim.z as f32];
         for (i, c) in face.corners.iter().enumerate() {
             let position = [
                 (min.x as f32 + c[0] * dims[0]) * scale,
-                (min.y as f32 + c[1] * dims[1]) * scale,
+                (min.y as f32 + c[1] * dims[1]) * scale - sink,
                 (min.z as f32 + c[2] * dims[2]) * scale,
             ];
             self.vertices.push(MeshVertex {
@@ -631,16 +647,82 @@ fn uniform_corners(c: &Corners) -> Option<VertexLight> {
     }
 }
 
-/// Meshes a padded snapshot with greedy sub-face merging. For each of the 6
-/// face directions and 32 planes, exposed cells are covered by maximal
-/// rectangles of equal `block_id` **and** identical per-corner light.
+/// Which material pass a face belongs to. The opaque pass renders solids;
+/// the water pass renders translucent fluid faces that air exposes. Splitting
+/// the passes lets the client draw water after solids with blending, depth
+/// writes off, and a different shader, while each pass still gets the exact
+/// same greedy merge + corner light treatment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Opaque solids: a face is exposed when the neighbor is not opaque (air
+    /// or water — lake beds and shore walls stay visible through the water).
+    Opaque,
+    /// Fluids: a face is exposed only against air; water-water and water-solid
+    /// contacts are interior and culled.
+    Water,
+}
+
+impl Pass {
+    /// `true` when a cell of `id` emits faces in this pass.
+    #[inline]
+    fn owns(self, id: u16) -> bool {
+        match self {
+            Pass::Opaque => blocks::is_opaque(id),
+            Pass::Water => blocks::is_fluid(id),
+        }
+    }
+
+    /// `true` when a neighbor of `id` hides a face of this pass's material.
+    #[inline]
+    fn occludes(self, id: u16) -> bool {
+        match self {
+            Pass::Opaque => blocks::is_opaque(id),
+            Pass::Water => !blocks::is_air(id),
+        }
+    }
+}
+
+/// How far (chunk units) a water surface face sinks below its cell's top when
+/// air is above, so shorelines and waterfalls read as a recessed meniscus
+/// instead of a full cube flush with the terrain.
+pub const WATER_TOP_RECESS: f32 = 0.12;
+
+/// Both render passes of one chunk (Lod0 or coarse): opaque solids first,
+/// blended water second. The water mesh is empty for chunks without water, so
+/// the client can skip spawning a water entity entirely.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkMeshes {
+    pub opaque: ChunkMesh,
+    pub water: ChunkMesh,
+}
+
+/// Meshes a padded snapshot with greedy sub-face merging, split into the
+/// opaque and water passes (see [`Pass`]). For each of the 6 face directions
+/// and 32 planes, exposed cells are covered by maximal rectangles of equal
+/// `block_id` **and** identical per-corner light.
 ///
 /// The light merge rule is what keeps smooth vertex lighting exact: a merged
 /// rectangle only interpolates its four corners, so it is only allowed when
 /// every sub-face inside it would have shaded identically anyway. Flat,
 /// evenly-lit terrain still collapses to one quad per face; AO corners and
-/// light gradients split rectangles down to the sub-face that needs them.
+/// light gradients split rectangles down to the sub-face that needs them. A
+/// flat ocean surface is evenly lit, so it merges to exactly one quad per
+/// chunk.
+pub fn mesh_padded_split(padded: &PaddedChunk) -> ChunkMeshes {
+    ChunkMeshes {
+        opaque: mesh_padded_pass(padded, Pass::Opaque),
+        water: mesh_padded_pass(padded, Pass::Water),
+    }
+}
+
+/// Meshes a padded snapshot with greedy sub-face merging (opaque pass only).
+/// See [`mesh_padded_split`] for the full dual-pass entry point.
 pub fn mesh_padded(padded: &PaddedChunk) -> ChunkMesh {
+    mesh_padded_pass(padded, Pass::Opaque)
+}
+
+fn mesh_padded_pass(padded: &PaddedChunk, pass: Pass) -> ChunkMesh {
+    let recess = if pass == Pass::Water { WATER_TOP_RECESS } else { 0.0 };
     let mut mesh = ChunkMesh::default();
     // Reused per plane: corner light for every exposed cell of the plane.
     let mut corners: Vec<Corners> = vec![[VertexLight::default(); 4]; CHUNK_SIZE * CHUNK_SIZE];
@@ -659,7 +741,9 @@ pub fn mesh_padded(padded: &PaddedChunk) -> ChunkMesh {
                     p[face.u_axis] = u;
                     p[face.v_axis] = v;
                     let cell = padded.get(p + IVec3::ONE);
-                    if !cell.is_air() && padded.get(p + IVec3::ONE + n).is_air() {
+                    if pass.owns(cell.block_id)
+                        && !pass.occludes(padded.get(p + IVec3::ONE + n).block_id)
+                    {
                         ids[v as usize * CHUNK_SIZE + u as usize] = cell.block_id;
                         exposed = true;
                     }
@@ -746,7 +830,7 @@ pub fn mesh_padded(padded: &PaddedChunk) -> ChunkMesh {
                             corners[i][c[face.u_axis] as usize + 2 * c[face.v_axis] as usize]
                         }),
                     };
-                    mesh.push_quad(face, min, dim, uv_base, id, quad);
+                    mesh.push_quad(face, min, dim, uv_base, id, quad, recess);
                 }
             }
         }
@@ -754,9 +838,15 @@ pub fn mesh_padded(padded: &PaddedChunk) -> ChunkMesh {
     mesh
 }
 
-/// Convenience: snapshot + mesh one chunk of `world` in one call.
+/// Convenience: snapshot + mesh one chunk of `world` in one call (opaque pass
+/// only — see [`mesh_chunk_split`] for both passes).
 pub fn mesh_chunk(world: &VoxelWorld, coord: IVec3) -> ChunkMesh {
     mesh_padded(&PaddedChunk::from_world(world, coord))
+}
+
+/// Convenience: snapshot + mesh one chunk of `world` into both render passes.
+pub fn mesh_chunk_split(world: &VoxelWorld, coord: IVec3) -> ChunkMeshes {
+    mesh_padded_split(&PaddedChunk::from_world(world, coord))
 }
 
 // -- Coarse (LOD) meshing -----------------------------------------------------
@@ -778,7 +868,8 @@ pub const SKIRT_DROP: f32 = 0.5;
 /// face at the same ring boundary plane.
 pub const SEAM_NUDGE: f32 = 0.05;
 
-/// Meshes a padded coarse grid at `scale` world units per macro-cell.
+/// Meshes a padded coarse grid at `scale` world units per macro-cell (opaque
+/// pass only; see [`mesh_lod_split`] for both passes).
 ///
 /// Structurally this is [`mesh_padded`] on a `dim³` grid with every position
 /// and UV multiplied by `scale`, so a distant `4x4` or `8x8` terrain block
@@ -790,8 +881,29 @@ pub const SEAM_NUDGE: f32 = 0.05;
 /// the T-junction slot against the finer ring, and that side's faces are
 /// nudged outward to defeat coplanar z-fighting.
 pub fn mesh_lod(grid: &PaddedLodGrid, opts: &LodMeshOptions) -> ChunkMesh {
+    let mut mesh = mesh_lod_pass(grid, opts, Pass::Opaque);
+    if opts.skirts.iter().any(|s| *s) {
+        emit_border_skirts(&mut mesh, grid, opts);
+        apply_seam_nudge(&mut mesh, grid.dim(), opts);
+    }
+    mesh
+}
+
+/// [`mesh_lod`] split into opaque and water passes. Coarse water keeps the
+/// same greedy merge (a flat distant ocean is one quad) but gets no skirts:
+/// the crack seal matters for opaque terrain silhouettes against the finer
+/// ring, and blended water seams are invisible under the distance fog anyway.
+pub fn mesh_lod_split(grid: &PaddedLodGrid, opts: &LodMeshOptions) -> ChunkMeshes {
+    ChunkMeshes {
+        opaque: mesh_lod(grid, opts),
+        water: mesh_lod_pass(grid, opts, Pass::Water),
+    }
+}
+
+fn mesh_lod_pass(grid: &PaddedLodGrid, opts: &LodMeshOptions, pass: Pass) -> ChunkMesh {
     let dim = grid.dim();
     let scale = opts.scale;
+    let recess = if pass == Pass::Water { WATER_TOP_RECESS } else { 0.0 };
     let plane = dim * dim;
     let mut mesh = ChunkMesh::default();
     let mut corners: Vec<Corners> = vec![[VertexLight::default(); 4]; plane];
@@ -808,7 +920,9 @@ pub fn mesh_lod(grid: &PaddedLodGrid, opts: &LodMeshOptions) -> ChunkMesh {
                     p[face.u_axis] = u;
                     p[face.v_axis] = v;
                     let cell = grid.get(p + IVec3::ONE);
-                    if !cell.is_air() && grid.get(p + IVec3::ONE + n).is_air() {
+                    if pass.owns(cell.block_id)
+                        && !pass.occludes(grid.get(p + IVec3::ONE + n).block_id)
+                    {
                         ids[v as usize * dim + u as usize] = cell.block_id;
                         exposed = true;
                     }
@@ -887,15 +1001,10 @@ pub fn mesh_lod(grid: &PaddedLodGrid, opts: &LodMeshOptions) -> ChunkMesh {
                     let mut dimv = IVec3::ONE;
                     dimv[face.u_axis] = w as i32;
                     dimv[face.v_axis] = h as i32;
-                    mesh.push_quad_scaled(face, min, dimv, scale, id, quad, face.shade);
+                    mesh.push_quad_scaled(face, min, dimv, scale, id, quad, face.shade, recess);
                 }
             }
         }
-    }
-
-    if opts.skirts.iter().any(|s| *s) {
-        emit_border_skirts(&mut mesh, grid, opts);
-        apply_seam_nudge(&mut mesh, grid.dim(), opts);
     }
     mesh
 }
@@ -1487,6 +1596,153 @@ mod tests {
         assert!(
             diagonals.contains(&'a') && diagonals.contains(&'b'),
             "both diagonals must appear once AO varies: {diagonals:?}"
+        );
+    }
+
+    // -- Water pass ---------------------------------------------------------------
+
+    use crate::blocks::WATER;
+
+    /// A `w × w` water sheet, `depth` deep, sitting directly on the floor
+    /// (`y = 0..=3`), so its surface lands at `surface_y`.
+    fn water_pool(world: &mut VoxelWorld, surface_y: i32, w: i32, depth: i32) {
+        for x in 0..w {
+            for z in 0..w {
+                for y in surface_y - depth..surface_y {
+                    world.place_block(IVec3::new(x, y, z), WATER, BlockSize::S1).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn water_faces_land_in_the_water_pass_not_the_opaque_pass() {
+        let mut world = lit_world(&[IVec3::ZERO], true);
+        water_pool(&mut world, 6, 4, 2);
+        let meshes = mesh_chunk_split(&world, IVec3::ZERO);
+        assert!(
+            meshes.opaque.vertices.iter().all(|v| v.block_id != WATER),
+            "no water vertices may leak into the opaque pass"
+        );
+        assert!(!meshes.water.vertices.is_empty(), "the pool must emit water faces");
+        assert!(
+            meshes.water.vertices.iter().all(|v| v.block_id == WATER),
+            "the water pass holds only water"
+        );
+    }
+
+    #[test]
+    fn water_interior_faces_cull() {
+        let mut world = lit_world(&[IVec3::ZERO], true);
+        water_pool(&mut world, 6, 4, 2);
+        let water = mesh_chunk_split(&world, IVec3::ZERO).water;
+        // Interior water-water faces are culled: the only water faces are the
+        // top surface (recessed) and the four outer side walls.
+        assert_eq!(count_quads(&water, IVec3::Y, 1, 6.0 - WATER_TOP_RECESS), 1, "one merged top");
+        assert_eq!(covered_area(&water, IVec3::Y, 1, 6.0 - WATER_TOP_RECESS), 16);
+        assert_eq!(count_quads(&water, IVec3::Y, 1, 5.0), 0, "water-water contact is interior");
+        assert_eq!(covered_area(&water, IVec3::NEG_Y, 1, 4.0), 0, "pool bottom is culled by the sand");
+    }
+
+    #[test]
+    fn water_top_face_is_recessed() {
+        let mut world = lit_world(&[IVec3::ZERO], true);
+        water_pool(&mut world, 6, 4, 2);
+        let water = mesh_chunk_split(&world, IVec3::ZERO).water;
+        let top_y = water
+            .vertices
+            .iter()
+            .filter(|v| v.normal == [0.0, 1.0, 0.0])
+            .map(|v| v.position[1])
+            .fold(0.0f32, f32::max);
+        assert!((top_y - (6.0 - WATER_TOP_RECESS)).abs() < 1e-6, "surface sinks by the recess");
+        // Side walls keep their full height (they seal the recessed top).
+        let side_top = water
+            .vertices
+            .iter()
+            .filter(|v| v.normal == [1.0, 0.0, 0.0])
+            .map(|v| v.position[1])
+            .fold(0.0f32, f32::max);
+        assert!((side_top - 6.0).abs() < 1e-6, "side faces stay flush");
+    }
+
+    #[test]
+    fn flat_ocean_merges_to_one_quad_per_chunk() {
+        // A full-chunk-wide ocean slice: 32x32 surface, evenly sky-lit, must
+        // greedy-merge to a single quad.
+        let mut world = lit_world(&[IVec3::ZERO], true);
+        for x in 0..32 {
+            for z in 0..32 {
+                world.place_block(IVec3::new(x, 4, z), WATER, BlockSize::S1).unwrap();
+            }
+        }
+        let water = mesh_chunk_split(&world, IVec3::ZERO).water;
+        assert_eq!(
+            count_quads(&water, IVec3::Y, 1, 5.0 - WATER_TOP_RECESS),
+            1,
+            "flat ocean surface = one quad"
+        );
+        assert_eq!(covered_area(&water, IVec3::Y, 1, 5.0 - WATER_TOP_RECESS), 32 * 32);
+    }
+
+    #[test]
+    fn opaque_faces_exposed_to_water_are_meshed() {
+        // The sand floor under the pool keeps its top faces: they are hidden
+        // from the opaque pass only by air, and water is not opaque.
+        let mut world = lit_world(&[IVec3::ZERO], true);
+        water_pool(&mut world, 8, 4, 2);
+        let opaque = mesh_chunk_split(&world, IVec3::ZERO).opaque;
+        assert_eq!(covered_area(&opaque, IVec3::Y, 1, 4.0), 32 * 32, "lake bed stays visible");
+    }
+
+    #[test]
+    fn water_corner_light_ignores_water_as_occluder() {
+        // AO must not darken the ocean surface next to deeper water: water is
+        // not an occluder, so every surface corner reads full sky and ao 1.
+        let mut world = lit_world(&[IVec3::ZERO], true);
+        water_pool(&mut world, 10, 8, 6);
+        let water = mesh_chunk_split(&world, IVec3::ZERO).water;
+        let top: Vec<&MeshVertex> = water
+            .vertices
+            .iter()
+            .filter(|v| v.normal == [0.0, 1.0, 0.0])
+            .collect();
+        assert!(!top.is_empty());
+        assert!(top.iter().all(|v| v.color[0] == 1.0), "ocean surface reads full skylight");
+        assert!(top.iter().all(|v| v.color[3] == 1.0), "water never occludes AO");
+    }
+
+    #[test]
+    fn lod_water_pass_splits_from_opaque() {
+        // A Lod1 chunk: solid stone bottom half, water slab on top. The water
+        // macro-cells must land in the water mesh, the stone in the opaque one.
+        let mut chunk = sky_air_chunk(LodLevel::Lod1);
+        for z in 0..16 {
+            for x in 0..16 {
+                for y in 0..4 {
+                    chunk.set(IVec3::new(x, y, z), lod_cell(1));
+                }
+                for y in 4..6 {
+                    chunk.set(IVec3::new(x, y, z), LodCell { block_id: WATER, light: 15 << 4 });
+                }
+            }
+        }
+        let sky_below = sky_air_chunk(LodLevel::Lod1);
+        let grid = PaddedLodGrid::from_chunk(
+            &chunk,
+            [None, None, None, None, None, Some(&sky_below)],
+        );
+        let opts = LodMeshOptions { scale: 2.0, skirts: [false; 4] };
+        let meshes = mesh_lod_split(&grid, &opts);
+        assert!(meshes.opaque.vertices.iter().all(|v| v.block_id == 1));
+        assert!(!meshes.water.vertices.is_empty());
+        assert!(meshes.water.vertices.iter().all(|v| v.block_id == WATER));
+        // The coarse ocean surface merges to one quad, recessed by the same
+        // meniscus as at full detail.
+        assert_eq!(
+            quads_at(&meshes.water, [0.0, 1.0, 0.0], 1, 12.0 - WATER_TOP_RECESS).len(),
+            1,
+            "coarse ocean surface = one quad"
         );
     }
 

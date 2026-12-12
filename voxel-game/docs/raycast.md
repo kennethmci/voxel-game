@@ -22,6 +22,15 @@ Unloaded chunks read as air (rays pass through ungenerated space).
 
 `RaycastHit { hit_cell, block_anchor, block_size, block_id, face_normal }`.
 
+## `RaycastFilter` / `raycast_filtered`
+
+`RaycastFilter { hit_fluids: bool }` decides which cells stop the ray:
+`hit_fluids = false` (the default used by `raycast`) treats fluid cells as
+pass-through, so interaction rays cross water and players can break/place
+blocks underwater without the water blocking their aim; `raycast_filtered`
+takes an explicit filter for callers that want to target the water surface
+itself.
+
 ## `placement_anchor(hit, selected_size) -> IVec3`
 
 Anchor for placing a fresh block of the selected size flush against the

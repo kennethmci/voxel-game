@@ -19,19 +19,10 @@ use crate::chunk::{Chunk, MAX_LIGHT};
 use crate::lod::{LodCell, LodChunk, LodLevel};
 use crate::types::{CellData, CHUNK_SIZE, CHUNK_VOLUME};
 
-/// Material IDs emitted by the terrain generator. `STONE`, `DIRT`, `GRASS`
-/// keep their historical IDs so existing builds, tests, and dioramas stay
-/// intact; the new strata materials extend the palette.
-pub const STONE: u16 = 1;
-pub const DIRT: u16 = 2;
-pub const GRASS: u16 = 3;
-/// High-elevation snow cap (above [`TerrainConfig::snow_line_y`] on gentle
-/// enough slopes).
-pub const SNOW: u16 = 7;
-/// Exposed cliff rock on steep slopes and beneath alpine snow.
-pub const CLIFF_ROCK: u16 = 8;
-/// Beach / basin sand, doubling as scree at cliff bases.
-pub const SAND: u16 = 9;
+/// Material IDs emitted by the terrain generator now live in the central
+/// [`crate::blocks`] registry; re-exported here so `terrain::STONE` and
+/// friends stay the familiar spelling for terrain consumers and tests.
+pub use crate::blocks::{CLIFF_ROCK, DIRT, GRASS, SAND, SNOW, STONE, WATER};
 
 /// Surface slope (|dh| per cell) above which rock is exposed as cliff face.
 pub const CLIFF_SLOPE: f32 = 1.35;
@@ -387,13 +378,14 @@ impl TerrainGenerator {
         ]) < -0.3
     }
 
-    /// Conservative upper bound on any solid cell in chunk column `(cx, cz)`:
-    /// the max surface height over a 5×5 grid across the chunk footprint
-    /// plus a margin for between-sample error. Cheap pre-check so streaming
-    /// never spawns tasks for chunks strictly above the terrain.
+    /// Conservative upper bound on any solid *or water* cell in chunk column
+    /// `(cx, cz)`: the max surface height over a 5×5 grid across the chunk
+    /// footprint plus a margin for between-sample error, floored at the sea
+    /// line so water-filled chunks are never skipped. Cheap pre-check so
+    /// streaming never spawns tasks for chunks strictly above the terrain.
     pub fn column_max_bound(&self, cx: i32, cz: i32) -> i32 {
         let origin = IVec3::new(cx, 0, cz) * CHUNK_SIZE as i32;
-        let mut max_h = self.config.min_height;
+        let mut max_h = self.config.min_height.max(self.config.sea_level);
         for i in 0..5 {
             for j in 0..5 {
                 let x = origin.x + (i * (CHUNK_SIZE as i32 - 1)) / 4;
@@ -407,15 +399,19 @@ impl TerrainGenerator {
     /// Flat 32³ cell array for the chunk at `coord`: solid up to the surface
     /// height with elevation & slope-aware strata (snow caps, exposed cliff
     /// rock, scree/beach sand, grass lowlands over dirt over stone), plus
-    /// carved overhangs on steep slopes. Returns `None` when the whole chunk
-    /// sits above the local terrain (sky chunk) so callers can skip
-    /// allocation, insertion, and meshing entirely.
+    /// carved overhangs on steep slopes, plus [`WATER`] filling every column
+    /// from its surface up to [`TerrainConfig::sea_level`] (basins become
+    /// lakes; the sand-capped basin floor makes them read as shores). Returns
+    /// `None` when the whole chunk sits above the local terrain *and* above
+    /// sea level (sky chunk) so callers can skip allocation, insertion, and
+    /// meshing entirely.
     ///
     /// One [`ColumnSample`] per `(lx, lz)` — 1,024 samples per chunk, not
     /// 32,768.
     pub fn generate_chunk_cells(&self, coord: IVec3) -> Option<Vec<CellData>> {
         let origin = coord * CHUNK_SIZE as i32;
         let bottom = coord.y * CHUNK_SIZE as i32;
+        let sea = self.config.sea_level;
         let mut samples = vec![ColumnSample::default(); CHUNK_SIZE * CHUNK_SIZE];
         let mut max_h = i32::MIN;
         for lz in 0..CHUNK_SIZE as i32 {
@@ -425,7 +421,10 @@ impl TerrainGenerator {
                 samples[lx as usize + lz as usize * CHUNK_SIZE] = s;
             }
         }
-        if max_h < bottom {
+        // A chunk is empty only when no column reaches it *and* it sits above
+        // the waterline: below sea level, sub-sea columns carry water all the
+        // way up to `sea_level` even where the terrain floor is deeper down.
+        if max_h < bottom && bottom > sea {
             return None;
         }
         let mut cells = vec![CellData::AIR; CHUNK_VOLUME];
@@ -433,26 +432,37 @@ impl TerrainGenerator {
             for lx in 0..CHUNK_SIZE as i32 {
                 let s = &samples[lx as usize + lz as usize * CHUNK_SIZE];
                 let h = s.height;
-                if h < bottom {
-                    continue;
-                }
-                let top = h.min(bottom + CHUNK_SIZE as i32 - 1);
-                let surface = self.surface_material(s);
-                let band = Self::subsurface_material(surface);
-                for ly in bottom..=top {
-                    if self.carved(origin.x + lx, ly, origin.z + lz, h, s.slope) {
-                        continue;
+                if h >= bottom {
+                    let top = h.min(bottom + CHUNK_SIZE as i32 - 1);
+                    let surface = self.surface_material(s);
+                    let band = Self::subsurface_material(surface);
+                    for ly in bottom..=top {
+                        if self.carved(origin.x + lx, ly, origin.z + lz, h, s.slope) {
+                            continue;
+                        }
+                        let depth = h - ly;
+                        let block_id = if depth == 0 {
+                            surface
+                        } else if depth <= 3 {
+                            band
+                        } else {
+                            STONE
+                        };
+                        let i = Chunk::index(IVec3::new(lx, ly - bottom, lz));
+                        cells[i] = CellData { block_id, size: 1, anchor_offset: 0 };
                     }
-                    let depth = h - ly;
-                    let block_id = if depth == 0 {
-                        surface
-                    } else if depth <= 3 {
-                        band
-                    } else {
-                        STONE
-                    };
-                    let i = Chunk::index(IVec3::new(lx, ly - bottom, lz));
-                    cells[i] = CellData { block_id, size: 1, anchor_offset: 0 };
+                }
+                // Water: everything from the surface (or chunk bottom) up to
+                // the sea line in a sub-sea column. Carved-out cells below the
+                // surface stay air — water only sits above the heightmap.
+                if h < sea {
+                    let wtop = sea.min(bottom + CHUNK_SIZE as i32 - 1);
+                    for ly in (h + 1).max(bottom)..=wtop {
+                        let i = Chunk::index(IVec3::new(lx, ly - bottom, lz));
+                        if cells[i].is_air() {
+                            cells[i] = CellData { block_id: WATER, size: 1, anchor_offset: 0 };
+                        }
+                    }
                 }
             }
         }
@@ -472,9 +482,13 @@ impl TerrainGenerator {
     ///
     /// The same strata rules as Lod0 pick the crust material (snow, cliff
     /// rock, sand, grass) at macro resolution, so distant peaks are white and
-    /// distant cliffs are grey. Approximate column skylight is baked in while
-    /// generating: air macro-cells and the topmost solid macro-cell of each
-    /// column carry full skylight while deeper cells go dark.
+    /// distant cliffs are grey. Sub-sea columns fill with [`WATER`] macro-cells
+    /// up to the sea line, mirroring [`Self::generate_chunk_cells`] so the
+    /// distant ocean surface stays visible (and one merged quad) in every ring.
+    /// Approximate column skylight is baked in while generating: air macro-cells
+    /// and the topmost solid macro-cell of each column carry full skylight,
+    /// water dims `-2` per macro-cell of depth like the Lod0 light, and deeper
+    /// solids go dark.
     ///
     /// Returns `None` when the entire 32³ macro-volume is air (sky stacks),
     /// saving the mesh task and the render entity.
@@ -482,8 +496,9 @@ impl TerrainGenerator {
         let origin = coord * CHUNK_SIZE as i32;
         let s = level.step() as i32;
         let dim = level.grid_dim();
+        let sea = self.config.sea_level;
         let mut chunk = LodChunk::new(level);
-        let mut any_solid = false;
+        let mut any_filled = false;
         for gz in 0..dim as i32 {
             for gx in 0..dim as i32 {
                 // Sample the heightmap once per macro-column, at its center.
@@ -496,6 +511,16 @@ impl TerrainGenerator {
                 let h = sample.height;
                 let surface = self.surface_material(&sample);
                 let band = Self::subsurface_material(surface);
+                // Topmost macro-cell whose center sits at or below the sea
+                // line: the coarse water surface of this column, if it is a
+                // sub-sea column at all.
+                let top_water = if h < sea {
+                    (0..dim as i32)
+                        .rev()
+                        .find(|&gy| origin.y + gy * s + s / 2 <= sea)
+                } else {
+                    None
+                };
                 for gy in 0..dim as i32 {
                     let center = origin.y + gy * s + s / 2;
                     // Solid: the surface reaches this cell's center. The
@@ -503,13 +528,35 @@ impl TerrainGenerator {
                     // from y = 0), so a ground column is never empty.
                     let solid = h >= center || (coord.y == 0 && gy == 0);
                     let cell = if !solid {
-                        // Fully above the surface: air, fully sky-exposed.
-                        LodCell {
-                            block_id: 0,
-                            light: crate::chunk::LightLevel::FULL_SKY.0,
+                        if let Some(tw) = top_water {
+                            if gy <= tw {
+                                // Water column from the seabed up to the sea
+                                // line; skylight dims 2 per macro-cell of
+                                // depth, exactly like the Lod0 water light at
+                                // 1-cell resolution.
+                                any_filled = true;
+                                let depth = (tw - gy + 1) as u8;
+                                let sky = MAX_LIGHT.saturating_sub(2 * depth);
+                                LodCell {
+                                    block_id: WATER,
+                                    light: crate::chunk::LightLevel::ZERO.with_skylight(sky).0,
+                                }
+                            } else {
+                                // Above the coarse sea line: air, sky-exposed.
+                                LodCell {
+                                    block_id: 0,
+                                    light: crate::chunk::LightLevel::FULL_SKY.0,
+                                }
+                            }
+                        } else {
+                            // Fully above the surface: air, fully sky-exposed.
+                            LodCell {
+                                block_id: 0,
+                                light: crate::chunk::LightLevel::FULL_SKY.0,
+                            }
                         }
                     } else {
-                        any_solid = true;
+                        any_filled = true;
                         // The topmost solid cell — surface reaches its center
                         // but not the next cell's — is the column's surface:
                         // strata crust + full sky, exactly like the Lod0
@@ -533,7 +580,7 @@ impl TerrainGenerator {
                 }
             }
         }
-        any_solid.then_some(chunk)
+        any_filled.then_some(chunk)
     }
 }
 
@@ -652,6 +699,7 @@ mod tests {
     fn columns_are_solid_up_to_surface_height() {
         // Overhang carving is removal-only: nothing above the surface height
         // is ever solid, and with carving off every column is solid up to it.
+        // Above the surface sits air — or water, up to the sea line.
         let cfg = TerrainConfig { seed: 11, overhangs: false, ..TerrainConfig::default() };
         let g = cfg.generator();
         let coord = IVec3::new(2, 0, -1);
@@ -664,8 +712,101 @@ mod tests {
                     let cell = cells[Chunk::index(IVec3::new(lx, ly, lz))];
                     if ly <= h {
                         assert!(!cell.is_air(), "({lx},{ly},{lz}) below surface must be solid");
+                    } else if ly <= g.config.sea_level && h < g.config.sea_level {
+                        assert_eq!(
+                            cell.block_id,
+                            WATER,
+                            "({lx},{ly},{lz}) sub-sea column must hold water up to the sea line"
+                        );
                     } else {
                         assert!(cell.is_air(), "({lx},{ly},{lz}) above surface must be air");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sub_sea_chunks_fill_basins_with_water() {
+        // Seed 42 has sub-sea valleys near the origin; a water-filled chunk
+        // must appear in the first few chunk columns.
+        let g = gen(42);
+        let mut saw_water = false;
+        for cz in -8..=8 {
+            for cx in -8..=8 {
+                for row in 0..3i32 {
+                let coord = IVec3::new(cx, row, cz);
+                let Some(cells) = g.generate_chunk_cells(coord) else { continue };
+                if cells.iter().any(|c| c.block_id == WATER) {
+                    saw_water = true;
+                }
+                // The topmost non-air cell of every column is either the
+                // terrain surface or exactly the sea line — never a floating
+                // water pocket above it.
+                let origin = coord * CHUNK_SIZE as i32;
+                for lz in 0..CHUNK_SIZE as i32 {
+                    for lx in 0..CHUNK_SIZE as i32 {
+                        let h = g.surface_height(origin.x + lx, origin.z + lz);
+                        let top = (0..CHUNK_SIZE as i32)
+                            .rev()
+                            .find(|&ly| !cells[Chunk::index(IVec3::new(lx, ly, lz))].is_air());
+                        if let Some(ly) = top {
+                            let id = cells[Chunk::index(IVec3::new(lx, ly, lz))].block_id;
+                            if id == WATER {
+                                assert!(
+                                    ly + origin.y <= g.config.sea_level,
+                                    "water surface at/below sea level"
+                                );
+                                assert!(h < g.config.sea_level, "water only over sub-sea columns");
+                            } else {
+                                // Topmost is solid: nothing above it in the
+                                // chunk may be water (no floating pockets).
+                                for ly in (ly + 1)..CHUNK_SIZE as i32 {
+                                    assert!(
+                                        cells[Chunk::index(IVec3::new(lx, ly, lz))].is_air(),
+                                        "no water above a solid column top"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+        assert!(saw_water, "seed 42 must contain water-filled chunks near the origin");
+    }
+
+    #[test]
+    fn sky_chunk_skip_accounts_for_water() {
+        // A chunk row is skipped only when it sits above every column's
+        // surface *and* above the sea line. Verify the exact invariant over a
+        // wide scan: every `None` must have bottom > max_h and bottom > sea,
+        // and every fully-submerged row below sea must generate.
+        let g = gen(42);
+        for cz in -4..=4 {
+            for cx in -4..=4 {
+                let origin = IVec3::new(cx, 0, cz) * CHUNK_SIZE as i32;
+                let mut max_h = i32::MIN;
+                for lz in 0..CHUNK_SIZE as i32 {
+                    for lx in 0..CHUNK_SIZE as i32 {
+                        max_h = max_h.max(g.surface_height(origin.x + lx, origin.z + lz));
+                    }
+                }
+                for row in 0..3 {
+                    let bottom = row * CHUNK_SIZE as i32;
+                    let generated = g.generate_chunk_cells(IVec3::new(cx, row, cz));
+                    if generated.is_none() {
+                        assert!(
+                            max_h < bottom && bottom > g.config.sea_level,
+                            "({cx},{row},{cz}) skipped but bottom {bottom} <= max_h {max_h} or <= sea"
+                        );
+                    }
+                    if max_h < bottom && bottom <= g.config.sea_level {
+                        assert!(
+                            generated.is_some(),
+                            "({cx},{row},{cz}) fully-submerged row below sea must generate water"
+                        );
                     }
                 }
             }
@@ -684,9 +825,10 @@ mod tests {
                     for lx in 0..CHUNK_SIZE as i32 {
                         let h = g.surface_height(origin.x + lx, origin.z + lz);
                         for ly in (h + 1)..CHUNK_SIZE as i32 {
+                            let id = cells[Chunk::index(IVec3::new(lx, ly, lz))].block_id;
                             assert!(
-                                cells[Chunk::index(IVec3::new(lx, ly, lz))].is_air(),
-                                "overhang carving must never raise the surface"
+                                crate::blocks::is_air(id) || crate::blocks::is_fluid(id),
+                                "overhang carving must never raise the surface (got {id})"
                             );
                         }
                     }
@@ -770,10 +912,12 @@ mod tests {
 
         // The coarse grid agrees with the Lod0 heightmap per macro-column:
         // every cell whose center is at or below the surface is solid (plus
-        // the always-solid ground-floor bottom cell), everything above is air.
+        // the always-solid ground-floor bottom cell), everything above is air
+        // — or water, up to the sea line.
         let g = cfg.generator();
         let origin = coord * CHUNK_SIZE as i32;
         let s = LodLevel::Lod1.step() as i32;
+        let sea = cfg.sea_level;
         for gz in 0..a.dim as i32 {
             for gx in 0..a.dim as i32 {
                 let h = g.surface_height(origin.x + gx * s + s / 2, origin.z + gz * s + s / 2);
@@ -781,33 +925,43 @@ mod tests {
                     let cell = a.get(IVec3::new(gx, gy, gz));
                     let center = origin.y + gy * s + s / 2;
                     if h < center && !(coord.y == 0 && gy == 0) {
-                        assert!(cell.is_air(), "({gx},{gy},{gz}) above surface must be air");
-                        assert_eq!(cell.skylight(), MAX_LIGHT, "air carries full skylight");
+                        if cell.block_id == crate::blocks::WATER {
+                            assert!(center <= sea, "water only at or below the sea line");
+                        } else {
+                            assert!(cell.is_air(), "({gx},{gy},{gz}) above surface must be air");
+                            assert_eq!(cell.skylight(), MAX_LIGHT, "air carries full skylight");
+                        }
                     } else {
                         assert!(!cell.is_air(), "({gx},{gy},{gz}) below surface must be solid");
                     }
                 }
                 // No ground column is ever fully air while the surface exists
                 // in it. When the surface lies inside this chunk, the topmost
-                // solid macro-cell is the column's crust (strata material at
-                // full sky); when the terrain continues into the chunk above,
-                // the topmost cell here is buried band/stone instead.
+                // non-air macro-cell is either the column's crust (strata
+                // material at full sky) or the coarse water surface; when the
+                // terrain continues into the chunk above, the topmost cell
+                // here is buried band/stone/water instead.
                 let top = (0..a.dim as i32)
                     .rev()
                     .find(|&gy| !a.get(IVec3::new(gx, gy, gz)).is_air());
                 let gy = top.expect("column with a surface must have a solid macro-cell");
                 let cell = a.get(IVec3::new(gx, gy, gz));
                 assert!(
-                    gy == 0 || origin.y + gy * s + s / 2 <= h,
-                    "crust cell center must be at/below the surface"
+                    gy == 0 || origin.y + gy * s + s / 2 <= h || cell.block_id == crate::blocks::WATER,
+                    "crust cell center must be at/below the surface (water surfaces float above it)"
                 );
                 if h < origin.y + CHUNK_SIZE as i32 {
-                    assert!(
-                        matches!(cell.block_id, GRASS | SNOW | CLIFF_ROCK | SAND),
-                        "surface macro-cell must keep a strata crust, got {}",
-                        cell.block_id
-                    );
-                    assert_eq!(cell.skylight(), MAX_LIGHT);
+                    if cell.block_id == crate::blocks::WATER {
+                        assert!(h < sea, "water surface only over sub-sea columns");
+                        assert!(cell.skylight() <= MAX_LIGHT - 2, "water surface dims skylight");
+                    } else {
+                        assert!(
+                            matches!(cell.block_id, GRASS | SNOW | CLIFF_ROCK | SAND),
+                            "surface macro-cell must keep a strata crust, got {}",
+                            cell.block_id
+                        );
+                        assert_eq!(cell.skylight(), MAX_LIGHT);
+                    }
                 }
             }
         }
@@ -842,7 +996,8 @@ mod tests {
                                 .find(|&gy| !chunk.get(IVec3::new(gx, gy, gz)).is_air());
                             let cell = chunk.get(IVec3::new(gx, top.unwrap(), gz));
                             assert!(
-                                matches!(cell.block_id, GRASS | SNOW | CLIFF_ROCK | SAND),
+                                matches!(cell.block_id, GRASS | SNOW | CLIFF_ROCK | SAND | WATER)
+                                    && !(cell.block_id == WATER && h >= g.config.sea_level),
                                 "{level:?} ({cx},{cy},{cz}) column ({gx},{gz}) lost its strata crust (got {})",
                                 cell.block_id
                             );
@@ -930,6 +1085,56 @@ mod tests {
     }
 
     #[test]
+    fn lod_sub_sea_columns_carry_water() {
+        // Deep-ocean macro-columns (surface well below the sea line) must
+        // carry WATER macro-cells up to the sea line at every coarse level:
+        // in the chunk holding the coarse sea surface, the topmost non-air
+        // macro-cell of the column is water, at or below the sea line, with
+        // the Lod0-style surface light (15 - 2).
+        let g = gen(42);
+        let sea = g.config.sea_level;
+        let mut saw_water = 0;
+        for level in [LodLevel::Lod1, LodLevel::Lod2, LodLevel::Lod3] {
+            let s = level.step() as i32;
+            // Largest macro-cell center at or below the sea line.
+            let ws = sea - (sea - s / 2).rem_euclid(s);
+            let cy = ws.div_euclid(CHUNK_SIZE as i32);
+            for cz in -4..4 {
+                for cx in -4..4 {
+                    let origin = IVec3::new(cx, 0, cz) * CHUNK_SIZE as i32;
+                    for gz in 0..level.grid_dim() as i32 {
+                        for gx in 0..level.grid_dim() as i32 {
+                            let h = g.surface_height(origin.x + gx * s + s / 2, origin.z + gz * s + s / 2);
+                            // Only columns deep enough that the coarse sea
+                            // surface sits clearly above the terrain.
+                            if h > sea - 2 * s {
+                                continue;
+                            }
+                            let chunk = g
+                                .generate_lod_chunk(IVec3::new(cx, cy, cz), level)
+                                .unwrap();
+                            let top = (0..chunk.dim as i32)
+                                .rev()
+                                .find(|&gy| !chunk.get(IVec3::new(gx, gy, gz)).is_air())
+                                .expect("sub-sea column carries water in the sea-surface chunk");
+                            let cell = chunk.get(IVec3::new(gx, top, gz));
+                            assert_eq!(
+                                cell.block_id, WATER,
+                                "{level:?} deep column ({gx},{gz}) of ({cx},{cy},{cz}) must surface in water"
+                            );
+                            let center = cy * CHUNK_SIZE as i32 + top * s + s / 2;
+                            assert!(center <= sea, "water surface at/below the sea line");
+                            assert_eq!(cell.skylight(), MAX_LIGHT - 2, "water surface light");
+                            saw_water += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_water > 0, "seed 42 must contain deep sub-sea columns near the origin");
+    }
+
+    #[test]
     fn lod_sampling_covers_every_level() {
         let cfg = TerrainConfig { seed: 3, ..TerrainConfig::default() };
         for level in LodLevel::ALL {
@@ -946,3 +1151,4 @@ mod tests {
         }
     }
 }
+

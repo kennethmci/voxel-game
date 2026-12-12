@@ -13,10 +13,11 @@ use crate::types::{CellData, CHUNK_SIZE, CHUNK_VOLUME};
 /// Highest light level a channel can carry (both channels are 4-bit).
 pub const MAX_LIGHT: u8 = 15;
 
-/// Emissive material IDs. A lantern is the player-placeable torch equivalent;
-/// glowstone is a brighter natural block.
-pub const LANTERN: u16 = 5;
-pub const GLOWSTONE: u16 = 6;
+/// Emissive material IDs live in the central [`crate::blocks`] registry;
+/// re-exported here for the historical `chunk::LANTERN` spelling. A lantern is
+/// the player-placeable torch equivalent; glowstone is a brighter natural
+/// block.
+pub use crate::blocks::{GLOWSTONE, LANTERN};
 
 /// Light a solid block emits into its neighbors (`0..=15`). Air and ordinary
 /// opaque solids emit nothing.

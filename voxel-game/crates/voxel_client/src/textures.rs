@@ -19,7 +19,7 @@ const BLOCK_MIP_LEVELS: u32 = 5;
 
 /// Layers in the block texture array: one per `block_id`, with `0` reserved
 /// for the magenta "unknown block" layer. Sized to a power of two above the
-/// highest material ID (`SAND = 9`) so new strata never fold onto layer 0.
+/// highest material ID (`WATER = 10`) so new strata never fold onto layer 0.
 pub const BLOCK_LAYERS: u32 = 16;
 
 /// Texture-array layer for a block id. Ids outside the palette fold back onto
@@ -172,6 +172,7 @@ pub fn block_props(id: u16) -> BlockMaterialProps {
         7 => ([0.94, 0.96, 0.98], 0.45, 0.50, 0.0), // snow (alpine caps)
         8 => ([0.38, 0.38, 0.42], 0.82, 1.10, 0.0), // cliff rock
         9 => ([0.83, 0.76, 0.55], 0.88, 0.70, 0.0), // sand / scree
+        10 => ([0.16, 0.45, 0.62], 0.15, 0.30, 0.0), // water (fluid; see water.rs)
         _ => ([1.0, 0.0, 1.0], 0.50, 0.50, 0.0),    // unknown: magenta
     };
     BlockMaterialProps { base_color, roughness, metallic: 0.0, bump_strength, emissive }

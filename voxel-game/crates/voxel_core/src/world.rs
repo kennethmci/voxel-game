@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use glam::IVec3;
 
+use crate::blocks;
 use crate::chunk::{Chunk, LightLevel};
 use crate::lighting;
 use crate::types::{BlockSize, CellData, CHUNK_SIZE};
@@ -21,7 +22,7 @@ const AXES: [IVec3; 3] = [IVec3::X, IVec3::Y, IVec3::Z];
 pub enum PlaceError {
     /// One or more target chunks are not loaded.
     ChunkNotLoaded,
-    /// One or more target cells are not air.
+    /// One or more target cells are neither air nor a replaceable fluid.
     Obstructed,
     /// One or more target cells are outside the world height bounds.
     OutOfBounds,
@@ -232,8 +233,9 @@ impl VoxelWorld {
 
     // -- Mutation -----------------------------------------------------------
 
-    /// `true` iff every cell of the `size` volume at `anchor` is air, its
-    /// chunks are loaded, and it lies within the world height bounds.
+    /// `true` iff every cell of the `size` volume at `anchor` is air or a
+    /// replaceable fluid (water), its chunks are loaded, and it lies within
+    /// the world height bounds.
     pub fn can_place_block(&self, anchor: IVec3, size: BlockSize) -> bool {
         for pos in Self::block_cells(anchor, size) {
             if pos.y < self.min_y || pos.y >= self.max_y {
@@ -242,7 +244,8 @@ impl VoxelWorld {
             let Some(chunk) = self.chunks.get(&Self::chunk_coord(pos)) else {
                 return false;
             };
-            if !chunk.get(Self::local_coord(pos)).is_air() {
+            let id = chunk.get(Self::local_coord(pos)).block_id;
+            if !blocks::is_air(id) && !blocks::is_fluid(id) {
                 return false;
             }
         }
@@ -278,7 +281,10 @@ impl VoxelWorld {
             }
         }
         for pos in Self::block_cells(anchor, size) {
-            if !self.get_cell(pos).unwrap().is_air() {
+            let id = self.get_cell(pos).unwrap().block_id;
+            // Fluids (water) are displaced by placement, so building or
+            // filling underwater works like air.
+            if !blocks::is_air(id) && !blocks::is_fluid(id) {
                 return Err(PlaceError::Obstructed);
             }
         }
@@ -459,8 +465,35 @@ mod tests {
     }
 
     #[test]
-    fn reject_out_of_height_bounds() {
-        // max_y = 256: cells y = 252..256 live in chunk y = 7.
+    fn placement_displaces_water_but_not_solid() {
+        let mut world = world_with_chunks(&[IVec3::ZERO]);
+        // A water block occupies (10, 10, 10).
+        world.place_block(IVec3::new(10, 10, 10), blocks::WATER, BlockSize::S1).unwrap();
+        assert_eq!(world.get_cell(IVec3::new(10, 10, 10)).unwrap().block_id, blocks::WATER);
+        // Placing stone into the water cell succeeds: the water is displaced.
+        world.place_block(IVec3::new(10, 10, 10), 1, BlockSize::S1).unwrap();
+        assert_eq!(world.get_cell(IVec3::new(10, 10, 10)).unwrap().block_id, 1);
+        // Placing into a solid cell is still rejected.
+        assert_eq!(
+            world.place_block(IVec3::new(10, 10, 10), 2, BlockSize::S1),
+            Err(PlaceError::Obstructed)
+        );
+        // An S4 volume whose cells are all water (or air) succeeds.
+        for y in 20..24 {
+            world.place_block(IVec3::new(4, y, 4), blocks::WATER, BlockSize::S1).unwrap();
+        }
+        assert!(world.can_place_block(IVec3::new(4, 20, 4), BlockSize::S4));
+        world.place_block(IVec3::new(4, 20, 4), 1, BlockSize::S4).unwrap();
+        // Breaking a water block works like any other block.
+        let mut w2 = world_with_chunks(&[IVec3::ZERO]);
+        w2.place_block(IVec3::new(2, 2, 2), blocks::WATER, BlockSize::S1).unwrap();
+        let (anchor, size, _) = w2.remove_block_at(IVec3::new(2, 2, 2)).unwrap();
+        assert_eq!((anchor, size.extent()), (IVec3::new(2, 2, 2), 1));
+        assert!(w2.get_cell(IVec3::new(2, 2, 2)).unwrap().is_air());
+    }
+
+    #[test]
+    fn reject_out_of_height_bounds() {        // max_y = 256: cells y = 252..256 live in chunk y = 7.
         let mut world = world_with_chunks(&[IVec3::ZERO, IVec3::new(0, 7, 0)]);
         // y = 253..257 spills past the ceiling.
         assert_eq!(

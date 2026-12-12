@@ -11,6 +11,18 @@ their size. Any anchor is valid if all `S³` cells are air and in bounds.
 This is what forces cross-chunk-aware mutation logic and the
 `anchor_offset` packing below.
 
+## Block registry (`blocks.rs`)
+
+The authoritative material table: every `block_id` and its physical meaning
+lives in ONE module so terrain, chunk, mesher, lighting, raycast and the
+client texture table can never disagree. IDs: `0` air, `1..=9` the historical
+strata/emissive palette, `10 = WATER`. Pure `const fn` property helpers:
+`is_air`, `is_fluid` (water only), `is_opaque` (not air, not fluid),
+`is_collidable` (== opaque; players swim through water), `light_opacity`
+(`0` air / `2` water / `15` solids), `light_passable`, `light_step_cost`.
+`terrain.rs` and `chunk.rs` re-export the IDs (`terrain::STONE`,
+`chunk::LANTERN` keep working).
+
 ## `CellData` (types.rs) — 4 bytes per cell
 
 | field | type | meaning |
@@ -59,16 +71,17 @@ Coordinate helpers: `chunk_coord` (div_euclid), `local_coord` (rem_euclid),
 ### `place_block(anchor, block_id, size) -> Result<Vec<IVec3>, PlaceError>`
 
 Validates in three passes, error precedence:
-1. `OutOfBounds` — any cell y outside `[min_y, max_y)`
+1. `OutOfBounds` — any target cell y outside `[min_y, max_y)`
 2. `ChunkNotLoaded` — any target chunk missing
-3. `Obstructed` — any target cell non-air
+3. `Obstructed` — any target cell neither air nor fluid
 
 Atomic: nothing is written on error. On success writes all `S³` cells with
 packed offsets, runs `lighting::on_place`, and returns the deduplicated dirty
-chunk coords (geometry + light changes merged).
+chunk coords (geometry + light changes merged). **Fluid cells are
+replaceable** — placing into water displaces it (build underwater works);
 `debug_assert`s `block_id != 0`.
 `can_place_block(anchor, size)` is the cheap bool check (bounds + loaded +
-air) used for previews.
+air-or-fluid) used for previews.
 
 ### `remove_block_at(hit_pos) -> Option<(anchor, size, dirty_chunks)>`
 

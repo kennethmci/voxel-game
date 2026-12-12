@@ -185,7 +185,15 @@ pub fn build(app: &mut App) {
         .init_resource::<PointerGrab>()
         .init_resource::<BlockDamage>()
         .add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
-        .add_systems(Startup, (spawn_crosshair, spawn_crack_overlay, spawn_debug_hud))
+        .add_systems(
+            Startup,
+            (
+                spawn_underwater_tint,
+                spawn_crosshair,
+                spawn_crack_overlay,
+                spawn_debug_hud,
+            ),
+        )
         .add_systems(
             Update,
             (
@@ -289,7 +297,20 @@ fn analog_magnitude(v: Vec2) -> f32 {
 }
 
 fn is_solid(world: &voxel_core::world::VoxelWorld, p: IVec3) -> bool {
-    world.get_cell(p).is_some_and(|c| !c.is_air())
+    world
+        .get_cell(p)
+        .is_some_and(|c| voxel_core::blocks::is_collidable(c.block_id))
+}
+
+/// `true` when the cell containing the world-space point `p` holds fluid.
+fn is_fluid_at(world: &voxel_core::world::VoxelWorld, p: Vec3) -> bool {
+    world
+        .get_cell(IVec3::new(
+            p.x.floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+        ))
+        .is_some_and(|c| voxel_core::blocks::is_fluid(c.block_id))
 }
 
 /// True if the player AABB (0.6×1.8, feet at `feet`) overlaps any solid cell.
@@ -326,11 +347,13 @@ fn apply_movement(
     mut players: Query<(&mut Player, &mut Transform)>,
     mut selected: ResMut<SelectedSize>,
     mut last_a_tap: Local<f32>,
+    underwater: Option<ResMut<crate::water::UnderwaterState>>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let Ok((mut player, mut transform)) = players.single_mut() else {
         return;
     };
+    let world = world.0.lock().unwrap();
     let gamepad = gamepads.iter().next();
     let pad = |button: GamepadButton| {
         gamepad.is_some_and(|g| g.digital().pressed(button))
@@ -408,7 +431,21 @@ fn apply_movement(
             move_len = move_len.max(mag);
         }
     }
-    let speed = if player.flying { FLY_SPEED } else { WALK_SPEED };
+    // Water state: eye + waist + feet samples decide swimming vs. fully
+    // submerged (a floating player has water at the feet but not the eyes).
+    let eye = transform.translation;
+    let body_in_water = is_fluid_at(&world, eye)
+        || is_fluid_at(&world, eye - Vec3::Y * (EYE_HEIGHT * 0.5))
+        || is_fluid_at(&world, eye - Vec3::Y * (EYE_HEIGHT - 0.1));
+    let eyes_submerged = is_fluid_at(&world, eye);
+
+    let speed = if player.flying {
+        FLY_SPEED
+    } else if body_in_water {
+        WALK_SPEED * 0.55
+    } else {
+        WALK_SPEED
+    };
     let wish = wish.try_normalize().unwrap_or(Vec3::ZERO) * (speed * move_len);
     player.velocity.x = wish.x;
     player.velocity.z = wish.z;
@@ -425,6 +462,21 @@ fn apply_movement(
             up -= 1.0;
         }
         player.velocity.y = up * FLY_SPEED;
+    } else if body_in_water {
+        // Swimming: quarter gravity, vertical drag, capped sink; holding
+        // `Space` kicks upward, and a fresh press near the surface gives a
+        // boost strong enough to hop onto a shore block.
+        player.velocity.y -= GRAVITY * 0.25 * dt;
+        player.velocity.y *= (1.0 - 2.5 * dt).max(0.0);
+        if up_key {
+            player.velocity.y += 14.0 * dt;
+        }
+        player.velocity.y = player.velocity.y.clamp(-4.0, 4.5);
+        if (keys.just_pressed(KeyCode::Space) || pad_hit(GamepadButton::South))
+            && !eyes_submerged
+        {
+            player.velocity.y = player.velocity.y.max(JUMP_SPEED * 0.7);
+        }
     } else {
         player.velocity.y -= GRAVITY * dt;
         let jump = (keys.just_pressed(KeyCode::Space) || pad_hit(GamepadButton::South))
@@ -435,7 +487,6 @@ fn apply_movement(
     }
 
     // Integrate axis-by-axis so sliding along walls works.
-    let world = world.0.lock().unwrap();
     let mut feet = transform.translation - Vec3::Y * EYE_HEIGHT;
     player.grounded = false;
 
@@ -465,6 +516,23 @@ fn apply_movement(
     transform.translation = feet + Vec3::Y * EYE_HEIGHT;
     transform.rotation =
         Quat::from_euler(EulerRot::YXZ, player.yaw, player.pitch, 0.0);
+
+    // Publish the camera-relative fluid state for the water/fog sync systems.
+    if let Some(mut underwater) = underwater {
+        // Eye depth below the local water surface: walk up from the eye cell
+        // while cells stay fluid (bounded by the fluid column, never terrain).
+        let mut top = eye.y.floor() as i32;
+        while is_fluid_at(&world, Vec3::new(eye.x, top as f32 + 0.5, eye.z)) {
+            top += 1;
+        }
+        underwater.body_in_water = body_in_water;
+        underwater.eyes_submerged = eyes_submerged;
+        underwater.depth = if eyes_submerged {
+            ((top + 1) as f32 - eye.y).max(0.0)
+        } else {
+            0.0
+        };
+    }
 }
 
 /// Keeps terrain streaming centered on the player's chunk column.
@@ -632,6 +700,26 @@ fn block_interaction(
     }
 }
 
+/// Full-screen cyan tint that fades in while the camera is submerged; the
+/// alpha is driven by `water::underwater_overlay` from the eye depth.
+#[derive(Component)]
+pub struct UnderwaterTint;
+
+fn spawn_underwater_tint(mut commands: Commands) {
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            right: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            ..default()
+        },
+        BackgroundColor(Color::LinearRgba(LinearRgba::new(0.0, 0.35, 0.45, 0.0))),
+        UnderwaterTint,
+    ));
+}
+
 /// Small plus-shaped crosshair marking the exact dig/place ray origin (the
 /// mouse cursor is elsewhere while grabbed). Built from three `Node`s: a
 /// full-screen flex root centering a 15×15 frame with two overlapping bars.
@@ -720,7 +808,6 @@ fn crosshair_visibility(
 /// shared screenshot pins down the vantage point for reproduction.
 #[derive(Component)]
 struct DebugHud;
-
 fn spawn_debug_hud(mut commands: Commands) {
     commands.spawn((
         Node {
