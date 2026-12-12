@@ -106,7 +106,7 @@ clipped at `cy = 0`:
 | system | job |
 |---|---|
 | `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue new chunks, level changes, and boundary-signature (`LodMeshSig`) changes closest-first, ≤ 16 concurrent tasks; coords known to be sky stacks (`air` set) are skipped unless player-modified |
-| `receive_lod_meshes` | drain finished `(coord, sig, Option<LodChunk>, Option<ChunkMesh>)`, discard completions made stale in flight (outside all rings or already covered by Lod0), record `None` grids in the `air` set, and swap `Mesh3d` in place on the coord's entity (never a hole between levels) |
+| `receive_lod_meshes` | drain finished `(coord, sig, Option<LodChunk>, Option<Mesh>)` (the Bevy mesh is built in the task; at most `COARSE_APPLY_BUDGET` per frame, the rest wait in the channel with their coords still `pending`), discard completions made stale in flight (outside all rings or already covered by Lod0), record `None` grids in the `air` set, and swap `Mesh3d` in place on the coord's entity (never a hole between levels) |
 | `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; re-dirty surviving Lod0 neighbors (horizontal AND vertical) so they re-emit their outer boundary faces; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
 | `sync_lod_fog` | push `detail_fade_start = 0.22·lod0_edge`, `detail_fade_end = lod0_edge − 32`, `fog_start = 0.42·edge`, `fog_end = max(edge − 80, 0.85·edge)` (`edge = lod3_radius·32`) into the block material — fog *geometry* only; `fog_color` is owned by `atmosphere.rs` (its chain runs `.after` this system) |
 

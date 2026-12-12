@@ -13,7 +13,7 @@ material and the day-night cycle are registered by whoever owns the world.
 | resource | contents |
 |---|---|
 | `SharedWorld` | `Arc<Mutex<VoxelWorld>>` — the one world handle everyone shares |
-| `MeshChannel` | `mpsc` of `(IVec3, ChunkMesh)`; receiver is `Mutex`-wrapped (Resource needs Sync) |
+| `MeshChannel` | `mpsc` of `(IVec3, Mesh)` (Bevy mesh built in the task); receiver is `Mutex`-wrapped (Resource needs Sync) |
 | `ChunkEntities` | `HashMap<IVec3, Entity>` — one mesh entity per chunk, updated in place |
 | `BlockAssets` | the shared `Handle<VoxelLightMaterial>` (see rendering-and-assets.md) |
 | `StreamingCenter` | chunk coord terrain streaming orbits (player system writes it) |
@@ -27,16 +27,17 @@ Two independent chains:
 
 ### Mesh pipeline
 
-1. **`queue_dirty_chunks`** — under the world lock: for each
-   `dirty_chunk_coords()`, snapshot `PaddedChunk::from_world`,
-   `clear_dirty` (dirty clears at *snapshot* time; later edits re-dirty),
-   clone the channel tx, spawn `mesh_padded` on `AsyncComputeTaskPool`
-   (pure — no locks in the task), `.detach()`.
-2. **`receive_meshes`** (`pub`, so `lod_manager` chains after it) — drain the
-   channel with `try_recv`; `to_bevy_mesh` into `Assets<Mesh>`; spawn a chunk
-   entity (`Mesh3d` + `MeshMaterial3d` + `Transform` at `coord * 32`) on
-   first sight, else `insert(Mesh3d)` to swap the handle on the existing
-   entity.
+1. **`queue_dirty_chunks`** — under the world lock: for up to
+   `SNAPSHOT_BUDGET` (4) of the `dirty_chunk_coords()`, snapshot
+   `PaddedChunk::from_world`, `clear_dirty` (dirty clears at *snapshot* time;
+   later edits re-dirty), clone the channel tx, spawn `mesh_padded` +
+   `to_bevy_mesh` on `AsyncComputeTaskPool` (pure — no locks in the task),
+   `.detach()`. The budget caps the ~1.3 ms-per-chunk snapshot cost per frame;
+   leftover dirty chunks wait a frame.
+2. **`receive_meshes`** (`pub`, so `lod_manager` chains after it) — drain up
+   to `MESH_APPLY_BUDGET` (16) with `try_recv`; `meshes.add` + spawn a chunk
+   entity (`Mesh3d` + `MeshMaterial3d` + `Transform` at `coord * 32`) on first
+   sight, else `insert(Mesh3d)` to swap the handle on the existing entity.
 
 ### Terrain streaming (only when `terrain` is Some)
 
@@ -54,13 +55,18 @@ margin, so chunks strictly above the terrain are never even requested).
    (the ground under the player lands before the distant ring; rapid flight
    never spikes frame time). Each task bumps the shared inflight counter and
    sends `(coord, Option<Vec<CellData>>)`.
-2. **`receive_terrain`** — drain and `world.insert_chunk(Chunk::with_cells(..))`;
-   a `None` payload (AllAir sky chunk) is dropped without insertion or
-   meshing. Then mark any already-loaded neighbors dirty — horizontal **and**
-   vertical — so boundary faces emitted before the new chunk arrived are
-   re-meshed and culled. `insert_chunk` relights the new chunk against its
-   loaded neighbors and marks affected chunks dirty, so the mesh pipeline
-   picks them up on its next `queue_dirty_chunks` run.
+2. **`receive_terrain`** — drain and spawn one **insert + relight** task per
+   arrival on `AsyncComputeTaskPool`: the task locks the world, calls
+   `world.insert_chunk(Chunk::with_cells(..))`, and marks already-loaded
+   neighbors dirty — horizontal **and** vertical — then unlocks. A `None`
+   payload (AllAir sky chunk) is dropped without insertion or meshing.
+   `insert_chunk` relights the new chunk against its loaded neighbors
+   (`relight_chunk`, ~1.4 ms) — this ran on the main thread before and was the
+   dominant streaming stutter source; now the main thread only pays a bounded
+   lock wait. Neighbor re-dirtying ensures boundary faces emitted before the
+   new chunk arrived are re-meshed and culled. The mesh pipeline picks the
+   chunk up on its next `queue_dirty_chunks` run (chunks stay dark — and
+   unmeshed — until their insert task runs).
 
 There is no unloading in `world_sync` itself — chunk retirement lives in the
 LOD manager (`unload_far_lod0`, see `lod.md`), which releases Lod0 memory
@@ -89,4 +95,12 @@ on the mesh would just cost memory. Indices via
 - Never hold the world `MutexGuard` across an `.await` or into a task.
 - Tasks receive owned data (`Arc<PaddedChunk>`, `Vec<CellData>`) and return
   over mpsc; main thread applies results under a short lock.
+- The one task that *takes* the lock is the terrain insert+relight task (it
+  owns its `Arc<Mutex<VoxelWorld>>` clone and holds the lock for a single
+  bounded insert). Main-thread phases never block on more than one such insert.
+- Per-frame budgets (`STREAM_SPAWN_BUDGET`, `SNAPSHOT_BUDGET`,
+  `MESH_APPLY_BUDGET`, `COARSE_APPLY_BUDGET`) cap every receive path so bursts
+  of arrivals spread across frames instead of spiking one.
 - `std::sync::mpsc::Receiver` isn't Sync → `Mutex` wrapper in the resources.
+- `cargo run --release -p voxel_core --example bench_stream` prints per-stage
+  streaming costs (generate / relight / snapshot / mesh) for a Lod0 disk.

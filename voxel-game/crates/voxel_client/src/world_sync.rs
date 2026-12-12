@@ -42,11 +42,13 @@ pub struct ChunkEntities {
 }
 
 /// Channel carrying finished meshes from the compute pool back to the main world.
-/// The receiver is mutex-wrapped because `Resource` requires `Sync`.
+/// The tasks build the Bevy `Mesh` themselves (`to_bevy_mesh` is pure), so the
+/// main thread only inserts into `Assets<Mesh>`. The receiver is mutex-wrapped
+/// because `Resource` requires `Sync`.
 #[derive(Resource)]
 pub struct MeshChannel {
-    tx: mpsc::Sender<(IVec3, ChunkMesh)>,
-    rx: Mutex<mpsc::Receiver<(IVec3, ChunkMesh)>>,
+    tx: mpsc::Sender<(IVec3, Mesh)>,
+    rx: Mutex<mpsc::Receiver<(IVec3, Mesh)>>,
 }
 
 impl Default for MeshChannel {
@@ -64,6 +66,17 @@ pub struct StreamingCenter(pub IVec3);
 /// Max terrain chunk-generation tasks spawned per frame (sorted closest
 /// first) so rapid flight over mountains never spikes frame time.
 const STREAM_SPAWN_BUDGET: usize = 24;
+
+/// Max dirty-chunk snapshots taken per frame. Each snapshot copies a 34³
+/// cells+light block under the world lock (~1.3 ms); capping keeps a burst of
+/// newly-lit chunks from spiking one frame — leftover dirty chunks wait a
+/// frame and are picked up on the next `queue_dirty_chunks` run.
+const SNAPSHOT_BUDGET: usize = 4;
+
+/// Max finished Lod0 meshes applied (spawn/replace `Mesh3d`) per frame. The
+/// vertex→`Mesh` conversion now happens in the mesh task; this only bounds the
+/// `Assets<Mesh>` inserts and entity updates on the main thread.
+const MESH_APPLY_BUDGET: usize = 16;
 
 /// Terrain generation streaming state: which chunks were requested and the
 /// channel carrying generated cell arrays back to the main world. Columns
@@ -202,31 +215,44 @@ fn stream_terrain(
     }
 }
 
-/// Inserts generated chunks into the world (marks them dirty for meshing).
-/// Already-meshed neighbors are re-dirtied too: a chunk meshed while a
-/// neighbor was missing emitted its boundary faces against the air halo, and
-/// once the neighbor lands those faces sit buried in solid ground, poking out
-/// as dark seam lines. Re-meshing the neighbor pair culls them. Vertical
-/// neighbors matter as much as horizontal ones now that columns stack.
+/// Drains generated chunks and spawns one background *insert + relight* task
+/// per arrival: `insert_chunk` runs the full skylight/blocklight relight
+/// (~1.4 ms) plus neighbor repair, which used to stall the main thread for
+/// every streamed chunk. The task holds the world lock for that single insert
+/// (bounded, and the same lock the main-thread phases already take), then
+/// re-dirties already-meshed neighbors too: a chunk meshed while a neighbor was
+/// missing emitted its boundary faces against the air halo, and once the
+/// neighbor lands those faces sit buried in solid ground, poking out as dark
+/// seam lines. Re-meshing the neighbor pair culls them. Vertical neighbors
+/// matter as much as horizontal ones now that columns stack. Chunks stay dark
+/// (unmeshable) until their task runs, so the mesh pipeline can never bake a
+/// lightless chunk.
 fn receive_terrain(world: Res<SharedWorld>, stream: Res<TerrainStream>) {
-    let mut world = world.0.lock().unwrap();
-    while let Ok((coord, cells)) = stream.rx.lock().unwrap().try_recv() {
+    let shared = world.0.clone();
+    let rx = stream.rx.lock().unwrap();
+    while let Ok((coord, cells)) = rx.try_recv() {
         let Some(cells) = cells else {
             continue; // AllAir: never inserted, never meshed.
         };
-        world.insert_chunk(Chunk::with_cells(coord, cells));
-        let neighbors: Vec<IVec3> = [
-            coord + IVec3::new(1, 0, 0),
-            coord + IVec3::new(-1, 0, 0),
-            coord + IVec3::new(0, 0, 1),
-            coord + IVec3::new(0, 0, -1),
-            coord + IVec3::new(0, 1, 0),
-            coord + IVec3::new(0, -1, 0),
-        ]
-        .into_iter()
-        .filter(|&n| world.is_loaded(n))
-        .collect();
-        world.mark_dirty(&neighbors);
+        let world = shared.clone();
+        AsyncComputeTaskPool::get()
+            .spawn(async move {
+                let mut world = world.lock().unwrap();
+                world.insert_chunk(Chunk::with_cells(coord, cells));
+                let neighbors: Vec<IVec3> = [
+                    coord + IVec3::new(1, 0, 0),
+                    coord + IVec3::new(-1, 0, 0),
+                    coord + IVec3::new(0, 0, 1),
+                    coord + IVec3::new(0, 0, -1),
+                    coord + IVec3::new(0, 1, 0),
+                    coord + IVec3::new(0, -1, 0),
+                ]
+                .into_iter()
+                .filter(|&n| world.is_loaded(n))
+                .collect();
+                world.mark_dirty(&neighbors);
+            })
+            .detach();
     }
 }
 
@@ -243,26 +269,29 @@ impl TerrainStream {
     }
 }
 
-/// Snapshots every dirty chunk and spawns a background meshing task for it.
-/// Dirty flags clear at snapshot time; later edits re-dirty and re-mesh.
+/// Snapshots up to `SNAPSHOT_BUDGET` dirty chunks and spawns a background
+/// meshing task for each. Dirty flags clear at snapshot time; later edits
+/// re-dirty and re-mesh. The task also converts to a Bevy `Mesh` so the main
+/// thread never walks vertex attributes.
 fn queue_dirty_chunks(world: Res<SharedWorld>, channel: ResMut<MeshChannel>) {
     let mut world = world.0.lock().unwrap();
-    for coord in world.dirty_chunk_coords() {
+    for coord in world.dirty_chunk_coords().into_iter().take(SNAPSHOT_BUDGET) {
         let padded = Arc::new(PaddedChunk::from_world(&world, coord));
         world.clear_dirty(coord);
         let tx = channel.tx.clone();
         AsyncComputeTaskPool::get()
             .spawn(async move {
                 let mesh = mesher::mesh_padded(&padded);
-                let _ = tx.send((coord, mesh));
+                let _ = tx.send((coord, to_bevy_mesh(&mesh)));
             })
             .detach();
     }
 }
 
-/// Applies finished meshes to chunk entities (spawn on first sight, replace
-/// the `Mesh3d` handle on updates). `pub` so the LOD manager can chain its
-/// ring transitions after this frame's Lod0 mesh arrivals.
+/// Applies up to `MESH_APPLY_BUDGET` finished meshes to chunk entities (spawn
+/// on first sight, replace the `Mesh3d` handle on updates). `pub` so the LOD
+/// manager can chain its ring transitions after this frame's Lod0 mesh
+/// arrivals.
 pub fn receive_meshes(
     channel: ResMut<MeshChannel>,
     mut commands: Commands,
@@ -270,8 +299,10 @@ pub fn receive_meshes(
     assets: Res<BlockAssets>,
     mut entities: ResMut<ChunkEntities>,
 ) {
-    while let Ok((coord, chunk_mesh)) = channel.rx.lock().unwrap().try_recv() {
-        let handle = meshes.add(to_bevy_mesh(&chunk_mesh));
+    let rx = channel.rx.lock().unwrap();
+    for _ in 0..MESH_APPLY_BUDGET {
+        let Ok((coord, mesh)) = rx.try_recv() else { break };
+        let handle = meshes.add(mesh);
         let origin = IVec3::new(
             coord.x * voxel_core::types::CHUNK_SIZE as i32,
             coord.y * voxel_core::types::CHUNK_SIZE as i32,

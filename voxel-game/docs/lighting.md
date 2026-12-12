@@ -33,7 +33,10 @@ and writes; the flood/darken machinery is shared.
    walk into unloaded space above the loaded stack.
 2. `scan_column` walks down from the top of the world and gives every air cell
    above (and including the first unobstructed run) level 15 — straight-down
-   skylight does **not** decay. The scan stops at the first solid cell.
+   skylight does **not** decay. The scan stops at the first solid cell. The
+   walk is chunk-wise (one world-map lookup per chunk-column, then direct
+   array access per cell), because a per-cell `world.get_cell` walk costs ~3
+   hash lookups per cell and dominated streamed-chunk insertion cost.
 3. `flood` then spreads those seeds sideways and upward with the usual −1 per
    step, so light bends around corners and into caves.
 

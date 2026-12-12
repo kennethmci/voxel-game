@@ -53,12 +53,17 @@ voxel-game/
 │                                  │ chunks whose light changed
  terrain: StreamingCenter ──► stream_terrain ──┤ (AsyncComputeTaskPool generates cells)
                                               ▼
- queue_dirty_chunks: snapshot dirty chunks into PaddedChunk (cells + light,
-                     under lock), spawn mesh_padded on AsyncComputeTaskPool
-                     (no locks) — bakes smooth light + AO into vertex colors
+ receive_terrain: spawn one insert+relight task per arrival on the compute
+ pool (locks the world for that single bounded insert; relight no longer runs
+ on the main thread)
+                                              ▼
+ queue_dirty_chunks: snapshot ≤4 dirty chunks/frame into PaddedChunk (cells
+                     + light, under lock), spawn mesh_padded + to_bevy_mesh
+                     on AsyncComputeTaskPool (no locks) — bakes smooth light
+                     + AO into vertex colors
                                               │ mpsc channel
                                               ▼
- receive_meshes: to_bevy_mesh + spawn/replace Mesh3d on chunk entities
+ receive_meshes: ≤16/frame meshes.add + spawn/replace Mesh3d on chunk entities
  lod_manager: plan_lod_transitions (ring plan, ≤16 coarse meshing tasks on
               the compute pool: override > live chunk > procedural) ──mpsc──►
               receive_lod_meshes (atomic Mesh3d swap per coarse coord) →
@@ -73,9 +78,11 @@ sky dome + cloud slab: same AtmosphereState (gradient, sun/moon/stars; clouds
 ```
 
 The world lives in `Arc<Mutex<VoxelWorld>>` (`SharedWorld`). Locks are held
-only for short main-thread phases (snapshot, insert); all heavy work (meshing,
-terrain gen) runs on the compute pool over pure data snapshots
-(`PaddedChunk`, `Vec<CellData>`) and returns results via `std::sync::mpsc`.
+only for short phases (snapshot under the main-thread lock; one bounded
+insert+relight per terrain-arrival task); all heavy work (meshing, terrain
+gen, relight) runs on the compute pool and returns results via `std::sync::
+mpsc`. Every receive path has a per-frame budget so arrival bursts spread
+across frames instead of spiking one.
 
 Lighting is computed in the core, never in the shader: `lighting.rs` keeps two
 4-bit channels per cell current on every edit, and the mesher converts them

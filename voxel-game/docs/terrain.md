@@ -90,8 +90,9 @@ lives in whichever vertical chunk contains the surface, not always `cy = 0`.
 macro-volume is air (sky stack). `sample_terrain_lod(coord, level, seed)` is
 the free-function entry point.
 
-The client streams via `Chunk::with_cells` + `VoxelWorld::insert_chunk` and
-drives coarse rings from the same `Arc<TerrainGenerator>`
+The client streams via `Chunk::with_cells` + `VoxelWorld::insert_chunk` (on a
+compute-pool task, so the insert-time relight never touches the main thread)
+and drives coarse rings from the same `Arc<TerrainGenerator>`
 (`client-world-sync.md`). `--seed N` on the CLI feeds `TerrainConfig.seed`.
 
 ## Test map

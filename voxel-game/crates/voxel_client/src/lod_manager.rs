@@ -29,7 +29,7 @@ use bevy::tasks::AsyncComputeTaskPool;
 
 use voxel_core::chunk::Chunk;
 use voxel_core::lod::{column_distance_sq, in_lod_disk, ChunkOverrideMap, LodChunk, LodLevel};
-use voxel_core::mesher::{self, ChunkMesh, LodMeshOptions, PaddedLodGrid};
+use voxel_core::mesher::{self, LodMeshOptions, PaddedLodGrid};
 use voxel_core::terrain::TerrainGenerator;
 use voxel_core::types::CHUNK_SIZE;
 
@@ -80,6 +80,10 @@ impl LodConfig {
 
 /// Max concurrent background coarse (Lod1..Lod3) meshing tasks.
 const COARSE_TASK_BUDGET: usize = 16;
+
+/// Max finished coarse meshes applied per frame (the rest wait in the channel;
+/// their coords stay `pending`, so the planner never re-queues them).
+const COARSE_APPLY_BUDGET: usize = 16;
 
 /// Horizontal neighbor offsets in [`LOD_SIDES`] order (`+X, -X, +Z, -Z`).
 const SIDE_DELTAS: [IVec3; 4] = [
@@ -153,10 +157,11 @@ impl LodMeshSig {
     }
 }
 
-/// One finished coarse chunk: signature, grid (for neighbor halos), and mesh.
-/// `None` grid means the whole 32³ macro-volume is air (sky stack) and the
-/// coord must not be rendered.
-type LodDone = (IVec3, LodMeshSig, Option<LodChunk>, Option<ChunkMesh>);
+/// One finished coarse chunk: signature, grid (for neighbor halos), and mesh
+/// (already converted to a Bevy `Mesh` in the task). `None` grid means the
+/// whole 32³ macro-volume is air (sky stack) and the coord must not be
+/// rendered.
+type LodDone = (IVec3, LodMeshSig, Option<LodChunk>, Option<Mesh>);
 
 /// Drives the concentric LOD rings around the streaming center.
 #[derive(Resource)]
@@ -446,14 +451,15 @@ fn queue_coarse_build(
                 &LodMeshOptions { scale: level.step() as f32, skirts },
             );
             inflight.fetch_sub(1, Ordering::Relaxed);
-            let _ = tx.send((coord, sig, Some(chunk), Some(mesh)));
+            let _ = tx.send((coord, sig, Some(chunk), Some(crate::world_sync::to_bevy_mesh(&mesh))));
         })
         .detach();
 }
 
-/// Applies finished coarse meshes: one entity per coord, `Mesh3d` replaced in
-/// place on level or boundary-signature changes (the old mesh stays visible
-/// until this frame).
+/// Applies finished coarse meshes (up to `COARSE_APPLY_BUDGET` per frame; the
+/// rest wait in the channel): one entity per coord, `Mesh3d` replaced in place
+/// on level or boundary-signature changes (the old mesh stays visible until
+/// this frame).
 fn receive_lod_meshes(
     center: Res<StreamingCenter>,
     chunk_entities: Res<ChunkEntities>,
@@ -466,13 +472,14 @@ fn receive_lod_meshes(
     let drained: Vec<LodDone> = {
         let rx = mgr.rx.lock().unwrap();
         let mut drained = Vec::new();
-        while let Ok(item) = rx.try_recv() {
+        for _ in 0..COARSE_APPLY_BUDGET {
+            let Ok(item) = rx.try_recv() else { break };
             drained.push(item);
         }
         drained
     };
     let center = center.0;
-    for (coord, sig, chunk, chunk_mesh) in drained {
+    for (coord, sig, chunk, mesh) in drained {
         mgr.pending.remove(&coord);
         // Discard completions that became irrelevant while in flight (moved
         // outside all rings, or already covered by a live Lod0 mesh).
@@ -481,13 +488,13 @@ fn receive_lod_meshes(
             Some(LodLevel::Lod0) if chunk_entities.map.contains_key(&coord) => continue,
             _ => {}
         }
-        let (Some(chunk), Some(chunk_mesh)) = (chunk, chunk_mesh) else {
+        let (Some(chunk), Some(mesh)) = (chunk, mesh) else {
             // Sky stack: remember it so the planner stops re-queueing it.
             mgr.air.insert(coord);
             continue;
         };
         mgr.air.remove(&coord);
-        let handle = meshes.add(crate::world_sync::to_bevy_mesh(&chunk_mesh));
+        let handle = meshes.add(mesh);
         mgr.cache.insert(coord, chunk);
         match mgr.entities.get(&coord).copied() {
             Some(entity) => {

@@ -121,6 +121,11 @@ struct ColumnScan {
 /// BFS gave it, except a stale `15` (the column just lost its path to the sky)
 /// which is cleared and reported so the darkness pass can drain what it used to
 /// light.
+///
+/// The walk is chunk-wise (topmost chunk first): one world-map lookup per
+/// chunk-column, then direct array access per cell. Walking cell-by-cell
+/// through `world.get_cell` costs ~3 hash lookups per cell and dominated the
+/// cost of every streamed chunk insertion.
 fn scan_column(
     world: &mut VoxelWorld,
     x: i32,
@@ -129,29 +134,44 @@ fn scan_column(
     touched: &mut Touched,
 ) -> ColumnScan {
     let mut scan = ColumnScan { lit: Vec::new(), darkened: Vec::new() };
+    if top <= world.min_y {
+        return scan;
+    }
+    let cs = CHUNK_SIZE as i32;
+    let (cx, cz) = (x.div_euclid(cs), z.div_euclid(cs));
+    let local_xz = IVec3::new(x.rem_euclid(cs), 0, z.rem_euclid(cs));
     let mut exposed = true;
-    for y in (world.min_y..top).rev() {
-        let pos = IVec3::new(x, y, z);
-        let Some(cell) = world.get_cell(pos) else {
-            // Unloaded cell above the loaded stack: treat as open sky.
-            continue;
-        };
-        let old = world.skylight_at(pos);
-        if !cell.is_air() {
-            if old != 0 {
-                set_level_of(world, pos, Channel::Skylight, 0, touched);
+    for cy in ((world.min_y).div_euclid(cs)..=(top - 1).div_euclid(cs)).rev() {
+        let ccoord = IVec3::new(cx, cy, cz);
+        let y_lo = world.min_y.max(cy * cs);
+        let y_hi = top.min((cy + 1) * cs);
+        let Some(chunk) = world.chunk_mut(ccoord) else { continue };
+        let mut changed = false;
+        for y in (y_lo..y_hi).rev() {
+            let local = local_xz + IVec3::Y * y.rem_euclid(cs);
+            let pos = IVec3::new(x, y, z);
+            let old = chunk.get_light(local).skylight();
+            if !chunk.get(local).is_air() {
+                if old != 0 {
+                    chunk.set_skylight(local, 0);
+                    changed = true;
+                    scan.darkened.push((pos, old));
+                }
+                exposed = false;
+            } else if exposed {
+                if old != MAX_LIGHT {
+                    chunk.set_skylight(local, MAX_LIGHT);
+                    changed = true;
+                    scan.lit.push(pos);
+                }
+            } else if old == MAX_LIGHT {
+                chunk.set_skylight(local, 0);
+                changed = true;
                 scan.darkened.push((pos, old));
             }
-            exposed = false;
-        } else if exposed {
-            if old != MAX_LIGHT {
-                world.set_skylight(pos, MAX_LIGHT);
-                touch(touched, pos);
-                scan.lit.push(pos);
-            }
-        } else if old == MAX_LIGHT {
-            set_level_of(world, pos, Channel::Skylight, 0, touched);
-            scan.darkened.push((pos, old));
+        }
+        if changed {
+            touched.insert(ccoord);
         }
     }
     scan
