@@ -151,8 +151,12 @@ pub struct PointerGrab(pub bool);
 fn grab_on_click(
     mouse: Res<ButtonInput<MouseButton>>,
     mut grab: ResMut<PointerGrab>,
+    ui: Option<Res<crate::hud::UiState>>,
     mut window: Single<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
+    if ui.as_deref().is_some_and(|u| u.settings_open) {
+        return;
+    }
     if !grab.0 && mouse.just_pressed(MouseButton::Left) {
         window.grab_mode = CursorGrabMode::Locked;
         window.visible = false;
@@ -166,22 +170,6 @@ fn grab_on_click(
 fn shot_mode() -> bool {
     static SHOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SHOT.get_or_init(|| std::env::var("VOXEL_SHOT").is_ok())
-}
-
-/// Escape (or gamepad Start) closes the game.
-fn exit_on_escape(
-    keys: Res<ButtonInput<KeyCode>>,
-    gamepads: Query<&Gamepad>,
-    mut commands: Commands,
-) {
-    let start = !shot_mode()
-        && gamepads
-            .iter()
-            .next()
-            .is_some_and(|g| g.digital().just_pressed(GamepadButton::Start));
-    if keys.just_pressed(KeyCode::Escape) || start {
-        commands.write_message(AppExit::Success);
-    }
 }
 
 pub fn build(app: &mut App) {
@@ -205,7 +193,6 @@ pub fn build(app: &mut App) {
                 gamepad_look,
                 grab_on_click,
                 apply_movement,
-                exit_on_escape,
                 landing_rumble,
                 update_streaming_center,
                 selection_gizmo,
@@ -224,8 +211,9 @@ pub fn build(app: &mut App) {
 fn mouse_look(
     mut players: Query<&mut Player>,
     mut motion: MessageReader<MouseMotion>,
+    ui: Option<Res<crate::hud::UiState>>,
 ) {
-    if shot_mode() {
+    if shot_mode() || ui.as_deref().is_some_and(|u| u.settings_open) {
         motion.clear();
         return;
     }
@@ -361,11 +349,14 @@ fn apply_movement(
     gamepads: Query<&Gamepad>,
     world: Res<SharedWorld>,
     mut players: Query<(&mut Player, &mut Transform)>,
-    mut selected: ResMut<SelectedSize>,
+    ui: Option<Res<crate::hud::UiState>>,
     mut last_a_tap: Local<f32>,
     underwater: Option<ResMut<crate::water::UnderwaterState>>,
     veg: Option<Res<crate::vegetation_manager::VegLodManager>>,
 ) {
+    if ui.as_deref().is_some_and(|u| u.settings_open) {
+        return;
+    }
     let dt = time.delta_secs().min(0.05);
     let Ok((mut player, mut transform)) = players.single_mut() else {
         return;
@@ -396,19 +387,6 @@ fn apply_movement(
     if keys.just_pressed(KeyCode::KeyF) || pad_hit(GamepadButton::West) {
         player.flying = !player.flying;
         player.velocity = Vec3::ZERO;
-    }
-    if keys.just_pressed(KeyCode::Digit1) {
-        selected.0 = BlockSize::S1;
-    } else if keys.just_pressed(KeyCode::Digit2) {
-        selected.0 = BlockSize::S2;
-    } else if keys.just_pressed(KeyCode::Digit3) {
-        selected.0 = BlockSize::S4;
-    } else if pad_hit(GamepadButton::North) {
-        selected.0 = match selected.0 {
-            BlockSize::S1 => BlockSize::S2,
-            BlockSize::S2 => BlockSize::S4,
-            BlockSize::S4 => BlockSize::S1,
-        };
     }
 
     // Horizontal input in the yaw plane. Camera looks along -Z rotated by yaw,
@@ -645,12 +623,17 @@ fn block_interaction(
     players: Query<&Transform, With<Player>>,
     world: Res<SharedWorld>,
     selected: Res<SelectedSize>,
+    hotbar: Option<Res<crate::hud::Hotbar>>,
+    ui: Option<Res<crate::hud::UiState>>,
     mut damage: ResMut<BlockDamage>,
     mut last_action: Local<f32>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    if ui.as_deref().is_some_and(|u| u.settings_open) {
+        return;
+    }
     let trigger = |button: GamepadButton| {
         gamepads
             .iter()
@@ -710,9 +693,11 @@ fn block_interaction(
     }
     if placing {
         if let Some(hit) = raycast::raycast(&world, t.translation, dir, 8.0) {
-            let anchor = raycast::placement_anchor(&hit, selected.0);
-            if !block_intersects_player(t.translation, anchor, selected.0.extent()) {
-                let _ = world.place_block(anchor, PLACE_BLOCK_ID, selected.0);
+            let place_size = hotbar.as_deref().map_or(selected.0, |h| h.size);
+            let place_id = hotbar.as_deref().map_or(PLACE_BLOCK_ID, |h| h.active_block_id());
+            let anchor = raycast::placement_anchor(&hit, place_size);
+            if !block_intersects_player(t.translation, anchor, place_size.extent()) {
+                let _ = world.place_block(anchor, place_id, place_size);
             }
         }
     }
@@ -825,7 +810,7 @@ fn crosshair_visibility(
 /// Top-left debug readout: exact camera position and look angles, so a
 /// shared screenshot pins down the vantage point for reproduction.
 #[derive(Component)]
-struct DebugHud;
+pub struct DebugHud;
 fn spawn_debug_hud(mut commands: Commands) {
     commands.spawn((
         Node {

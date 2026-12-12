@@ -431,3 +431,153 @@ pub fn cloud_noise_texture() -> Image {
     });
     image
 }
+
+/// Human-readable ASCII display name for a block ID (used by the hotbar toast).
+pub fn block_name(id: u16) -> &'static str {
+    match id {
+        1 => "Stone",
+        2 => "Dirt",
+        3 => "Grass",
+        4 => "Wood",
+        5 => "Lantern",
+        6 => "Glowstone",
+        7 => "Snow",
+        8 => "Cliff Rock",
+        9 => "Sand",
+        10 => "Water",
+        _ => "Unknown",
+    }
+}
+
+/// Procedural 32x32 isometric 3-face cube icon for the HUD hotbar, rendered
+/// from the same [`block_color`] + [`speckle`] palette as the in-world atlas.
+pub fn block_icon_image(id: u16) -> Image {
+    const S: u32 = 32;
+    let tint = block_color(id);
+    let mut data = vec![0u8; (S * S * 4) as usize];
+    let cx = 15.5f32;
+    let cy = 15.5f32;
+    let r = 12.0f32; // half-width of isometric hex
+    let hy = 6.2f32; // half-height of top diamond
+    let side_h = 12.0f32; // vertical height of side faces
+
+    for py in 0..S {
+        for px in 0..S {
+            let x = px as f32 - cx;
+            let y = py as f32 - cy;
+            // Top diamond centered at (0, -side_h/2)
+            let top_y = y + side_h * 0.5;
+            let in_top = (x.abs() / r + top_y.abs() / hy) <= 1.0;
+
+            // Left face: x in [-r, 0], top edge at y = -side_h/2 + hy*(1 + x/r)
+            let left_top = -side_h * 0.5 + hy * (1.0 + x / r);
+            let in_left = !in_top && x >= -r && x <= 0.0 && y >= left_top && y <= left_top + side_h;
+
+            // Right face: x in [0, r], top edge at y = -side_h/2 + hy*(1 - x/r)
+            let right_top = -side_h * 0.5 + hy * (1.0 - x / r);
+            let in_right = !in_top && x > 0.0 && x <= r && y >= right_top && y <= right_top + side_h;
+
+            let (shade, u, v) = if in_top {
+                let u = ((x / r + top_y / hy) * 0.5 + 0.5).clamp(0.0, 0.999);
+                let v = ((top_y / hy - x / r) * 0.5 + 0.5).clamp(0.0, 0.999);
+                (1.00f32, u, v)
+            } else if in_left {
+                let u = ((x + r) / r).clamp(0.0, 0.999);
+                let v = ((y - left_top) / side_h).clamp(0.0, 0.999);
+                (0.78f32, u, v)
+            } else if in_right {
+                let u = (x / r).clamp(0.0, 0.999);
+                let v = ((y - right_top) / side_h).clamp(0.0, 0.999);
+                (0.58f32, u, v)
+            } else {
+                continue;
+            };
+
+            let tx = (u * TEXTURE_SIZE as f32) as u32 % TEXTURE_SIZE;
+            let ty = (v * TEXTURE_SIZE as f32) as u32 % TEXTURE_SIZE;
+            let sp = speckle(tx, ty) as f32 / 255.0;
+            let i = ((py * S + px) * 4) as usize;
+            data[i] = (tint[0] * sp * shade * 255.0).clamp(0.0, 255.0) as u8;
+            data[i + 1] = (tint[1] * sp * shade * 255.0).clamp(0.0, 255.0) as u8;
+            data[i + 2] = (tint[2] * sp * shade * 255.0).clamp(0.0, 255.0) as u8;
+            data[i + 3] = 255;
+        }
+    }
+
+    let mut image = Image::new_fill(
+        Extent3d { width: S, height: S, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[0, 0, 0, 0],
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    );
+    image.data = Some(data);
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
+    image
+}
+
+/// 16x16 pixel-art golden sun icon for the HUD clock dial.
+pub fn sun_icon_image() -> Image {
+    const S: u32 = 16;
+    let mut data = vec![0u8; (S * S * 4) as usize];
+    for y in 0..S {
+        for x in 0..S {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let d = (dx * dx + dy * dy).sqrt();
+            let i = ((y * S + x) * 4) as usize;
+            if d <= 4.3 {
+                data[i] = 255;
+                data[i + 1] = 225;
+                data[i + 2] = 95;
+                data[i + 3] = 255;
+            } else if d <= 6.8 && (dx.abs() < 1.1 || dy.abs() < 1.1 || (dx.abs() - dy.abs()).abs() < 1.1) {
+                data[i] = 255;
+                data[i + 1] = 190;
+                data[i + 2] = 60;
+                data[i + 3] = 220;
+            }
+        }
+    }
+    let mut image = Image::new_fill(
+        Extent3d { width: S, height: S, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[0, 0, 0, 0],
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    );
+    image.data = Some(data);
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
+    image
+}
+
+/// 16x16 pixel-art silver crescent moon icon for the HUD clock dial.
+pub fn moon_icon_image() -> Image {
+    const S: u32 = 16;
+    let mut data = vec![0u8; (S * S * 4) as usize];
+    for y in 0..S {
+        for x in 0..S {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let d1 = (dx * dx + dy * dy).sqrt();
+            let d2 = ((dx - 2.6).powi(2) + (dy + 1.4).powi(2)).sqrt();
+            if d1 <= 5.2 && d2 > 4.2 {
+                let i = ((y * S + x) * 4) as usize;
+                data[i] = 220;
+                data[i + 1] = 232;
+                data[i + 2] = 252;
+                data[i + 3] = 255;
+            }
+        }
+    }
+    let mut image = Image::new_fill(
+        Extent3d { width: S, height: S, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[0, 0, 0, 0],
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    );
+    image.data = Some(data);
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
+    image
+}
