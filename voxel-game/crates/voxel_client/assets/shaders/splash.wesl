@@ -1,15 +1,18 @@
-// Ground splash rings — the second precipitation draw call.
+// Ground splashes — the second precipitation draw call.
 //
-// Pooled horizontal quads wrapped in a 24x24 XZ box around the camera (snapped
-// to whole cells so rings never shimmer with sub-cell camera motion). Each
-// quad's POSITION carries its seed `(rx, rz, extra) in [0,1)^3`, UV_0 its
-// corner. The vertex shader snaps `y` to `surf + 0.05` from the shared 64x64
-// roof-height map (so splashes land on the actual exposed surface — roofs
-// included), lifts that surface to the sea plane where the terrain sits below
-// it (water is not opaque, so the heightmap stops at the seabed), skips
-// surfaces far above the camera, and animates a staggered 0.35 s expanding-ring
-// phase (`fract(time * rate + hash)`). The fragment draws the ring band and
-// fades it out as it expands. Zero CPU cost.
+// Pooled quads wrapped in a 24x24 XZ box around the camera (snapped to whole
+// cells so rings never shimmer with sub-cell camera motion). Each quad's
+// POSITION carries its seed `(rx, rz, extra) in [0,1)^3`, UV_0 its corner.
+// The vertex shader snaps to `surf` from the shared 64x64 roof-height map (so
+// splashes land on the actual exposed surface — roofs included), lifts that
+// surface to the sea plane where the terrain sits below it (water is not
+// opaque, so the heightmap stops at the seabed), skips surfaces far above the
+// camera, and animates a staggered 0.35 s phase (`fract(time * rate + hash)`).
+//
+// The pool splits in two by seed hash: half draw flat expanding ground rings
+// (reads great from any elevated or steep view), half draw camera-facing
+// droplet crowns that pop up and fall back (the only thing that reads from a
+// standing eye level, where flat rings are edge-on and vanish). Zero CPU cost.
 
 import bevy_pbr::render::mesh_view_bindings as view_bindings;
 
@@ -42,6 +45,7 @@ struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) ring: vec2<f32>, // x = ring radius (phase), y = combined fade
+    @location(2) kind: f32,       // 0 = flat ground ring, 1 = camera-facing crown
 };
 
 @vertex
@@ -71,11 +75,28 @@ fn vertex(v: Vertex) -> VertexOutput {
         scale = 0.0;
     }
 
-    // Staggered expanding-ring phase.
+    // Staggered phase: rings expand, crowns pop up and fall back.
     let phase = fract(t * material.params.z + h);
-    let size = mix(0.15, 0.9, phase) * scale;
-    let world = vec3<f32>(p.x, surf + 0.05, p.y)
-        + vec3<f32>(v.corner.x * size, 0.0, v.corner.y * size);
+    let crown = select(0.0, 1.0, fract(h * 7.31) < 0.5);
+    out.kind = crown;
+
+    var world: vec3<f32>;
+    if (crown > 0.5) {
+        // Camera-facing droplet crown: billboard axes are the view matrix's
+        // world-space right/up rows (view_from_world is orthonormal, so the
+        // camera axes are its rotation rows, read off the matrix columns).
+        let vm = view_bindings::view.view_from_world;
+        let right = vec3<f32>(vm[0][0], vm[1][0], vm[2][0]);
+        let up = vec3<f32>(vm[0][1], vm[1][1], vm[2][1]);
+        let rise = sin(phase * 3.14159265) * 0.35;
+        let csz = mix(0.16, 0.05, phase) * scale;
+        world = vec3<f32>(p.x, surf + 0.04 + rise, p.y)
+            + right * (v.corner.x * csz) + up * (v.corner.y * csz);
+    } else {
+        let size = mix(0.15, 0.9, phase) * scale;
+        world = vec3<f32>(p.x, surf + 0.05, p.y)
+            + vec3<f32>(v.corner.x * size, 0.0, v.corner.y * size);
+    }
     out.clip_position = view_bindings::view.view_from_world * vec4<f32>(world, 1.0);
     out.uv = v.corner + vec2<f32>(0.5);
 
@@ -86,12 +107,17 @@ fn vertex(v: Vertex) -> VertexOutput {
 
 @fragment
 fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
-    // Expanding ring: a thin soft annulus at radius == phase within the quad,
-    // fading as it grows (the droplet crown collapsing back into the surface).
     let r = length(input.uv * 2.0 - 1.0);
-    let d = abs(r - input.ring.x);
-    let band = 1.0 - smoothstep(0.05, 0.16, d);
-    let a = band * input.ring.y * 1.0;
+    var a: f32;
+    if (input.kind > 0.5) {
+        // Droplet crown: a soft bright blob shrinking as it falls back.
+        a = max(0.0, 1.0 - r * r) * input.ring.y * 1.3;
+    } else {
+        // Expanding ring: a thin soft annulus at radius == phase within the
+        // quad, fading as it grows (the droplet crown collapsing back).
+        let d = abs(r - input.ring.x);
+        a = (1.0 - smoothstep(0.05, 0.16, d)) * input.ring.y;
+    }
     if (a < 0.004) {
         discard;
     }

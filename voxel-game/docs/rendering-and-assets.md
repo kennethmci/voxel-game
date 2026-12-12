@@ -229,13 +229,16 @@ Precipitation is 100% GPU-driven — two draw calls, zero per-particle CPU:
   tumbling flakes, and adds a lateral wobble. Near-lens, box-edge, and
   top-of-box fades hide the volume walls; the fragment draws a soft streak
   profile (`ax²·√ay`) tinted by fog/sun mix + lightning flash.
-- **Ground splashes** (`splash.wesl`): pooled horizontal quads wrapped in a
-  24×24 XZ box (snapped to whole cells so rings never shimmer under sub-cell
-  camera motion), snapped to `surf + 0.05` where `surf` is the heightmap roof
-  lifted to the sea plane wherever terrain sits below it (water is not opaque,
-  so the heightmap alone would bury ocean splashes at the seabed), animating
-  staggered thin expanding-ring phases (`fract(t·2.8 + hash)`); surfaces far
-  above the camera are skipped.
+- **Ground splashes** (`splash.wesl`): pooled quads wrapped in a 24×24 XZ box
+  (snapped to whole cells so rings never shimmer under sub-cell camera
+  motion), snapped to `surf + 0.05` where `surf` is the heightmap roof lifted
+  to the sea plane wherever terrain sits below it (water is not opaque, so
+  the heightmap alone would bury ocean splashes at the seabed); surfaces far
+  above the camera are skipped. The pool splits by seed hash: half draw flat
+  expanding thin rings (`fract(t·2.8 + hash)`), half draw camera-facing
+  droplet crowns that pop up ~0.35 units and fall back — flat rings are
+  edge-on (invisible) from a standing eye level, so the crowns are what make
+  splashes read at ground level.
 
 Quality: `WeatherQuality::{Low, Medium, High}` presets on `WeatherConfig`
 (streaks 2500/6000/8000, splashes 400/1000/2000) — switching swaps the two
