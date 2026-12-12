@@ -78,8 +78,8 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   have to line up, and every mistake is a runtime validation error.
 - Required bevy features beyond the spec list: `tonemapping_luts`,
   `zstd_rust`, `bevy_log` (+ `bevy_anti_alias`, `bevy_post_process`,
-  `bevy_image`, `bevy_ui_render`, `bevy_gilrs`) — see
-  `docs/bevy-020-gotchas.md` for why.
+  `bevy_image`, `bevy_ui_render`, `bevy_text`, `default_font`, `bevy_gilrs`)
+  — see `docs/bevy-020-gotchas.md` for why.
 - Smoke-test capture gate waits on wall-clock (5 s), not frames.
 - LOD: concentric rings Lod0–Lod3 (default radii 6/14/30/48 chunks,
   Chebyshev). Coarse grids downsample with a surface-biased rule (topmost

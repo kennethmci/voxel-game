@@ -26,6 +26,10 @@ build-and-toolchain.md for the full list):
   `bevy_ui_render` for `UiRenderPlugin`. This cost a long debug loop on the
   crosshair: pixel-scan the screenshot center before suspecting your own
   layout math.
+- **`bevy_text` + `default_font`** — needed for any UI `Text` (the debug HUD).
+  Under `default-features = false`, omitting `default_font` leaves text
+  silently invisible with no warnings. Also note the bundled FiraMono subset
+  omits `°`, so the HUD prints `deg`.
 - `bevy_gilrs` — gamepad support (GilrsPlugin auto-included in
   DefaultPlugins). Its `libudev-sys` build dep needs pkg-config to find
   libudev; this box has the runtime `.so.1` but no `libudev-dev` — see

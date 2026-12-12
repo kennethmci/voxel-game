@@ -29,14 +29,15 @@ cargo 1.100's `unused_workspace_dependencies` lint fires on the spec's
 
 ```
 bevy_asset, bevy_core_pipeline, bevy_pbr, bevy_render, bevy_state,
-bevy_window, bevy_winit, bevy_gizmos, bevy_ui, bevy_ui_render, bevy_gilrs,
-bevy_log, bevy_anti_alias, bevy_post_process, bevy_image, tonemapping_luts,
-zstd_rust, multi_threaded, png, x11, wayland
+bevy_window, bevy_winit, bevy_gizmos, bevy_ui, bevy_ui_render, bevy_text,
+default_font, bevy_gilrs, bevy_log, bevy_anti_alias, bevy_post_process,
+bevy_image, tonemapping_luts, zstd_rust, multi_threaded, png, x11, wayland
 ```
 
-Why each non-obvious one is there: see `bevy-020-gotchas.md`. Two easy to
-miss: `bevy_ui_render` (UI is invisible without it — `bevy_ui` alone is
-layout-only) and `bevy_gilrs` (gamepads).
+Why each non-obvious one is there: see `bevy-020-gotchas.md`. Easy to miss:
+`bevy_ui_render` (UI is invisible without it — `bevy_ui` alone is
+layout-only), `bevy_text` + `default_font` (HUD text is silently invisible
+without both), and `bevy_gilrs` (gamepads).
 
 ## libudev shim (gamepad builds, no sudo)
 
@@ -57,9 +58,9 @@ and rebuild with the env var.
 ## CLI
 
 ```
-cargo run -p voxel_client -- --smoke-test        # screenshot gate, exit 0
-cargo run -p voxel_client -- --smoke-test-lod    # LOD ring gate, exit 0
-cargo run -p voxel_client -- --seed 1234         # interactive, seeded terrain
+cargo run -p voxel_client -- --smoke-test           # screenshot gate, exit 0
+cargo run -p voxel_client -- --smoke-test-lod       # LOD ring gate, exit 0 (accepts --seed N)
+cargo run -p voxel_client -- --seed 1234            # interactive, seeded terrain
 ```
 
 ## Verification commands (in order)

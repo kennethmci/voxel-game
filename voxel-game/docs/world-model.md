@@ -39,6 +39,9 @@ removal find whole blocks without a separate block index.
   (`LANTERN = 5 → 14`, `GLOWSTONE = 6 → 15`).
 - `dirty: bool` set by `set`/`fill_box`/`new`/`with_cells`; consumed by the
   client mesh pipeline. `take_dirty()` reads-and-clears.
+- `modified: bool` set by `set` (not by `new`/`with_cells`/`fill_box`);
+  marks chunks that diverged from procedural terrain so the LOD manager
+  caches a coarse override before releasing Lod0 memory.
 - `with_cells(coord, cells)` builds from a pre-generated 32³ array (terrain).
 - `fill_box(min, max, data)` fills an inclusive local box. **Does not** touch
   light: bulk writers must call `world.relight_all()` (or `relight_chunk`)
@@ -90,12 +93,15 @@ also `mark_dirty` the chunks whose light moved. Light accessors:
 `get_light`, `skylight_at`, `blocklight_at`, `set_light`, `set_skylight`,
 `set_blocklight`. Details in `docs/lighting.md`.
 
-Other API: `is_loaded`, `ensure_chunk`, `chunk`/`chunk_mut`, `chunk_coords`,
-`is_air_at`, `get_cell` (None if unloaded), `dirty_chunk_coords`, `clear_dirty`.
+Other API: `is_loaded`, `ensure_chunk`, `insert_chunk`, `remove_chunk` (drops
+raw 32³ memory for LOD unloading), `chunk`/`chunk_mut`, `chunk_coords`,
+`is_air_at`, `get_cell` (None if unloaded), `dirty_chunk_coords`,
+`clear_dirty`, `mark_dirty`.
 
 ## Test map (`cargo test -p voxel_core`)
 
 - types: offset pack roundtrip (all 64 combos), `from_u8` rejects 0/3.
-- chunk: index uniqueness, get/set dirty semantics, light nibble packing.
+- chunk: index uniqueness, get/set dirty semantics, `modified` flag (`set` vs
+  `fill_box`), light nibble packing, emission table.
 - world: cross-chunk S4 placement + neighbor remesh, overlap rejection,
-  full S³ removal, atomicity, height bounds.
+  full S³ removal, `remove_chunk`, atomicity, height bounds.

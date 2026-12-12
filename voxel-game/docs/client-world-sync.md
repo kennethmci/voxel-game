@@ -19,9 +19,11 @@ material and the day-night cycle are registered by whoever owns the world.
 | `StreamingCenter` | chunk coord terrain streaming orbits (player system writes it) |
 | `TerrainStream` | config + `radius` (= Lod0 radius) + `generated: HashSet` + `mpsc` of `(IVec3, Vec<CellData>)`; `forget(coord)` drops a coord from `generated` so the LOD manager can re-stream a chunk after releasing its Lod0 memory |
 
-## System order (Update, chained)
+## System order (Update)
 
-`stream_terrain → receive_terrain → queue_dirty_chunks → receive_meshes`
+Two independent chains:
+- `queue_dirty_chunks → receive_meshes`
+- `stream_terrain → receive_terrain` (only when `terrain` is `Some`)
 
 ### Mesh pipeline
 
@@ -43,7 +45,8 @@ material and the day-night cycle are registered by whoever owns the world.
    `generate_chunk_cells` on the compute pool, send back.
 2. **`receive_terrain`** — drain and `world.insert_chunk(Chunk::with_cells(..))`;
    `insert_chunk` relights the new chunk against its loaded neighbors and marks
-   everything dirty, so the mesh pipeline picks it up the same frame.
+   affected chunks dirty, so the mesh pipeline picks them up on its next
+   `queue_dirty_chunks` run.
 
 There is no unloading in `world_sync` itself — chunk retirement lives in the
 LOD manager (`unload_far_lod0`, see `lod.md`), which releases Lod0 memory

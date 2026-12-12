@@ -102,7 +102,7 @@ the smoke harness).
 Distant chunks are meshed from `LodChunk` macro-grids (`voxel_core::lod`)
 with the same greedy cover, at `scale = level.step()`:
 
-- `LightGrid` is a small trait (`get_cell` / `get_light` at padded coords)
+- `LightGrid` is a small trait (`solid_at` / `light_at` at padded coords)
   implemented by both `PaddedChunk` and `PaddedLodGrid`, so `corner_light`,
   AO and smooth light are shared verbatim.
 - `PaddedLodGrid::from_chunk(&LodChunk, [Option<&LodChunk>; 4])` builds a

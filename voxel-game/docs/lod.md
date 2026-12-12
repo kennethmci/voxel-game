@@ -72,9 +72,9 @@ before regenerating procedurally, so built megastructures stay visible.
   over a huge patch, so side/top contrast shrinks — otherwise every
   quantization step reads as a dark contour line).
 - **Border skirts** (`skirts: [bool; 4]`, `LOD_SIDES` order): sides facing a
-  finer ring extrude a downward quad (hangs `SKIRT_DROP = 0.5·scale` below
-  the bottommost exposed cell of each boundary column) to seal T-junction
-  cracks where the finer surface is lower.
+  finer ring extrude a downward quad (hangs `SKIRT_DROP · scale` with
+  `SKIRT_DROP = 0.5` below the bottommost exposed cell of each boundary
+  column) to seal T-junction cracks where the finer surface is lower.
 - **Seam nudge**: boundary faces on skirted sides are pushed `SEAM_NUDGE =
   0.05` outward so the coarse face wins the depth test against coplanar
   finer-ring faces instead of z-fighting.
@@ -117,7 +117,8 @@ identically.
 
 - `cargo test -p voxel_core` — downsampling surface bias, chain equality,
   solid threshold + top-layer rule, light aggregation, override map,
-  `mesh_lod` scale/UV/skirt/merge/halo gates.
+  direct coarse sampling (grass crust at every level, no valley air holes),
+  and `mesh_lod` scale/UV/skirt/merge/halo gates.
 - `cargo run -p voxel_client -- --smoke-test-lod` → `smoke_test_lod.png`:
   terrain must roll unbroken through Lod0→Lod3 into a fog-faded horizon, no
   magenta, no cracks at ring boundaries (see `smoke-test.md`).

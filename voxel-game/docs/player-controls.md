@@ -40,6 +40,21 @@ every move candidate collides), walk mode, yaw 45°.
   longer bury you inside the new block. Placement also repeats at 4/s
   while held.
 
+## Mining & break visuals
+
+- **Crack overlay**: while a block is being mined, a slightly oversized
+  (×1.004) alpha-blended cube with a procedural crack texture
+  (`textures::crack_texture(stage)`, stages 0–2, `unlit`) wraps the block.
+  Stage = hits taken − 1, so the first hit shows the lightest crack pattern.
+  The overlay hides when damage decays.
+- **Break debris** (`debris.rs`): destroying a block spawns 4 quarter-size
+  cubes (one per quadrant, random rotation + outward/upward velocity, tinted
+  with `block_color(id)`). They fall with gravity, axis-separated AABB
+  collision vs the voxel grid (bounce 0.3, friction on ground contact),
+  spin with damped angular velocity, and once settled (speed < 0.25 for
+  0.4 s) fade out over 0.6 s and despawn. Hard 12 s lifetime cap prevents
+  leaks. Per-piece materials exist only to animate alpha.
+
 ## Gamepad bindings (Xbox 360-style, via `bevy_gilrs`)
 
 | input | action |
@@ -86,19 +101,6 @@ Text rendering needs the `bevy_text` + `default_font` bevy features (with
 `bevy-020-gotchas.md`). The `°` glyph is missing from the FiraMono subset,
 hence `deg`.
 
-- **Crack overlay**: while a block is being mined, a slightly oversized
-  (×1.004) alpha-blended cube with a procedural crack texture
-  (`textures::crack_texture(stage)`, stages 0–2, `unlit`) wraps the block.
-  Stage = hits taken − 1, so the first hit shows the lightest crack pattern.
-  The overlay hides when damage decays.
-- **Break debris** (`debris.rs`): destroying a block spawns 4 quarter-size
-  cubes (one per quadrant, random rotation + outward/upward velocity, tinted
-  with `block_color(id)`). They fall with gravity, axis-separated AABB
-  collision vs the voxel grid (bounce 0.3, friction on ground contact),
-  spin with damped angular velocity, and once settled (speed < 0.25 for
-  0.4 s) fade out over 0.6 s and despawn. Hard 12 s lifetime cap prevents
-  leaks. Per-piece materials exist only to animate alpha.
-
 ## Constants (player.rs)
 
 `GRAVITY 24`, `JUMP_SPEED 8`, `FLY_SPEED 20`, `WALK_SPEED 6`,
@@ -115,13 +117,14 @@ hence `deg`.
    `visible = false`, and flips `PointerGrab`.
 4. `apply_movement` — wish-velocity from keys **and left stick** (stick
    magnitude via `analog_magnitude` scales speed 0–1; keyboard is digital
-   1.0, both active takes the max); fly: direct 3-axis velocity; walk: gravity + jump. Double-tapping A (within `DOUBLE_TAP_WINDOW` 0.25 s)
-    toggles fly and is consumed so a triple-tap can't toggle twice. Integrate
-    **axis-by-axis** with
-   `box_collides` (AABB vs solid cells, ±0.3 x/z, feet..feet+1.8 y) so you
-   slide along walls; downward collision sets `grounded` and records
-   `impact_speed` for the rumble system. Also handles fly toggle (F/X),
-   size select (1/2/3, Y cycles), and gamepad jump/up/down.
+   1.0, both active takes the max); fly: direct 3-axis velocity; walk:
+   gravity + jump. Double-tapping A (within `DOUBLE_TAP_WINDOW` 0.25 s)
+   toggles fly and is consumed so a triple-tap can't toggle twice.
+   Integrate **axis-by-axis** with `box_collides` (AABB vs solid cells,
+   ±0.3 x/z, feet..feet+1.8 y) so you slide along walls; downward collision
+   sets `grounded` and records `impact_speed` for the rumble system. Also
+   handles fly toggle (F/X), size select (1/2/3, Y cycles), and gamepad
+   jump/up/down.
 5. `exit_on_escape` — `Escape` or gamepad Start → `AppExit::Success`.
 6. `landing_rumble` — if `impact_speed > 6`, write
    `GamepadRumbleRequest::Add` (120 ms, intensity `impact/30` clamped
@@ -135,23 +138,29 @@ hence `deg`.
    place) work regardless of grab state. Rate-limited to 4 actions/s while
    held. Break: raycast → decrement `BlockDamage` for `hit.block_anchor`
    (fresh target restarts at `hits_to_break(size)`); at 0 hits left →
-   `remove_block_at(hit_cell)` and clear the damage state. The break spawns
-  debris (see below) tinted with the block's palette color. Place:
-   `placement_anchor(hit, SelectedSize)` → skipped if the block would
-   intersect the player box, else `place_block(anchor, 1, size)` (other
-   errors silently ignored, e.g. obstructed).
-10. `crosshair_visibility` — crosshair `Visibility` follows `PointerGrab`.
+   `remove_block_at(hit_cell)` and clear the damage state, spawning break
+   debris (`debris::spawn_break`) tinted with the block's palette color.
+   Place: `placement_anchor(hit, SelectedSize)` → skipped if the block
+   would intersect the player box, else `place_block(anchor, 1, size)`
+   (other errors silently ignored, e.g. obstructed).
+10. `crack_overlay` — positions and scales the crack cube over the actively
+    mined block and advances its stage (0–2), hiding it once damage decays.
+11. `crosshair_visibility` — crosshair `Visibility` follows `PointerGrab`.
+12. `update_debug_hud` — updates the top-left position, chunk, yaw/pitch,
+    and smoothed FPS text.
 
+Startup spawns the crosshair, crack overlay, and debug HUD
+(`spawn_crosshair`, `spawn_crack_overlay`, `spawn_debug_hud`).
+`debris::build(app)` also registers `debris_physics` (unchained `Update`).
 All world access goes through `SharedWorld`'s mutex, locked per system,
 never across systems.
 
 ## Notes / known simplifications
 
-- No unloading, no chunk streaming out, no collision against unloaded chunks
-  (they read as air — you can fall through ungenerated terrain in walk mode).
+- No collision against unloaded chunks (they read as air — you can fall
+  through ungenerated terrain in walk mode). Chunk unloading beyond the
+  Lod0 radius is handled by `lod_manager::unload_far_lod0`.
 - Placement material is hardcoded stone (id 1); a hotbar would extend
   `SelectedSize` into a (id, size) selection.
 - No mouse un-grab path (Escape quits instead); re-grab is not needed since
   the cursor stays hidden once grabbed.
-- Gamepad triggers fire continuous break/place at frame rate (same as
-  holding a mouse button); no repeat-rate limiting.

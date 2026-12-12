@@ -82,13 +82,14 @@ Bevy fog and tonemapping are applied under `@if(DISTANCE_FOG)` /
 
 ## Day-night cycle (`material::DayNight`)
 
-Resource with `day_length_secs` (0 = frozen) and normalized `time` (0
-midnight, 0.25 sunrise, 0.5 noon). `advance_day_night` ticks it;
-`sync_day_night` converts it through the pure functions `sun_color_at`,
-`torch_color_at`, `min_ambient_at` and writes them into the material asset
-(only when a value actually changed, so the asset isn't re-uploaded every
-frame). It also mirrors the sun onto the scene's `DirectionalLight` so the
-`StandardMaterial` props (debris, crack overlay) fade with the sky.
+Resource with `day_length_secs` (default 240 s; 0 = frozen) and normalized
+`time` (default 0.32; 0 midnight, 0.25 sunrise, 0.5 noon). `advance_day_night`
+ticks it; `sync_day_night` converts it through the pure functions
+`sun_color_at`, `torch_color_at`, `min_ambient_at` and writes them into the
+material asset (only when a value actually changed, so the asset isn't
+re-uploaded every frame). It also mirrors the sun onto the scene's
+`DirectionalLight` so lit `StandardMaterial` props (break debris) fade with
+the sky.
 
 Calibration: at the zenith a fully sky-lit, unoccluded top face lands at ≈1.0
 linear. Pushing the sun above that blows out the AO gradients through the
@@ -102,8 +103,9 @@ The smoke test uses `DayNight::frozen(0.5)` so the PNG is stable.
 
 Bevy's own lighting no longer touches the terrain: chunks are lit by the
 vertex channels. `DirectionalLight` + `GlobalAmbientLight { brightness: 350 }`
-remain for the debris/crack `StandardMaterial` props, and `sync_day_night`
-drives the directional light's color and illuminance.
+remain for lit `StandardMaterial` props (break debris; the crack overlay uses
+`unlit: true`), and `sync_day_night` drives the directional light's color and
+illuminance.
 
 ## Sky & fog (interactive mode only)
 

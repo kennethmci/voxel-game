@@ -54,5 +54,8 @@ chunk rates; cache a `Perlin` in the config if generation ever hot-paths.
 - Clamp bounds hold over a 64×64 scan.
 - LOD: coarse grid agrees with the Lod0 heightmap per macro-column (solid
   below the surface center, air above), the topmost solid macro-cell keeps
-  the grass crust + full skylight, and `sample_terrain_lod` matches
+  the grass crust + full skylight across Lod1–Lod3
+  (`coarse_crust_is_grass_at_every_level`), valleys near `min_height` never
+  punch fully-air columns (`coarse_columns_never_punch_holes`), every
+  `LodLevel` produces valid terrain, and `sample_terrain_lod` matches
   `generate_lod_chunk` for the same seed.

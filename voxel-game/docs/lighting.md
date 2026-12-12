@@ -28,8 +28,9 @@ and writes; the flood/darken machinery is shared.
 
 ### Skylight
 
-1. `sky_tops` / `column_top` find, per `(x, z)` column, the highest solid
-   cell among loaded chunks.
+1. `sky_tops` / `column_top` find, per `(cx, cz)` chunk column, the highest
+   loaded chunk top `((c.y + 1) * 32).min(world.max_y)`, so column scans never
+   walk into unloaded space above the loaded stack.
 2. `scan_column` walks down from the top of the world and gives every air cell
    above (and including the first unobstructed run) level 15 — straight-down
    skylight does **not** decay. The scan stops at the first solid cell.
@@ -66,8 +67,8 @@ filters that to loaded chunks: that list is the caller's dirty list.
 |---|---|
 | `relight_all(world)` | zeroes every loaded chunk's light, re-runs both channels from scratch, returns the touched chunks. The sledgehammer; correct by construction. |
 | `relight_chunk(world, coord)` | lights one freshly inserted chunk and repairs the light across its borders (used by `insert_chunk`, i.e. terrain streaming). |
-| `on_place(world, anchor, size, block_id)` | incremental: column re-scan for the block's `(x,z)` footprint, darkness pass under the new occlusion, then re-flood from every still-lit neighbor. |
-| `on_remove(world, cells)` | incremental: darkness pass over the freed volume, then re-flood from the boundary. |
+| `on_place(world, anchor, size, block_id, touched)` | incremental: zeroes light (keeps own emission) on placed cells, rescans the `(x, z)` footprint for skylight, runs darkness passes for both channels, then re-floods from surviving boundaries and new emitters; records affected chunks in `touched`. |
+| `on_remove(world, anchor, size, removed_id, touched)` | incremental: clears freed cells' light, rescans the `(x, z)` footprint for skylight, runs darkness passes for both channels (draining removed emitters' pools), then re-floods from neighboring lit cells and newly exposed sky; records affected chunks in `touched`. |
 
 `VoxelWorld` wires these in so callers cannot forget them:
 
@@ -78,9 +79,11 @@ filters that to loaded chunks: that list is the caller's dirty list.
   chunks whose light changed, so anything that writes cells directly
   (`Chunk::fill_box`, terrain import) still remeshes after a manual relight.
 
-All four return the chunk coords whose light changed; the mutation methods
-merge that into their own dirty list, so a chunk that only got *darker* is
-remeshed exactly like one that got geometry.
+`relight_all` and `relight_chunk` return `Vec<IVec3>` of the chunks whose
+light changed; `on_place` and `on_remove` populate the caller's `touched` set,
+which `place_block` and `remove_block_at` merge into their returned dirty
+list, so a chunk that only got *darker* is remeshed exactly like one that got
+geometry.
 
 ## Ordering rule for incremental edits
 

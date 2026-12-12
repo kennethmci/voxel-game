@@ -27,7 +27,8 @@ voxel-game/
 │           ├── world_sync.rs   # async mesh pipeline + terrain streaming
 │           ├── lod_manager.rs  # concentric LOD ring scheduler + fog sync
 │           ├── material.rs     # VoxelLightMaterial + day-night cycle
-│           ├── player.rs       # first-person controller + interaction
+│           ├── player.rs       # first-person controller + interaction + HUD
+│           ├── debris.rs       # break debris physics + fade-out
 │           ├── textures.rs     # block texture array + color palette
 │           └── smoke_test.rs   # deterministic screenshot harness
 └── docs/                       # this folder
@@ -77,13 +78,17 @@ into per-vertex values. The client only tints them with the day-night colors.
 
 ## System order (Update, per chain)
 
-1. `player`: mouse_look → apply_movement → update_streaming_center →
-   selection_gizmo → block_interaction
-2. `world_sync`: stream_terrain → receive_terrain → queue_dirty_chunks →
-   receive_meshes
-3. `lod_manager` (after `receive_meshes`): plan_lod_transitions →
-   receive_lod_meshes → unload_far_lod0 → sync_lod_fog
-4. `material`: advance_day_night → sync_day_night
+1. `player`: `mouse_look` → `gamepad_look` → `grab_on_click` →
+   `apply_movement` → `exit_on_escape` → `landing_rumble` →
+   `update_streaming_center` → `selection_gizmo` → `block_interaction` →
+   `crack_overlay` → `crosshair_visibility` → `update_debug_hud`
+   (+ `debris::debris_physics` unchained)
+2. `world_sync` (two separate chains):
+   - `queue_dirty_chunks` → `receive_meshes`
+   - `stream_terrain` → `receive_terrain` (when terrain streaming is enabled)
+3. `lod_manager` (after `receive_meshes`): `plan_lod_transitions` →
+   `receive_lod_meshes` → `unload_far_lod0` → `sync_lod_fog`
+4. `material`: `advance_day_night` → `sync_day_night`
 
 ## Detailed docs
 
