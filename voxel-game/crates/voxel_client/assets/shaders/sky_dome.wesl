@@ -116,14 +116,16 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
         sky = sky + material.sun_disc_color.rgb * beam;
     }
 
-    // Moon: disc on moon_dir with an analytic terminator cap for the phase
-    // (fullness 1 lights the whole disc, 0 hides it).
+    // Moon: crisp transiting disc + soft silver-blue halo on moon_dir with an
+    // analytic terminator cap for the phase (fullness 1 lights the whole disc).
     let md = dot(dir, material.moon.xyz);
-    let cos_r = 0.99945;
-    let term = mix(1.0, cos_r - 0.0012, material.moon.w);
-    let moon_disc = smoothstep(cos_r - 0.0008, cos_r + 0.0002, md);
-    let moon_lit = smoothstep(term, term + 0.0012, md);
-    sky = sky + vec3<f32>(0.72, 0.78, 0.95) * moon_disc * moon_lit * material.params.z;
+    let cos_r = 0.9988;
+    let term = mix(1.0, cos_r - 0.0018, material.moon.w);
+    let moon_disc = smoothstep(cos_r - 0.0007, cos_r + 0.0002, md);
+    let moon_lit = smoothstep(term, term + 0.0014, md);
+    let moon_halo = (pow(max(md, 0.0), 90.0) * 0.26 + pow(max(md, 0.0), 16.0) * 0.06)
+        * smoothstep(-0.04, 0.06, material.moon.y);
+    sky = sky + vec3<f32>(0.86, 0.91, 1.05) * (moon_disc * moon_lit * 1.65 + moon_halo) * material.params.z;
 
     // Stars: hash cells of the unit sphere so they never stretch; twinkle over
     // time; only above the horizon and only when star visibility > 0.

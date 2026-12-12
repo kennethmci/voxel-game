@@ -114,23 +114,24 @@ fn wave_slope(world_xz: vec2<f32>) -> vec2<f32> {
 @if(VIEW_TRANSMISSION_TEXTURE && DEPTH_PREPASS)
 fn trace_ssr(world_pos: vec3<f32>, reflect_dir: vec3<f32>, view_dir: vec3<f32>, dist: f32) -> vec4<f32> {
     let steps = i32(material.params4.z + 0.5);
-    if (steps <= 0 || material.params4.w <= 0.001 || dist > 260.0) {
+    if (steps <= 0 || material.params4.w <= 0.001 || dist > 480.0) {
         return vec4<f32>(0.0);
     }
     // Fade out rays pointing back toward the camera (occluded in screen space).
-    let cam_facing = 1.0 - smoothstep(0.25, 0.72, dot(reflect_dir, view_dir));
+    let cam_facing = 1.0 - smoothstep(0.30, 0.78, dot(reflect_dir, view_dir));
     if (cam_facing <= 0.001) {
         return vec4<f32>(0.0);
     }
 
     let tex_size = vec2<f32>(textureDimensions(view_bindings::view_transmission_texture));
-    let origin = world_pos + vec3<f32>(0.0, 0.08, 0.0);
-    // Subtle per-pixel jitter reduces banding on coarse steps.
+    let origin = world_pos + vec3<f32>(0.0, 0.10, 0.0);
     let jitter = fract(sin(dot(world_pos.xz, vec2<f32>(12.9898, 78.233))) * 43758.5453);
 
+    // Geometric step growth reaches 650+ blocks so distant mountains across wide
+    // lakes are caught cleanly while nearby shores keep fine precision.
     var t_prev = 0.0;
-    var t_curr = 0.25 + jitter * 0.25;
-    var step_len = 0.45;
+    var t_curr = 0.35 + jitter * 0.35;
+    var step_len = 0.65;
     var hit = false;
     var hit_uv = vec2<f32>(0.0);
 
@@ -151,9 +152,8 @@ fn trace_ssr(world_pos: vec3<f32>, reflect_dir: vec3<f32>, view_dir: vec3<f32>, 
             let scene_d = linear_depth(raw_scene);
             let ray_d = linear_depth(ndc.z);
             let diff = ray_d - scene_d;
-            let thickness = max(step_len * 2.2, 1.4);
+            let thickness = max(step_len * 2.8, 2.5);
             if (diff > 0.02 && diff < thickness) {
-                // Binary refinement between t_prev and t_curr for crisp silhouettes.
                 var lo = t_prev;
                 var hi = t_curr;
                 var best_uv = uv;
@@ -179,8 +179,8 @@ fn trace_ssr(world_pos: vec3<f32>, reflect_dir: vec3<f32>, view_dir: vec3<f32>, 
 
         t_prev = t_curr;
         t_curr = t_curr + step_len;
-        step_len = step_len * 1.11 + 0.08;
-        if (t_curr > 160.0) {
+        step_len = step_len * 1.18 + 0.22;
+        if (t_curr > 700.0) {
             break;
         }
     }
@@ -189,9 +189,9 @@ fn trace_ssr(world_pos: vec3<f32>, reflect_dir: vec3<f32>, view_dir: vec3<f32>, 
         return vec4<f32>(0.0);
     }
 
-    let edge_x = smoothstep(0.0, 0.08, hit_uv.x) * smoothstep(1.0, 0.92, hit_uv.x);
-    let edge_y = smoothstep(0.0, 0.08, hit_uv.y) * smoothstep(1.0, 0.92, hit_uv.y);
-    let dist_fade = 1.0 - smoothstep(160.0, 260.0, dist);
+    let edge_x = smoothstep(0.0, 0.06, hit_uv.x) * smoothstep(1.0, 0.94, hit_uv.x);
+    let edge_y = smoothstep(0.0, 0.06, hit_uv.y) * smoothstep(1.0, 0.94, hit_uv.y);
+    let dist_fade = 1.0 - smoothstep(320.0, 480.0, dist);
     let conf = edge_x * edge_y * cam_facing * dist_fade * material.params4.w;
     if (conf <= 0.001) {
         return vec4<f32>(0.0);
@@ -234,9 +234,10 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
         n_eff = normalize(vec3<f32>(-slope.x * 8.0 * tilt, 1.0, -slope.y * 8.0 * tilt));
     }
 
-    // Schlick Fresnel (water F0 = 0.02).
+    // Schlick Fresnel with a gentle calm-lake grazing boost so reflected
+    // mountains across lakes stay clearly legible even at mid viewing angles.
     let nv = max(dot(n_eff, v), 0.0);
-    let fresnel = clamp(material.params2.z + material.params2.w * pow(1.0 - nv, 5.0), 0.0, 1.0);
+    let fresnel = clamp(0.08 + 0.90 * pow(1.0 - nv, 4.0), 0.0, 0.96);
 
     // Sky reflection: gradient along the reflected ray's height, plus a tight
     // sun/moon glitter lobe (sparkle gain is a quality knob).

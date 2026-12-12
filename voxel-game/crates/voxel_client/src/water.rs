@@ -381,11 +381,23 @@ fn sync_water_material(
     let Some(mut mat) = materials.get_mut(&assets.material) else { return };
     let quality = config.quality;
 
-    // Same lighting body the block material / shadow map track.
+    // Same lighting body the block material / shadow map track. At night,
+    // boost the moon's specular reflection so a silver moonlight path shimmers
+    // across lakes as the moon transits the sky.
     let day_w = smoothstep(-0.05, 0.10, state.sun_elevation);
     let track = if day_w >= 0.5 { state.sun_dir } else { state.moon_dir };
-    let strength = if day_w >= 0.5 { day_w } else { 0.25 * state.star_visibility };
+    let moon_vis = smoothstep(-0.02, 0.08, state.moon_dir.y);
+    let strength = if day_w >= 0.5 {
+        day_w
+    } else {
+        0.78 * state.star_visibility * moon_vis * (0.45 + 0.55 * state.moon_fullness)
+    };
     let want_sun_dir = Vec4::new(track.x, track.y, track.z, strength);
+    let want_sun_color = if day_w >= 0.5 {
+        state.sun_light_color
+    } else {
+        LinearRgba::new(0.58, 0.70, 0.95, 1.0)
+    };
 
     // Mirror the block material's current fog band (its owners are
     // `lod_manager` + `sync_underwater_fog`, never this system).
@@ -443,8 +455,8 @@ fn sync_water_material(
     if mat.sun_dir != want_sun_dir {
         mat.sun_dir = want_sun_dir;
     }
-    if mat.sun_color != state.sun_light_color {
-        mat.sun_color = state.sun_light_color;
+    if mat.sun_color != want_sun_color {
+        mat.sun_color = want_sun_color;
     }
     if mat.sky_zenith != want_zenith {
         mat.sky_zenith = want_zenith;

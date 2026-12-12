@@ -171,9 +171,24 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     // roughness) and visibly darker albedo while rain-soaked, dry cave
     // interiors (skylight < 0.6) stay untouched.
     let sky_exposed = smoothstep(0.6, 0.95, input.light.r) * step(0.5, n0.y);
-    let wet = material.params0.z * sky_exposed;
+    let sea_y = material.params2.z - 3.0;
+    // Wet shoreline collar: 1.5 blocks above sea_level where lake water meets
+    // sand and rock stays subtly damp and darkened.
+    let shore_wet = select(
+        0.0,
+        smoothstep(sea_y + 1.6, sea_y + 0.05, input.world_position.y)
+            * smoothstep(sea_y - 0.5, sea_y + 0.1, input.world_position.y),
+        material.fog_start < 1e8,
+    );
+    let wet = max(material.params0.z * sky_exposed, shore_wet * 0.72);
     var roughness = clamp(mix(pbr.b, 0.14, wet), 0.05, 1.0);
-    var albedo_rgb = albedo.rgb * mix(1.0, 0.80, wet);
+    // World-space tonal micro-variation breaks up large uniform hillsides.
+    var tone_var = 1.0;
+    if (material.fog_start < 1e8) {
+        let tn = textureSampleLevel(cloud_noise, cloud_sampler, input.world_position.xz * 0.014, 0.0).r;
+        tone_var = mix(0.92, 1.07, tn);
+    }
+    var albedo_rgb = albedo.rgb * tone_var * mix(1.0, 0.79, wet);
 
     // Subtle rain puddles (`params2.x`): form on sky-exposed flat ground during
     // rain and physically shrink inward over 20s after rain stops by raising
@@ -287,6 +302,20 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let emissive = albedo_rgb * pbr.a * material.params0.w;
 
     var surface_rgb = albedo_rgb * (lit + indirect + block_term) + spec_light + emissive;
+    // Animated shallow underwater caustics on submerged lakebeds/sand.
+    if (material.fog_start < 1e8 && input.world_position.y < sea_y && n0.y > 0.2 && dist < 110.0) {
+        let sub_d = sea_y - input.world_position.y;
+        if (sub_d < 12.0) {
+            let drift = material.cloud_wind.xy * 0.004;
+            let c1 = textureSampleLevel(cloud_noise, cloud_sampler, input.world_position.xz * 0.11 + drift, 0.0).g;
+            let c2 = textureSampleLevel(cloud_noise, cloud_sampler, input.world_position.xz * 0.16 - drift * 1.3 + vec2<f32>(0.41, 0.23), 0.0).b;
+            let caust = pow(clamp(c1 * c2 * 2.2, 0.0, 1.0), 2.4);
+            let depth_w = exp(-sub_d * 0.18) * smoothstep(0.0, 0.35, sub_d);
+            let dist_w = 1.0 - smoothstep(65.0, 110.0, dist);
+            surface_rgb = surface_rgb + material.sun_color.rgb * vec3<f32>(0.65, 0.95, 1.0)
+                * caust * depth_w * dist_w * sky_gate * 0.55;
+        }
+    }
     if (puddle > 0.005) {
         // Subtle glassy sky reflection in standing puddles (Schlick Fresnel).
         let nv_p = max(dot(n, v), 0.0);
