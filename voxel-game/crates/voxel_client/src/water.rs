@@ -59,12 +59,31 @@ impl WaterQuality {
         }
     }
 
-    /// Wave normal-perturbation amplitude (0 = flat).
+    /// Wave normal-perturbation amplitude (0 = flat). Kept subtle for a calm
+    /// lake surface so ripples stay gentle and SSR reflections remain readable.
     pub fn wave_amp(self) -> f32 {
         match self {
-            Self::Low => 0.35,
-            Self::Medium => 0.65,
-            Self::High => 0.95,
+            Self::Low => 0.14,
+            Self::Medium => 0.24,
+            Self::High => 0.34,
+        }
+    }
+
+    /// Screen-space reflection raymarch steps (`0` disables SSR).
+    pub fn ssr_steps(self) -> f32 {
+        match self {
+            Self::Low => 0.0,
+            Self::Medium => 24.0,
+            Self::High => 48.0,
+        }
+    }
+
+    /// Screen-space reflection blend strength (`0..1`).
+    pub fn ssr_strength(self) -> f32 {
+        match self {
+            Self::Low => 0.0,
+            Self::Medium => 0.85,
+            Self::High => 1.0,
         }
     }
 
@@ -174,7 +193,8 @@ pub struct WaterMaterial {
     /// x = sparkle gain, y = foam gain, zw = flow direction (unit XZ).
     #[uniform(0)]
     pub params3: Vec4,
-    /// x = wave octaves, y = base wave scale (cycles/world unit), zw unused.
+    /// x = wave octaves, y = base wave scale (cycles/world unit), z = SSR step
+    /// count (`0` disables), w = SSR blend strength.
     #[uniform(0)]
     pub params4: Vec4,
     /// Tileable flow noise (the shared cloud-noise texture) driving the wave
@@ -209,6 +229,12 @@ impl Material for WaterMaterial {
 
     fn enable_shadows() -> bool {
         false
+    }
+
+    /// Copies the resolved opaque scene into `view_transmission_texture` before
+    /// water renders so `water.wesl` can sample real screen-space reflections.
+    fn reads_view_transmission_texture(&self) -> bool {
+        true
     }
 
     /// Water meshes carry exactly the block material's five vertex attributes
@@ -270,11 +296,11 @@ fn setup_water_assets(
         fog_color: LinearRgba::WHITE,
         shallow: Vec4::new(0.16, 0.55, 0.55, 1.0),
         deep: Vec4::new(0.015, 0.09, 0.22, 1.0),
-        params0: Vec4::new(0.0, 0.65, 0.55, 0.0),
+        params0: Vec4::new(0.0, 0.24, 0.032, 0.0),
         params1: Vec4::new(1e9, 1e9 + 1.0, 0.16, 0.0),
         params2: Vec4::new(0.0, 0.0, 0.02, 0.98),
         params3: Vec4::new(0.6, 0.5, 0.72, 0.31),
-        params4: Vec4::new(2.0, 0.014, 0.0, 0.0),
+        params4: Vec4::new(2.0, 0.014, 24.0, 0.85),
         flow_noise: assets.cloud_noise.clone(),
     });
     commands.insert_resource(WaterAssets { material });
@@ -384,7 +410,12 @@ fn sync_water_material(
         mat.params0.w,
     );
     let want_params3 = Vec4::new(quality.sparkle(), quality.foam(), mat.params3.z, mat.params3.w);
-    let want_params4 = Vec4::new(quality.octaves(), mat.params4.y, 0.0, 0.0);
+    let want_params4 = Vec4::new(
+        quality.octaves(),
+        mat.params4.y,
+        quality.ssr_steps(),
+        quality.ssr_strength(),
+    );
     // Scale water body colors by current sun + sky illumination so midnight
     // oceans drop into deep dark navy instead of glowing daytime turquoise.
     let illum_r = (state.sun_light_color.red * 0.85 + state.sky_ambient_color.red * 0.45).clamp(0.02, 1.1);

@@ -108,6 +108,104 @@ fn wave_slope(world_xz: vec2<f32>) -> vec2<f32> {
     return slope;
 }
 
+/// Screen-space reflection raymarch against the opaque depth prepass buffer,
+/// sampling the resolved opaque scene from `view_transmission_texture`.
+/// Returns `vec4(rgb, confidence)` where `confidence == 0` means miss/fallback.
+@if(VIEW_TRANSMISSION_TEXTURE && DEPTH_PREPASS)
+fn trace_ssr(world_pos: vec3<f32>, reflect_dir: vec3<f32>, view_dir: vec3<f32>, dist: f32) -> vec4<f32> {
+    let steps = i32(material.params4.z + 0.5);
+    if (steps <= 0 || material.params4.w <= 0.001 || dist > 260.0) {
+        return vec4<f32>(0.0);
+    }
+    // Fade out rays pointing back toward the camera (occluded in screen space).
+    let cam_facing = 1.0 - smoothstep(0.25, 0.72, dot(reflect_dir, view_dir));
+    if (cam_facing <= 0.001) {
+        return vec4<f32>(0.0);
+    }
+
+    let tex_size = vec2<f32>(textureDimensions(view_bindings::view_transmission_texture));
+    let origin = world_pos + vec3<f32>(0.0, 0.08, 0.0);
+    // Subtle per-pixel jitter reduces banding on coarse steps.
+    let jitter = fract(sin(dot(world_pos.xz, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+
+    var t_prev = 0.0;
+    var t_curr = 0.25 + jitter * 0.25;
+    var step_len = 0.45;
+    var hit = false;
+    var hit_uv = vec2<f32>(0.0);
+
+    for (var i: i32 = 0; i < steps; i = i + 1) {
+        let p = origin + reflect_dir * t_curr;
+        let clip = view_bindings::view.clip_from_world * vec4<f32>(p, 1.0);
+        if (clip.w <= 0.05) {
+            break;
+        }
+        let ndc = clip.xyz / clip.w;
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+            break;
+        }
+
+        let raw_scene = prepass_depth(vec4<f32>(uv * tex_size, 0.0, 1.0), 0u);
+        if (raw_scene > 1e-6) {
+            let scene_d = linear_depth(raw_scene);
+            let ray_d = linear_depth(ndc.z);
+            let diff = ray_d - scene_d;
+            let thickness = max(step_len * 2.2, 1.4);
+            if (diff > 0.02 && diff < thickness) {
+                // Binary refinement between t_prev and t_curr for crisp silhouettes.
+                var lo = t_prev;
+                var hi = t_curr;
+                var best_uv = uv;
+                for (var b: i32 = 0; b < 4; b = b + 1) {
+                    let mid = 0.5 * (lo + hi);
+                    let mp = origin + reflect_dir * mid;
+                    let mclip = view_bindings::view.clip_from_world * vec4<f32>(mp, 1.0);
+                    let mndc = mclip.xyz / max(mclip.w, 1e-4);
+                    let muv = vec2<f32>(mndc.x * 0.5 + 0.5, 0.5 - mndc.y * 0.5);
+                    let mraw = prepass_depth(vec4<f32>(muv * tex_size, 0.0, 1.0), 0u);
+                    if (mraw > 1e-6 && linear_depth(mndc.z) > linear_depth(mraw)) {
+                        hi = mid;
+                        best_uv = muv;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                hit = true;
+                hit_uv = best_uv;
+                break;
+            }
+        }
+
+        t_prev = t_curr;
+        t_curr = t_curr + step_len;
+        step_len = step_len * 1.11 + 0.08;
+        if (t_curr > 160.0) {
+            break;
+        }
+    }
+
+    if (!hit) {
+        return vec4<f32>(0.0);
+    }
+
+    let edge_x = smoothstep(0.0, 0.08, hit_uv.x) * smoothstep(1.0, 0.92, hit_uv.x);
+    let edge_y = smoothstep(0.0, 0.08, hit_uv.y) * smoothstep(1.0, 0.92, hit_uv.y);
+    let dist_fade = 1.0 - smoothstep(160.0, 260.0, dist);
+    let conf = edge_x * edge_y * cam_facing * dist_fade * material.params4.w;
+    if (conf <= 0.001) {
+        return vec4<f32>(0.0);
+    }
+
+    let sample_col = textureSampleLevel(
+        view_bindings::view_transmission_texture,
+        view_bindings::view_transmission_sampler,
+        hit_uv,
+        0.0,
+    ).rgb;
+    return vec4<f32>(sample_col, conf);
+}
+
 @fragment
 fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let cam_to_world = view_bindings::view.world_position.xyz - input.world_position;
@@ -138,6 +236,16 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
         material.sky_zenith.rgb,
         clamp(r.y, 0.0, 1.0),
     );
+    // Screen-space reflections of terrain, hills, and trees on calm water.
+    @if(VIEW_TRANSMISSION_TEXTURE && DEPTH_PREPASS)
+    {
+        if (n0.y > 0.5 && under < 0.5) {
+            let n_ssr = normalize(mix(n0, n_eff, 0.55));
+            let r_ssr = reflect(-v, n_ssr);
+            let ssr = trace_ssr(input.world_position, r_ssr, v, dist);
+            reflection = mix(reflection, ssr.rgb, ssr.a);
+        }
+    }
     let sun_dot = max(dot(r, material.sun_dir.xyz), 0.0);
     reflection += material.sun_color.rgb * pow(sun_dot, 140.0) * material.params3.x * material.sun_dir.w * 14.0;
     reflection += material.sun_color.rgb * pow(sun_dot, 18.0) * material.params3.x * material.sun_dir.w * 0.35;
@@ -168,7 +276,7 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     var foam = 0.0;
     if (material.params3.y > 0.0 && thickness < 1.2 && dist < 240.0) {
         let edge = smoothstep(1.1, 0.05, thickness);
-        let chop = textureSampleLevel(flow_noise, flow_sampler, input.world_position.xz * 0.35 + material.params3.zw * material.params0.x * 0.4, 0.0).g;
+        let chop = textureSampleLevel(flow_noise, flow_sampler, input.world_position.xz * 0.35 + material.params3.zw * material.params0.x * 0.035, 0.0).g;
         foam = edge * (0.35 + 0.65 * chop) * material.params3.y;
     }
 
