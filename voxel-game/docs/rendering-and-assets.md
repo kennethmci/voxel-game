@@ -230,18 +230,19 @@ Precipitation is 100% GPU-driven — two draw calls, zero per-particle CPU:
   tumbling flakes, and adds a lateral wobble. Near-lens, box-edge, and
   top-of-box fades hide the volume walls; the fragment draws a soft streak
   profile (`ax²·√ay`) tinted by fog/sun mix + lightning flash.
-- **Ground splashes** (`splash.wesl`): pooled quads wrapped in a 24×24 XZ box
+- **Ground splashes** (`splash.wesl`): pooled quads wrapped in a 48×48 XZ box
   (snapped to whole cells so rings never shimmer under sub-cell camera
   motion), snapped to `surf + 0.05` where `surf` comes directly from the
   heightmap (covering roofs, terrain, oceans, lakes, and player-placed water);
-  surfaces far above the camera are skipped. The pool splits by seed hash: half
-  draw flat expanding thin rings (`fract(t·2.8 + hash)`), half draw
+  surfaces far above the camera are skipped, and opacity starts at 0.5× near
+  the camera and fades smoothly to 0 by the box edge. The pool splits by seed
+  hash: half draw flat expanding thin rings (`fract(t·2.8 + hash)`), half draw
   camera-facing droplet crowns that pop up ~0.35 units and fall back — flat
   rings are edge-on (invisible) from a standing eye level, so the crowns are
   what make splashes read at ground level.
 
 Quality: `WeatherQuality::{Low, Medium, High}` presets on `WeatherConfig`
-(streaks 2500/6000/8000, splashes 400/1000/2000) — switching swaps the two
+(streaks 2500/6000/8000, splashes 1000/2500/5000) — switching swaps the two
 static meshes once at runtime, no recompile; `--weather-quality
 low|medium|high` on the CLI. `--weather clear|overcast|rain|storm` pins a
 regime instantly (`snap_to`, auto-cycle off) for testing and `VOXEL_SHOT`

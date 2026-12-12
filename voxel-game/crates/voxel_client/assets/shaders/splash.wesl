@@ -1,6 +1,6 @@
 // Ground splashes — the second precipitation draw call.
 //
-// Pooled quads wrapped in a 24x24 XZ box around the camera (snapped to whole
+// Pooled quads wrapped in a 48x48 XZ box around the camera (snapped to whole
 // cells so rings never shimmer with sub-cell camera motion). Each quad's
 // POSITION carries its seed `(rx, rz, extra) in [0,1)^3`, UV_0 its corner.
 // The vertex shader snaps to `surf` from the shared 64x64 roof-height map (so
@@ -96,7 +96,13 @@ fn vertex(v: Vertex) -> VertexOutput {
     out.clip_position = view_bindings::view.clip_from_world * vec4<f32>(world, 1.0);
     out.uv = v.corner + vec2<f32>(0.5);
 
-    var fade = smoothstep(0.3, 1.0, distance(world, material.cam_wind.xyz));
+    let near_fade = smoothstep(0.3, 1.0, distance(world, material.cam_wind.xyz));
+    let far_fade = 1.0 - smoothstep(
+        material.params.x * 0.25,
+        material.params.x,
+        length(p - material.cam_wind.xz),
+    );
+    let fade = near_fade * far_fade * 0.5;
     out.ring = vec2<f32>(phase, (1.0 - phase) * fade * scale);
     return out;
 }

@@ -495,11 +495,11 @@ fn window_chunks_dirty(world: &VoxelWorld, origin: IVec2, size: i32) -> bool {
 /// no recompile); Medium reproduces the shipped look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WeatherQuality {
-    /// 2,500 streaks, 400 splashes.
+    /// 2,500 streaks, 1,000 splashes.
     Low,
-    /// 6,000 streaks, 1,000 splashes (shipped default).
+    /// 6,000 streaks, 2,500 splashes (shipped default).
     Medium,
-    /// 8,000 streaks, 2,000 splashes.
+    /// 8,000 streaks, 5,000 splashes.
     High,
 }
 
@@ -516,9 +516,9 @@ impl WeatherQuality {
     /// Ground splash quads around the camera.
     pub fn splashes(self) -> usize {
         match self {
-            Self::Low => 400,
-            Self::Medium => 1_000,
-            Self::High => 2_000,
+            Self::Low => 1_000,
+            Self::Medium => 2_500,
+            Self::High => 5_000,
         }
     }
 
@@ -753,8 +753,8 @@ const RAIN_BOX: Vec3 = Vec3::new(48.0, 32.0, 48.0);
 const RAIN_FALL_SPEED: f32 = 15.0;
 /// Streak length at full rain (world units).
 const RAIN_STREAK_LEN: f32 = 1.1;
-/// Splash box half-size (24 × 24 XZ around the camera).
-const SPLASH_HALF: f32 = 12.0;
+/// Splash box half-size (48 × 48 XZ around the camera, inside the 64×64 heightmap).
+const SPLASH_HALF: f32 = 24.0;
 /// Splash ring cycles per second.
 const SPLASH_RATE: f32 = 2.8;
 
