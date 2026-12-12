@@ -34,7 +34,6 @@ use voxel_core::terrain::TerrainGenerator;
 use voxel_core::types::CHUNK_SIZE;
 
 use crate::material::VoxelLightMaterial;
-use crate::player::SKY_COLOR;
 use crate::world_sync::{BlockAssets, ChunkEntities, SharedWorld, StreamingCenter, TerrainStream};
 
 /// Default full-detail (`Lod0`) disk radius in chunks.
@@ -567,9 +566,10 @@ fn unload_far_lod0(
 
 /// Pushes the outer-ring distance fog and the Lod0 micro-shading fade band
 /// into the block material so Lod0 AO/riser contrast reaches the coarse-LOD
-/// curve strictly inside the Lod0 boundary and distant rings disappear into the
-/// sky color.
-fn sync_lod_fog(
+/// curve strictly inside the Lod0 boundary and distant rings disappear into
+/// the sky. Geometry only: `fog_color` is owned by `atmosphere.rs` (single
+/// source of truth), so day/night and weather never fight this system.
+pub(crate) fn sync_lod_fog(
     mgr: Res<LodWorldManager>,
     assets: Res<BlockAssets>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
@@ -581,16 +581,13 @@ fn sync_lod_fog(
     let detail_end = (lod0_edge - chunk).max(detail_start + 1.0);
     let edge = mgr.config.lod3_radius as f32 * chunk;
     let (start, end) = (edge * 0.42, (edge - 2.5 * chunk).max(edge * 0.85));
-    let color = SKY_COLOR.to_linear();
     if mat.fog_start != start
         || mat.fog_end != end
-        || mat.fog_color != color
         || mat.detail_fade_start != detail_start
         || mat.detail_fade_end != detail_end
     {
         mat.fog_start = start;
         mat.fog_end = end;
-        mat.fog_color = color;
         mat.detail_fade_start = detail_start;
         mat.detail_fade_end = detail_end;
     }

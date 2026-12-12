@@ -44,7 +44,7 @@ pub fn build(app: &mut App) {
     world_sync::build(app, build_diorama(), None, 4);
     // Frozen clock at local noon: the screenshot must be byte-stable, and the
     // sun at its zenith puts a fully lit top face at ~1.0 linear.
-    app.insert_resource(crate::material::DayNight::frozen(0.5))
+    app.insert_resource(crate::atmosphere::DayNight::frozen(0.5))
         .insert_resource(bevy::light::GlobalAmbientLight {
             color: Color::WHITE,
             brightness: 350.0,
@@ -180,8 +180,10 @@ pub fn build_lod(app: &mut App, seed: u32) {
     };
     world_sync::build(app, VoxelWorld::new(), Some(generator.clone()), lod.lod0_radius);
     lod_manager::build(app, lod, generator.clone());
-    app.insert_resource(crate::material::DayNight::frozen(0.5))
-        .insert_resource(ClearColor(crate::player::SKY_COLOR))
+    // The sky dome + cloud layer are part of this gate: the shot must show the
+    // sky gradient and clouds dissolving into the horizon fog with no seam.
+    crate::sky::build(app);
+    app.insert_resource(crate::atmosphere::DayNight::frozen(0.5))
         .insert_resource(bevy::light::GlobalAmbientLight {
             color: Color::WHITE,
             brightness: 350.0,
@@ -196,21 +198,27 @@ pub fn build_lod(app: &mut App, seed: u32) {
         );
 }
 
-/// Elevated camera looking from inside the Lod0 region, across the diorama
-/// and the Lod0/Lod1 boundary, toward the fogged horizon.
+/// Elevated camera looking from inside the Lod0 region, across the Lod0/Lod1
+/// boundary, toward the fogged horizon — with the horizon itself in frame so
+/// the sky gradient and the cloud layer's fade into the fog are verifiable.
 fn setup_lod_scene(mut commands: Commands, scene: Res<LodSmokeScene>) {
-    // High oblique view above the tallest mountains: shows the Lod0/Lod1/Lod2
-    // chunk grid, the ring boundaries, and the fogged horizon band — the angle
-    // where LOD seams, cracks, and shading artifacts are impossible to hide.
-    // The far plane must clear the whole ring disk (48 chunks = 1536 units).
+    // High oblique view just below the cloud slab (base 300): the lower half
+    // shows the Lod0/Lod1/Lod2 chunk grid rolling into the fog-faded horizon
+    // — the angle where LOD seams, cracks, and shading artifacts are
+    // impossible to hide — and the upper band shows the sky gradient with the
+    // cloud layer dissolving into that fog. The wide fov keeps both the
+    // ground under the camera and the horizon in one frame. The far plane must
+    // clear the whole ring disk (48 chunks = 1536 units) and the 3000-unit dome.
     let cam_y = scene.generator.config.max_height as f32 + 40.0;
     commands.spawn((
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
             far: 4000.0,
+            fov: 70f32.to_radians(),
             ..default()
         }),
-        Transform::from_xyz(-60.0, cam_y, -60.0).looking_at(Vec3::new(160.0, 90.0, 160.0), Vec3::Y),
+        Transform::from_xyz(-60.0, cam_y, -60.0)
+            .looking_at(Vec3::new(200.0, cam_y - 140.0, 200.0), Vec3::Y),
     ));
     commands.spawn((
         DirectionalLight {

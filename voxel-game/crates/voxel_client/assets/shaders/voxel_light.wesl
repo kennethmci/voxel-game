@@ -28,11 +28,15 @@ struct VoxelLightMaterial {
     fog_color: vec4<f32>,
     detail_fade_start: f32,
     detail_fade_end: f32,
+    cloud_sun: vec4<f32>,
+    cloud_wind: vec4<f32>,
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VoxelLightMaterial;
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var block_atlas: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var block_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var cloud_noise: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(6) var cloud_sampler: sampler;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
@@ -75,6 +79,25 @@ struct FragmentInput {
     @location(3) world_position: vec3<f32>,
 };
 
+// Cloud-shadow projection: sample the same density field `clouds.wesl`
+// marches (keep these constants in sync!), offset along the sun slant so the
+// shadow lands under the cloud that casts it. Returns a 0.72..1.0 multiplier.
+fn cloud_shadow(world_xz: vec2<f32>, sun_elev: f32) -> f32 {
+    let drift = material.cloud_wind.xy;
+    let coverage = material.cloud_wind.z;
+    // Distance up to the slab mid-plane, projected horizontally along the sun.
+    let h_proj = min(320.0 / max(sun_elev, 0.15), 900.0);
+    let p = world_xz + drift + material.cloud_sun.xz * h_proj;
+    let puff = textureSampleLevel(cloud_noise, cloud_sampler, (p + drift) * 0.0007, 0.0).r;
+    let billow = textureSampleLevel(cloud_noise, cloud_sampler, (p + drift * 1.7) * 0.0016, 0.0).b;
+    let wisp = textureSampleLevel(cloud_noise, cloud_sampler, (p + drift * 2.6) * 0.0030, 0.0).g;
+    let erosion = textureSampleLevel(cloud_noise, cloud_sampler, (p + drift * 1.2) * 0.0011, 0.0).a;
+    var d = puff * 0.50 + billow * 0.30 + wisp * 0.20;
+    d = d * mix(0.55, 1.0, erosion) - (1.0 - coverage);
+    let cover = smoothstep(0.0, 0.28, d);
+    return mix(1.0, 0.72, cover * material.cloud_sun.w);
+}
+
 @fragment
 fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let layer = i32(input.block + 0.5);
@@ -96,7 +119,14 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let shade_pull = 0.70 * detail_t + 0.16 * far_t;
     let shade = mix(input.light.b, 1.0, shade_pull);
 
-    let direct = (material.sun_color.rgb * input.light.r
+    // Drifting cloud shadows mute the skylight channel (strength 0 or a low
+    // sun disables the sample entirely, keeping the diorama byte-stable).
+    var cloud_shade = 1.0;
+    if (material.cloud_sun.w > 0.0 && material.cloud_sun.y > 0.05) {
+        cloud_shade = cloud_shadow(input.world_position.xz, material.cloud_sun.y);
+    }
+
+    let direct = (material.sun_color.rgb * cloud_shade * input.light.r
         + material.torch_color.rgb * input.light.g) * ao_gain;
     var color = vec4<f32>(
         albedo.rgb * (direct * shade + vec3<f32>(material.min_ambient)),

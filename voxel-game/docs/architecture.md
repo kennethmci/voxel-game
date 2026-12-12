@@ -21,15 +21,18 @@ voxel-game/
 │   │       ├── raycast.rs      # DDA raycast + anchor resolution
 │   │       └── terrain.rs      # deterministic multi-noise terrain generation
 │   └── voxel_client/           # Bevy presentation layer
-│       ├── assets/shaders/voxel_light.wesl  # custom vertex/fragment shader
+│       ├── assets/shaders/     # voxel_light.wesl, sky_dome.wesl, clouds.wesl
 │       └── src/
-│           ├── main.rs         # CLI (--smoke-test, --smoke-test-lod, --seed N)
+│           ├── main.rs         # CLI (--smoke-test, --smoke-test-lod, --seed N,
+│           │                   #   --time T, --day-length S)
 │           ├── world_sync.rs   # async mesh pipeline + terrain streaming
 │           ├── lod_manager.rs  # concentric LOD ring scheduler + fog sync
-│           ├── material.rs     # VoxelLightMaterial + day-night cycle
+│           ├── atmosphere.rs   # day-night clock + AtmosphereState (all sky colors)
+│           ├── sky.rs          # sky dome + raymarched cloud layer + ClearColor
+│           ├── material.rs     # VoxelLightMaterial (custom block material)
 │           ├── player.rs       # first-person controller + interaction + HUD
 │           ├── debris.rs       # break debris physics + fade-out
-│           ├── textures.rs     # block texture array + color palette
+│           ├── textures.rs     # block texture array + cloud noise + palette
 │           └── smoke_test.rs   # deterministic screenshot harness
 └── docs/                       # this folder
 ```
@@ -62,9 +65,11 @@ voxel-game/
               unload_far_lod0 (release 32³ memory once coarse is on screen)
                                               │
                                               ▼
- VoxelLightMaterial: albedo × (sun·skylight + torch·blocklight) × face_shade
-                     + min_ambient, distance-fogged toward the sky color,
-                     sampled from the block texture array
+ VoxelLightMaterial: albedo × (sun·skylight × cloud_shadow + torch·blocklight)
+                     × face_shade + min_ambient, distance-fogged toward the
+                     atmosphere's fog_color, sampled from the block texture array
+sky dome + cloud slab: same AtmosphereState (gradient, sun/moon/stars; clouds
+                     raymarched, dissolving into the same fog)
 ```
 
 The world lives in `Arc<Mutex<VoxelWorld>>` (`SharedWorld`). Locks are held
@@ -88,7 +93,18 @@ into per-vertex values. The client only tints them with the day-night colors.
    - `stream_terrain` → `receive_terrain` (when terrain streaming is enabled)
 3. `lod_manager` (after `receive_meshes`): `plan_lod_transitions` →
    `receive_lod_meshes` → `unload_far_lod0` → `sync_lod_fog`
-4. `material`: `advance_day_night` → `sync_day_night`
+4. `atmosphere` (after `sync_lod_fog`): `advance_day_night` →
+   `evaluate_atmosphere` → `sync_voxel_material` / `sync_directional_light` /
+   `sync_ambient_light`
+5. `sky` (after `evaluate_atmosphere`): `follow_camera` → `sync_sky_uniforms`
+   → `sync_cloud_uniforms` → `sync_clear_color`
+
+`atmosphere.rs` is the single source of truth for every sky-driven color: the
+`DayNight` clock + `WeatherAtmosphereModifiers` evaluate into one
+`AtmosphereState` per frame, and all consumers (block material sun/torch/fog
+colors, `DirectionalLight`, `GlobalAmbientLight`, `ClearColor`, sky dome,
+cloud layer, cloud shadows) read that one resource — they never re-derive
+colors from the clock themselves.
 
 ## Detailed docs
 
@@ -100,7 +116,8 @@ into per-vertex values. The client only tints them with the day-night colors.
 - `lod.md` — LOD rings: downsampling, coarse meshing, ring scheduler, fog
 - `client-world-sync.md` — resources, channels, mesh pipeline
 - `player-controls.md` — bindings, physics, interaction
-- `rendering-and-assets.md` — texture array, custom material, day-night
+- `rendering-and-assets.md` — texture array, custom material, atmosphere
+  (day-night), sky dome & clouds
 - `smoke-test.md` — the screenshot verification harness
 - `bevy-020-gotchas.md` — API landmines hit the hard way
 - `build-and-toolchain.md` — linker, profiles, feature flags

@@ -103,9 +103,8 @@ fn block_intersects_player(eye: Vec3, anchor: IVec3, extent: i32) -> bool {
         && pmin.z < bmax.z && bmin.z < pmax.z
 }
 
-/// Sky and fog color (the block material's distance fog fully hides terrain at
-/// the outer LOD ring, so the horizon reads as continuous sky).
-pub const SKY_COLOR: Color = Color::srgb(0.56, 0.79, 0.95);
+/// Sky and fog colors are now owned by the atmosphere system (`atmosphere.rs`);
+/// the legacy `SKY_COLOR` constant moved into the noon keyframe there.
 
 /// Spawns the player standing on the terrain surface at the world origin.
 /// `surface_height` returns the topmost solid cell `h`, whose top face is at

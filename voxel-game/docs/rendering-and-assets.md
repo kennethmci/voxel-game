@@ -1,4 +1,4 @@
-# Rendering & Assets (`voxel_client`: textures / material / day-night)
+# Rendering & Assets (`voxel_client`: textures / material / atmosphere / sky)
 
 ## The atlas problem and the chosen solution
 
@@ -39,6 +39,12 @@ gone; the mesher's color is now lighting, not material.
   radiating from the tile center (deterministic LCG, no rand dep); stage
   0–2 adds cracks/length. Rendered as an `AlphaMode::Blend` + `unlit`
   `StandardMaterial` overlay cube on a block being mined (see `player.rs`).
+- `cloud_noise_texture() -> Image`: 256×256 tileable RGBA8 noise for the
+  cloud layer — R puffs, G wisps, B billows, A warped erosion field (the
+  lattice hash wraps every `period` cells so `x in 0..period` tiles
+  seamlessly). `Repeat` + linear filtering; shared by `clouds.wesl` (the
+  raymarched slab) and `voxel_light.wesl` (the cloud-shadow projection), so
+  terrain shadows always match the clouds overhead.
 
 ## `material.rs` — `VoxelLightMaterial`
 
@@ -53,9 +59,11 @@ Material bind group (group 3):
 
 | binding | kind | contents |
 |---|---|---|
-| 0 | uniform | `sun_color`, `torch_color`, `min_ambient`, `fog_start`, `fog_end`, `fog_color`, `detail_fade_start`, `detail_fade_end` — all eight Rust fields are `#[uniform(0)]` so the derive merges them into ONE buffer; the WGSL member names must match the Rust field names |
+| 0 | uniform | `sun_color`, `torch_color`, `min_ambient`, `fog_start`, `fog_end`, `fog_color`, `detail_fade_start`, `detail_fade_end`, `cloud_sun` (xyz = sun direction, w = cloud-shadow strength; `0` disables the sample), `cloud_wind` (xy drift, z coverage, w unused) — all ten Rust fields are `#[uniform(0)]` so the derive merges them into ONE buffer; the WGSL member names must match the Rust field names |
 | 3 | texture | `#[texture(3, dimension = "2d_array")]` mipmapped block array |
 | 4 | sampler | nearest mag + trilinear min/mip + repeat |
+| 5 | texture | `#[texture(5)]` shared `cloud_noise_texture()` (cloud shadows) |
+| 6 | sampler | linear + repeat (same sampler config as the cloud shader's) |
 
 `enable_prepass() -> false` and `enable_shadows() -> false`: lighting is baked
 into the vertices, so there is nothing for a depth/normal prepass or a shadow
@@ -77,7 +85,9 @@ detail_t = smoothstep(detail_fade_start, detail_fade_end, dist)
 far_t    = smoothstep(detail_fade_end, fog_end, dist)
 ao_gain  = mix(light.a, 1.0, detail_t) / light.a
 shade    = mix(light.b, 1.0, 0.70 * detail_t + 0.16 * far_t)
-direct   = (sun_color.rgb * light.r + torch_color.rgb * light.g) * ao_gain
+cloud    = cloud_shadow(world.xz, sun_elev)   // 0.72..1.0, skipped when
+                                              // cloud_sun.w == 0 or sun <= 0.05
+direct   = (sun_color.rgb * cloud * light.r + torch_color.rgb * light.g) * ao_gain
 color    = albedo.rgb * (direct * shade + min_ambient)
 color    = mix(color, fog_color, saturate((dist - fog_start) / (fog_end - fog_start)))
 ```
@@ -92,46 +102,109 @@ smoke test. Optional
 Bevy fog and tonemapping are applied under `@if(DISTANCE_FOG)` /
 `@if(TONEMAP_IN_SHADER)`, whose defines the mesh pipeline already pushes.
 
-## Day-night cycle (`material::DayNight`)
+## Atmosphere (`atmosphere.rs`) — single source of truth
 
-Resource with `day_length_secs` (default 240 s; 0 = frozen) and normalized
-`time` (default 0.32; 0 midnight, 0.25 sunrise, 0.5 noon). `advance_day_night`
-ticks it; `sync_day_night` converts it through the pure functions
-`sun_color_at`, `torch_color_at`, `min_ambient_at` and writes them into the
-material asset (only when a value actually changed, so the asset isn't
-re-uploaded every frame). It also mirrors the sun onto the scene's
-`DirectionalLight` so lit `StandardMaterial` props (break debris) fade with
-the sky.
+The day-night cycle lives here now (it moved out of `material.rs`). Three
+resources:
 
-Calibration: at the zenith a fully sky-lit, unoccluded top face lands at ≈1.0
-linear. Pushing the sun above that blows out the AO gradients through the
-tonemapper — the first tuning pass did exactly that and the screenshot came
-back flat. Below the horizon `sun_color_at` returns a dim cool moonlight
-instead of black, so caves and night skies keep a skylight channel.
+- `DayNight` — the clock: normalized `time` (0 midnight, 0.25 sunrise, 0.5
+  noon, 0.75 sunset), `day_length_secs` (default 240 s; 0 = frozen),
+  `time_scale` + `paused` (debug keys), and `day_count` (completed days,
+  drives the moon phase). Hooks for later plans: `clock_24h() -> (hour, min)`,
+  `phase() -> DayPhase`, `sun_altitude()`.
+- `WeatherAtmosphereModifiers` — the weather-plan hook, currently the neutral
+  identity: `cloud_coverage = 1.0`, `cloud_darkness = 0.0`,
+  `fog_density_mult = 1.0`, `sun_dimming = 1.0`. Every field is consumed by
+  `evaluate`, so a weather plan only has to write this resource.
+- `AtmosphereState` — everything the renderer needs, evaluated once per frame
+  by the pure `evaluate(time, day_count, weather)`: `sun_dir` / `moon_dir`
+  (unit vectors; the sun arcs from `+X` east over a 20°-tilted plane),
+  `sun_elevation`, `zenith_color` / `horizon_color` / `sun_disc_color` /
+  `fog_color` / `sun_light_color` / `torch_light_color` / `min_ambient` /
+  `sky_ambient_color` / `cloud_lit_color` / `cloud_shadow_color`,
+  `cloud_coverage` / `cloud_speed`, `star_visibility`, `moon_fullness`
+  (8-day phase cycle from `day_count`; day 0 = new moon), `fog_density_mult`.
 
-The smoke test uses `DayNight::frozen(0.5)` so the PNG is stable.
+The colors come from an 8-stop cyclic keyframe LUT (midnight / dawn / sunrise /
+morning / noon / afternoon / sunset / dusk) interpolated with uniform
+Catmull-Rom, so midnight wraps continuously. The **noon keyframe is calibrated
+to reproduce the legacy fixed values exactly** (sun light
+`[0.81, 0.792, 0.765]`, torch `[0.65, 0.403, 0.182]`, `min_ambient 0.13`,
+ambient 350/white, horizon = the old `SKY_COLOR` in linear), which is what
+keeps `smoke_test.png` byte-stable across the refactor.
+
+System chain (`atmosphere::build`, interactive + LOD modes):
+`advance_day_night` → `evaluate_atmosphere` → `sync_voxel_material` /
+`sync_directional_light` / `sync_ambient_light`, running
+`.after(lod_manager::sync_lod_fog)` (fog geometry first, colors land after).
+`sync_voxel_material` writes sun/torch/min_ambient/fog colors into the block
+material; `sync_directional_light` cross-fades the Bevy `DirectionalLight`
+between sun and moon (`day_w = smoothstep(-0.05, 0.10, elev)`, illuminance
+`mix(500, 1000 + 12000·elev², day_w)`, rotation flips to `-moon_dir` past
+`day_w = 0.5`) so lit `StandardMaterial` props fade with the sky;
+`sync_ambient_light` drives `GlobalAmbientLight` from `sky_ambient_color`.
+
+CLI: `--time <0..1>` freezes the clock at a time of day (with `VOXEL_SHOT=1`
+it also freezes the day length, so verification PNGs are stable) and
+`--day-length <secs>` sets the cycle length. Debug keys in play mode:
+`-`/`=` jump ±30 min, `[`/`]` cycle speed 1x → 4x → 24x → paused.
+
+The smoke tests use a frozen clock (`DayNight::frozen(0.5)` equivalent) so the
+PNGs are stable.
 
 ## Lighting (both modes)
 
 Bevy's own lighting no longer touches the terrain: chunks are lit by the
 vertex channels. `DirectionalLight` + `GlobalAmbientLight { brightness: 350 }`
 remain for lit `StandardMaterial` props (break debris; the crack overlay uses
-`unlit: true`), and `sync_day_night` drives the directional light's color and
-illuminance.
+`unlit: true`), and the atmosphere chain drives their color, illuminance, and
+rotation (see above).
 
-## Sky & fog (interactive mode only)
+## Sky dome & cloud layer (`sky.rs`, interactive mode only)
 
-- `ClearColor` = `player::SKY_COLOR` (light blue `srgb(0.56, 0.79, 0.95)`).
-- Fog is owned by the **block material**, not the camera: `sync_lod_fog`
-  pushes `fog_start/fog_end/fog_color` sized to the outer LOD ring
-  (`lod.md`), so coarse and fine geometry fade identically into the sky
-  color and the ring edge disappears at the horizon. Bevy's `DistanceFog`
-  component was removed — the custom shader only honored it for voxel
-  geometry anyway, and one fog source (the material) can't disagree with
-  itself.
-- The smoke test deliberately has neither (dark background keeps geometry/
-  tiling verification unambiguous); the LOD smoke test sets `ClearColor`
-  and lets the material fog run.
+`sky::build` adds two `Material`s (plus their `MaterialPlugin`s) and the
+`ClearColor` consumer:
+
+- **Sky dome** (`sky_dome.wesl`): a 3000-unit sphere re-centered on the camera
+  every frame (back faces only — `cull_mode = Front`). Zenith→horizon gradient
+  from `zenith_color`/`horizon_color`, blending into `fog_color` below the
+  horizon so the dome and the material fog meet seamlessly; sun disc + glow,
+  moon disc with an analytic terminator cap driven by `moon_fullness`, and
+  hash-twinkled stars gated by `star_visibility`.
+- **Cloud layer** (`clouds.wesl`): a 4800-unit horizontal carrier quad at
+  y = 320 (follows the camera in XZ, snapped to a 16-unit grid so the noise
+  never shimmers under sub-cell motion) with the slab at `[300, 340]` — kept
+  above the LOD smoke camera at y = 260 so the gate always views clouds from
+  below. Each fragment intersects the camera
+  ray with the slab and marches 10 steps through the shared `cloud_noise`
+  texture (same density constants as the block material's shadow sampler),
+  with 2-step self-shadowing toward the sun, Henyey-Greenstein forward
+  scattering (silver lining), and Beer-Lambert transmittance. A per-pixel
+  hash jitter of the march offset breaks the regular sample grid that
+  otherwise prints comb rows at grazing angles. Distant clouds tint toward
+  `fog_color` over `[fog_start, fog_end]` and their alpha dissolves to 0
+  before the quad edge, so no horizon seam is possible. `params.y = 1`
+  switches to a single-sample flat slice (`CloudMode::Flat`) for weak GPUs.
+- **Cloud shadows**: `sync_cloud_uniforms` writes `cloud_sun` / `cloud_wind`
+  into the block material (bindings above); `voxel_light.wesl` projects the
+  density field along the sun slant and mutes the skylight channel 0.72–1.0.
+  `cloud_sun.w = 0` (diorama mode) skips the sample entirely, keeping the
+  diorama PNG byte-stable.
+- `sync_clear_color` sets `ClearColor` from the atmosphere's horizon color,
+  so the background behind the dome matches the sky even before the dome
+  rasterizes.
+
+## Sky & fog ownership
+
+- `ClearColor`, `fog_color`, and every sky tint come from `AtmosphereState`
+  (`atmosphere.rs`) — nothing else writes them. The old `player::SKY_COLOR`
+  constant is gone (its value lives on as the noon keyframe).
+- Fog *geometry* (`fog_start`/`fog_end`, `detail_fade_*`) is still pushed by
+  `lod_manager::sync_lod_fog` sized to the outer LOD ring (`lod.md`); the
+  atmosphere chain runs after it so colors always land on current geometry.
+- The smoke test deliberately has neither sky module nor fog (dark background
+  keeps geometry/tiling verification unambiguous); the LOD smoke test runs
+  the full sky + cloud chain.
 
 ## Camera
 

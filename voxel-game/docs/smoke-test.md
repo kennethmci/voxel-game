@@ -65,10 +65,12 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
   chunks (≥ `lod_disk_count(32) − lod_disk_count(8)` coarse chunks, again as
   vertical stacks, converging under the 16-task budget).
 - Fixed camera at `(-60, max_height + 40, -60)` = `(-60, 260, -60)` looking at
-  `(160, 90, 160)` with `far = 4000`: a high oblique view above the tallest
-  mountains — the angle where LOD seams, cracks, and shading artifacts
-  cannot hide — showing Lod0 detail near, the ring grid mid-frame, and the
-  fogged horizon band. `ClearColor` = sky, `DayNight::frozen(0.5)`.
+  `(200, 120, 200)` with `fov = 70°`, `far = 4000`: a high oblique view just
+  below the cloud slab (base y = 300) — the angle where LOD seams, cracks, and
+  shading artifacts cannot hide. The lower frame shows Lod0 detail near and
+  the ring grid rolling into the fog; the upper band shows the sky gradient
+  with the cloud layer dissolving into that fog. The full sky chain runs
+  (`sky::build`), clock frozen at noon so the PNG is stable.
 - Once the center chunk loads, a 1×1 / 2×2 / 4×4 diorama is placed on the
   heightmap surface (each block sits on the highest column under its
   footprint, so placement can't be obstructed).
@@ -80,11 +82,13 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
 
 **Check in the PNG**: terrain unbroken to the horizon (no voids/cracks at
 ring boundaries), the far edge faded into the sky color by the material fog,
-strata intact at every level (lowlands green, sea-level basins sand-flat,
-steep mountain faces cliff-rock grey, peaks snow-capped — no grey speckles
-scattered over gentle hills), no magenta, diorama blocks correctly scaled and
-flush with the ground. Small step-walls at ring boundaries are expected (height
-quantization) — they should be shaded side faces, not holes.
+the sky gradient smooth and the cloud layer dissolving into that fog (no hard
+cloud edge, no comb/moiré streak rows), strata intact at every level (lowlands
+green, sea-level basins sand-flat, steep mountain faces cliff-rock grey, peaks
+snow-capped — no grey speckles scattered over gentle hills), no magenta,
+diorama blocks correctly scaled and flush with the ground. Small step-walls at
+ring boundaries are expected (height quantization) — they should be shaded
+side faces, not holes.
 
 ## Failure triage
 

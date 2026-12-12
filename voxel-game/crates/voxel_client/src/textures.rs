@@ -232,3 +232,79 @@ pub fn crack_texture(stage: usize) -> Image {
     image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
     image
 }
+
+/// 256×256 tileable cloud noise (linear RGBA8 data texture):
+/// R = low-freq puffs, G = high-freq wisps, B = billows (`1 - |2n - 1|`),
+/// A = low-freq erosion warped by R. Sampling this hardware-filtered tile is
+/// far cheaper than evaluating FBM per raymarch step in `clouds.wesl`, and
+/// `voxel_light.wesl` re-samples the same field for terrain cloud shadows.
+pub fn cloud_noise_texture() -> Image {
+    const S: u32 = 256;
+
+    fn hash(ix: i32, iy: i32, seed: u32) -> f32 {
+        let mut n = (ix as u32)
+            .wrapping_mul(0x9E37_79B1)
+            .rotate_left(7)
+            ^ (iy as u32).wrapping_mul(0x85EBCA6B)
+            ^ seed.wrapping_mul(0xC2B2_AE35);
+        n ^= n >> 15;
+        n = n.wrapping_mul(0x27F4_CF71);
+        n ^= n >> 16;
+        n as f32 / u32::MAX as f32
+    }
+
+    /// Tileable value noise: the lattice hash wraps every `period` cells, so
+    /// `x in 0..period` tiles seamlessly.
+    fn vnoise(x: f32, y: f32, period: i32, seed: u32) -> f32 {
+        let xi = x.floor() as i32;
+        let yi = y.floor() as i32;
+        let fx = x - xi as f32;
+        let fy = y - yi as f32;
+        let sx = fx * fx * (3.0 - 2.0 * fx);
+        let sy = fy * fy * (3.0 - 2.0 * fy);
+        let x0 = xi.rem_euclid(period);
+        let y0 = yi.rem_euclid(period);
+        let n00 = hash(x0, y0, seed);
+        let n10 = hash(x0 + 1, y0, seed);
+        let n01 = hash(x0, y0 + 1, seed);
+        let n11 = hash(x0 + 1, y0 + 1, seed);
+        let a = n00 + (n10 - n00) * sx;
+        let b = n01 + (n11 - n01) * sx;
+        a + (b - a) * sy
+    }
+
+    let mut data = vec![0u8; (S * S * 4) as usize];
+    for y in 0..S {
+        for x in 0..S {
+            let i = ((y * S + x) * 4) as usize;
+            let r = vnoise(x as f32 / 8.0, y as f32 / 8.0, 32, 1);
+            let g = vnoise(x as f32 / 2.0, y as f32 / 2.0, 128, 2);
+            let b = 1.0 - (2.0 * vnoise(x as f32 / 4.0, y as f32 / 4.0, 64, 3) - 1.0).abs();
+            let a = vnoise(x as f32 / 16.0 + r * 2.0, y as f32 / 16.0 + r * 2.0, 16, 4);
+            data[i] = (r * 255.0) as u8;
+            data[i + 1] = (g * 255.0) as u8;
+            data[i + 2] = (b * 255.0) as u8;
+            data[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    let mut image = Image::new_fill(
+        Extent3d {
+            width: S,
+            height: S,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 255],
+        TextureFormat::Rgba8Unorm,
+        default(),
+    );
+    image.data = Some(data);
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        ..ImageSamplerDescriptor::linear()
+    });
+    image
+}

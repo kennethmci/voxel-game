@@ -108,7 +108,7 @@ clipped at `cy = 0`:
 | `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue new chunks, level changes, and boundary-signature (`LodMeshSig`) changes closest-first, ≤ 16 concurrent tasks; coords known to be sky stacks (`air` set) are skipped unless player-modified |
 | `receive_lod_meshes` | drain finished `(coord, sig, Option<LodChunk>, Option<ChunkMesh>)`, discard completions made stale in flight (outside all rings or already covered by Lod0), record `None` grids in the `air` set, and swap `Mesh3d` in place on the coord's entity (never a hole between levels) |
 | `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; re-dirty surviving Lod0 neighbors (horizontal AND vertical) so they re-emit their outer boundary faces; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
-| `sync_lod_fog` | push `detail_fade_start = 0.22·lod0_edge`, `detail_fade_end = lod0_edge − 32`, `fog_start = 0.42·edge`, `fog_end = max(edge − 80, 0.85·edge)` (`edge = lod3_radius·32`), `fog_color = SKY_COLOR` into the block material |
+| `sync_lod_fog` | push `detail_fade_start = 0.22·lod0_edge`, `detail_fade_end = lod0_edge − 32`, `fog_start = 0.42·edge`, `fog_end = max(edge − 80, 0.85·edge)` (`edge = lod3_radius·32`) into the block material — fog *geometry* only; `fog_color` is owned by `atmosphere.rs` (its chain runs `.after` this system) |
 
 `LodConfig` defaults: circular disk radii 8 / 16 / 30 / 48 chunks
 (`in_lod_disk`); `level_at(center, coord)` maps column position → target level,
@@ -145,7 +145,10 @@ The block material owns a linear distance fog (uniforms `fog_start`,
 `view.world_position`). Defaults `1e9 / 1e9+1 / white` make it a no-op, so
 the diorama smoke test is unaffected. The camera's Bevy `DistanceFog` was
 removed — the material fog replaces it and covers coarse and fine geometry
-identically.
+identically. Since the day-night/clouds feature the split is: `sync_lod_fog`
+pushes the distances (sized to the rings), `atmosphere::sync_voxel_material`
+pushes `fog_color` (the horizon color of the current time of day), so terrain
+and the sky dome/clouds always dissolve into the same color.
 
 ## Verification
 

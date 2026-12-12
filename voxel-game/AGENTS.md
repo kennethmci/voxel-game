@@ -45,7 +45,8 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
 | Async mesh pipeline + terrain streaming | `voxel_client/world_sync.rs` | `docs/client-world-sync.md` |
 | LOD ring scheduler, atomic swaps, Lod0 unload, fog sync | `voxel_client/lod_manager.rs` | `docs/lod.md` |
 | Player controls, physics, interaction, break debris | `voxel_client/{player,debris}.rs` | `docs/player-controls.md` |
-| Custom light material, texture array, day-night cycle | `voxel_client/{material,textures}.rs` + `assets/shaders/voxel_light.wesl` | `docs/rendering-and-assets.md` |
+| Custom light material, texture array | `voxel_client/{material,textures}.rs` + `assets/shaders/voxel_light.wesl` | `docs/rendering-and-assets.md` |
+| Day-night clock, `AtmosphereState`, sky dome, cloud layer + shadows | `voxel_client/{atmosphere,sky}.rs` + `assets/shaders/{sky_dome,clouds}.wesl` | `docs/rendering-and-assets.md` |
 | Screenshot verification harness | `voxel_client/smoke_test.rs` | `docs/smoke-test.md` |
 | Bevy 0.20 API landmines (read before debugging!) | — | `docs/bevy-020-gotchas.md` |
 | Linker, profiles, features, CLI | `.cargo/config.toml`, `Cargo.toml` | `docs/build-and-toolchain.md` |
@@ -112,6 +113,7 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   lantern.
 - Phase 7 (LOD): `cargo run -p voxel_client -- --smoke-test-lod` →
   `smoke_test_lod.png` must show unbroken terrain rolling through the rings
-  into a fog-faded horizon (inspect the PNG; see `docs/smoke-test.md`).
+  into a fog-faded horizon, with the sky gradient and cloud layer dissolving
+  into that fog (inspect the PNG; see `docs/smoke-test.md`).
 
-All phases complete; all gates green as of 2026-12-11.
+All phases complete; all gates green as of 2026-12-12.

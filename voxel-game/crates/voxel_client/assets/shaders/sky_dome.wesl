@@ -1,0 +1,112 @@
+// Procedural sky dome: gradient, Mie horizon glow, sun disc + corona, phased
+// moon, twinkling stars, and a clean blend into `fog_color` below the horizon.
+//
+// The dome is an inverted sphere re-centered on the camera each frame; the
+// vertex shader forces clip.z = 0 (reverse-Z far plane) and the pipeline uses
+// GreaterEqual depth compare with no depth write, so it always draws behind
+// world geometry (see sky.rs specialize()).
+
+import bevy_pbr::render::mesh_functions::{get_world_from_local, mesh_position_local_to_clip};
+import bevy_pbr::render::mesh_view_bindings as view_bindings;
+
+@if(TONEMAP_IN_SHADER)
+import bevy_core_pipeline::tonemapping::tone_mapping;
+
+struct SkyMaterial {
+    zenith_color: vec4<f32>,
+    horizon_color: vec4<f32>,
+    sun_disc_color: vec4<f32>,
+    fog_color: vec4<f32>,
+    sun_dir: vec4<f32>,   // xyz unit, w = sun elevation (sin)
+    moon: vec4<f32>,      // xyz unit, w = moon fullness 0..1
+    params: vec4<f32>,    // x star visibility, y elapsed secs, z moon amount, w sun flag
+};
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: SkyMaterial;
+
+struct Vertex {
+    @builtin(instance_index) instance_index: u32,
+    @location(0) position: vec3<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) local_pos: vec3<f32>,
+};
+
+@vertex
+fn vertex(vertex: Vertex) -> VertexOutput {
+    var out: VertexOutput;
+    let world_from_local = get_world_from_local(vertex.instance_index);
+    var clip = mesh_position_local_to_clip(
+        world_from_local,
+        vec4<f32>(vertex.position, 1.0),
+    );
+    // Reverse-Z: 0.0 is the far plane, so the dome sits behind everything.
+    clip.z = 0.0;
+    out.clip_position = clip;
+    out.local_pos = vertex.position;
+    return out;
+}
+
+/// Hash of a 3D lattice cell -> [0, 1).
+fn hash31(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q = q + dot(q, q.yzx + vec3<f32>(33.33));
+    return fract((q.x + q.y) * q.z);
+}
+
+@fragment
+fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
+    let dir = normalize(input.local_pos);
+    let elev = material.sun_dir.w;
+    let sd = dot(dir, material.sun_dir.xyz);
+
+    // Vertical gradient, horizon -> zenith.
+    var sky = mix(
+        material.horizon_color.rgb,
+        material.zenith_color.rgb,
+        pow(clamp(dir.y, 0.0, 1.0), 0.55),
+    );
+    // Below the horizon: blend cleanly into fog so terrain meets sky with no seam.
+    sky = mix(sky, material.fog_color.rgb, smoothstep(0.0, -0.12, dir.y));
+
+    // Mie scatter band: warm horizon glow while the sun is low.
+    let mie = smoothstep(0.35, 0.0, abs(elev)) * pow(max(sd, 0.0), 6.0);
+    sky = sky + material.sun_disc_color.rgb * mie * 0.35;
+
+    // Sun disc + soft corona, fading out just below the horizon.
+    let sun_vis = smoothstep(-0.04, 0.02, elev);
+    let disc = smoothstep(0.99965, 0.99985, sd);
+    let corona = pow(max(sd, 0.0), 200.0) * 0.5 + pow(max(sd, 0.0), 20.0) * 0.10;
+    sky = sky + material.sun_disc_color.rgb * (disc * 2.0 + corona) * sun_vis;
+
+    // Moon: disc on moon_dir with an analytic terminator cap for the phase
+    // (fullness 1 lights the whole disc, 0 hides it).
+    let md = dot(dir, material.moon.xyz);
+    let cos_r = 0.99945;
+    let term = mix(1.0, cos_r - 0.0012, material.moon.w);
+    let moon_disc = smoothstep(cos_r - 0.0008, cos_r + 0.0002, md);
+    let moon_lit = smoothstep(term, term + 0.0012, md);
+    sky = sky + vec3<f32>(0.72, 0.78, 0.95) * moon_disc * moon_lit * material.params.z;
+
+    // Stars: hash cells of the unit sphere so they never stretch; twinkle over
+    // time; only above the horizon and only when star visibility > 0.
+    if (material.params.x > 0.0 && dir.y > 0.0) {
+        let cell = floor(dir * 180.0);
+        let h = hash31(cell);
+        if (h > 0.982) {
+            let center = normalize(cell + vec3<f32>(0.5));
+            let ang = distance(dir, center);
+            let tw = 0.65 + 0.35 * sin(material.params.y * (1.5 + h * 24.0) + h * 97.0);
+            let s = smoothstep(0.0055, 0.0, ang) * tw * min((h - 0.982) / 0.018, 1.0);
+            sky = sky + vec3<f32>(0.9, 0.93, 1.0) * s * material.params.x
+                * smoothstep(0.0, 0.15, dir.y);
+        }
+    }
+
+    var out = vec4<f32>(sky, 1.0);
+    @if(TONEMAP_IN_SHADER)
+    out = tone_mapping(out, view_bindings::view.color_grading);
+    return out;
+}

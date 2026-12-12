@@ -4,10 +4,12 @@
 //! `--smoke-test-lod` the LOD-ring distance-horizon harness; otherwise the
 //! interactive viewer starts (terrain + player arrive in Phase 4).
 
+mod atmosphere;
 mod debris;
 mod lod_manager;
 mod material;
 mod player;
+mod sky;
 mod smoke_test;
 mod textures;
 mod world_sync;
@@ -19,12 +21,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke-test");
     let smoke_lod = args.iter().any(|a| a == "--smoke-test-lod");
-    let seed = args
-        .iter()
-        .position(|a| a == "--seed")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
+    let seed = arg_val(&args, "--seed").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    // Interactive time controls for instant dawn/noon/sunset/midnight testing.
+    let cli_time = arg_val(&args, "--time").and_then(|s| s.parse::<f32>().ok());
+    let cli_day_length = arg_val(&args, "--day-length").and_then(|s| s.parse::<f32>().ok());
 
     let mut app = App::new();
     app.add_plugins(
@@ -53,14 +53,28 @@ fn main() {
     } else if smoke_lod {
         smoke_test::build_lod(&mut app, seed);
     } else {
-        build_interactive(&mut app, seed);
+        build_interactive(&mut app, seed, cli_time, cli_day_length);
     }
     app.run();
 }
 
+/// Value following a `--flag <value>` pair in the argument list.
+fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(|s| s.as_str())
+}
+
 /// Interactive mode: procedural terrain streamed around the player, the
-/// concentric Lod1–Lod3 rings beyond it, plus the first-person controller.
-fn build_interactive(app: &mut App, seed: u32) {
+/// concentric Lod1–Lod3 rings beyond it, the dynamic sky + cloud layer, plus
+/// the first-person controller.
+fn build_interactive(
+    app: &mut App,
+    seed: u32,
+    cli_time: Option<f32>,
+    cli_day_length: Option<f32>,
+) {
     let config = TerrainConfig { seed, ..default() };
     let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
     let lod = lod_manager::LodConfig::default();
@@ -73,11 +87,28 @@ fn build_interactive(app: &mut App, seed: u32) {
     if std::env::var("VOXEL_NO_LOD").is_err() {
         lod_manager::build(app, lod, generator);
     }
+    sky::build(app);
+    atmosphere::add_time_controls(app);
     player::build(app);
     add_shot_hook(app);
 
+    // CLI time overrides (`--time 0.26`, `--day-length 60`). Under
+    // `VOXEL_SHOT` a `--time` also freezes the clock so verification shots
+    // are deterministic.
+    if cli_time.is_some() || cli_day_length.is_some() {
+        let mut cycle = app.world_mut().resource_mut::<atmosphere::DayNight>();
+        if let Some(t) = cli_time {
+            cycle.time = t.rem_euclid(1.0);
+            if std::env::var("VOXEL_SHOT").is_ok() {
+                cycle.day_length_secs = 0.0;
+            }
+        }
+        if let Some(d) = cli_day_length {
+            cycle.day_length_secs = d;
+        }
+    }
+
     app.add_systems(Startup, move |mut commands: Commands| {
-        commands.insert_resource(ClearColor(player::SKY_COLOR));
         player::spawn(&mut commands, &config);
         commands.spawn((
             DirectionalLight { illuminance: 10_000.0, ..default() },

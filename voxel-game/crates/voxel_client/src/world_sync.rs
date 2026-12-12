@@ -30,6 +30,9 @@ pub struct SharedWorld(pub Arc<Mutex<VoxelWorld>>);
 #[derive(Resource)]
 pub struct BlockAssets {
     pub material: Handle<VoxelLightMaterial>,
+    /// Tileable cloud noise, shared between the block material (cloud shadows)
+    /// and the cloud layer shader (`sky.rs`).
+    pub cloud_noise: Handle<Image>,
 }
 
 /// Entity per chunk coordinate, updated in place when fresh meshes arrive.
@@ -93,6 +96,7 @@ pub fn build(
     lod0_radius: i32,
 ) {
     material::build(app);
+    crate::atmosphere::build(app);
     app.insert_resource(SharedWorld(Arc::new(Mutex::new(world))))
         .init_resource::<MeshChannel>()
         .init_resource::<ChunkEntities>()
@@ -115,12 +119,15 @@ pub fn build(
     }
 }
 
-fn setup_block_assets(
+/// Creates the shared block material + textures. `pub(crate)` so `sky::build`
+/// can order its spawn after this (it needs `BlockAssets.cloud_noise`).
+pub(crate) fn setup_block_assets(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
 ) {
     let atlas = images.add(textures::block_texture_array());
+    let cloud_noise = images.add(textures::cloud_noise_texture());
     let material = materials.add(VoxelLightMaterial {
         sun_color: LinearRgba::WHITE,
         torch_color: LinearRgba::WHITE,
@@ -132,9 +139,13 @@ fn setup_block_assets(
         fog_color: LinearRgba::WHITE,
         detail_fade_start: 1e9,
         detail_fade_end: 1e9 + 1.0,
+        // Cloud shadows off until the sky system (sky.rs) turns them on.
+        cloud_sun: Vec4::ZERO,
+        cloud_wind: Vec4::ZERO,
         block_atlas: atlas,
+        cloud_noise: cloud_noise.clone(),
     });
-    commands.insert_resource(BlockAssets { material });
+    commands.insert_resource(BlockAssets { material, cloud_noise });
 }
 
 /// Requests terrain generation for every unloaded chunk within the circular
