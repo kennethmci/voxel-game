@@ -249,8 +249,12 @@ fn stream_terrain(
     center: Res<StreamingCenter>,
     streams: Res<StreamConfig>,
     mut stream: ResMut<TerrainStream>,
+    mut settled: Local<Option<(IVec3, i32)>>,
 ) {
     let (radius, center) = (stream.radius, center.0);
+    if !stream.is_changed() && *settled == Some((center, radius)) {
+        return;
+    }
     let world = world.0.lock().unwrap();
     let mut candidates: Vec<(i32, IVec3)> = Vec::new();
     for dz in -radius..=radius {
@@ -277,6 +281,11 @@ fn stream_terrain(
             }
         }
     }
+    if candidates.is_empty() {
+        *settled = Some((center, radius));
+        return;
+    }
+    *settled = None;
     // Closest columns first so the ground under the player lands before the
     // distant ring, and cap per-frame spawns to keep frame time flat.
     candidates.sort_by_key(|(d2, _)| *d2);

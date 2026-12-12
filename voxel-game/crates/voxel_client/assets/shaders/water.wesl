@@ -210,6 +210,16 @@ fn trace_ssr(world_pos: vec3<f32>, reflect_dir: vec3<f32>, view_dir: vec3<f32>, 
 fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let cam_to_world = view_bindings::view.world_position.xyz - input.world_position;
     let dist = length(cam_to_world);
+    let fog_span = max(material.params1.y - material.params1.x, 0.0001);
+    let fog_t = clamp((dist - material.params1.x) / fog_span, 0.0, 1.0);
+    // Early-out for distant horizon water 100% hidden by fog (skips wave
+    // noise, SSR raymarch, Beer-Lambert depth readback, and shoreline foam).
+    if (fog_t >= 0.999) {
+        var fog_out = vec4<f32>(material.fog_color.rgb, 1.0);
+        @if(TONEMAP_IN_SHADER)
+        fog_out = tone_mapping(fog_out, view_bindings::view.color_grading);
+        return fog_out;
+    }
     let v = cam_to_world / max(dist, 1e-4);
     let n0 = normalize(input.normal);
     let under = material.params2.x;
@@ -295,8 +305,6 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
 
     // Linear distance fog — identical blend to `voxel_light.wesl` (no height
     // mist: the ocean is the mist floor). `fog_start >= fog_end` disables it.
-    let fog_span = max(material.params1.y - material.params1.x, 0.0001);
-    let fog_t = clamp((dist - material.params1.x) / fog_span, 0.0, 1.0);
     color = mix(color, material.fog_color.rgb, fog_t);
     alpha = mix(alpha, 1.0, fog_t);
 

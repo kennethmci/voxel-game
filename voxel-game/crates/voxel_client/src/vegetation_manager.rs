@@ -172,6 +172,7 @@ fn plan_veg_lod(
     streams: Res<StreamConfig>,
     mut mgr: ResMut<VegLodManager>,
     mut commands: Commands,
+    mut settled: Local<Option<(IVec3, VegLodConfig)>>,
 ) {
     let center = center.0;
     let cfg = mgr.config;
@@ -209,6 +210,19 @@ fn plan_veg_lod(
         }
     }
 
+    if edited_cols.is_empty() && mgr.is_quiet() && *settled == Some((center, cfg)) {
+        return;
+    }
+
+    let budget = streams
+        .quality
+        .scaled(VEG_TASK_BUDGET)
+        .saturating_sub(mgr.inflight.load(Ordering::Relaxed));
+    if budget == 0 {
+        *settled = None;
+        return;
+    }
+
     // 3. Queue new columns, level changes, and edit rebuilds, closest-first.
     let r = cfg.lod2_radius;
     let mut queue: Vec<(i32, (i32, i32), VegLodLevel)> = Vec::new();
@@ -227,11 +241,12 @@ fn plan_veg_lod(
             queue.push((column_distance_sq(center, column), key, level));
         }
     }
+    if queue.is_empty() && mgr.is_quiet() {
+        *settled = Some((center, cfg));
+        return;
+    }
+    *settled = None;
     queue.sort_by_key(|(d2, _, _)| *d2);
-    let budget = streams
-        .quality
-        .scaled(VEG_TASK_BUDGET)
-        .saturating_sub(mgr.inflight.load(Ordering::Relaxed));
     for (_, key, level) in queue.into_iter().take(budget) {
         let edited = edited_cols.contains(&key);
         queue_veg_build(&mut mgr, key, level, edited);

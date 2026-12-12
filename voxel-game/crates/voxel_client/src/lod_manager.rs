@@ -76,7 +76,7 @@ impl LodQuality {
 
 /// Circular ring radii in chunks (Euclidean XZ disk around the streaming
 /// center; see [`in_lod_disk`]).
-#[derive(Resource, Clone, Debug)]
+#[derive(Resource, Clone, Debug, PartialEq, Eq)]
 pub struct LodConfig {
     /// The preset these radii came from (settings-screen display; write via
     /// [`LodConfig::apply_quality`] so radii and label stay in sync). Not
@@ -290,9 +290,14 @@ fn plan_lod_transitions(
     chunk_entities: Res<ChunkEntities>,
     streams: Res<StreamConfig>,
     mut commands: Commands,
+    mut settled: Local<Option<(IVec3, LodConfig, usize)>>,
 ) {
     let center = center.0;
     let cfg = mgr.config.clone();
+    let entity_count = chunk_entities.map.len();
+    if mgr.is_quiet() && settled.as_ref() == Some(&(center, cfg.clone(), entity_count)) {
+        return;
+    }
 
     // 1. Coarse -> Lod0 promotion: the full-detail mesh entity is on screen,
     //    so retire the coarse stand-in on this exact frame.
@@ -330,6 +335,15 @@ fn plan_lod_transitions(
         mgr.rendered.remove(&coord);
         mgr.rendered_sig.remove(&coord);
         mgr.cache.remove(&coord);
+    }
+
+    let budget = streams
+        .quality
+        .scaled(COARSE_TASK_BUDGET)
+        .saturating_sub(mgr.inflight.load(Ordering::Relaxed));
+    if budget == 0 {
+        *settled = None;
+        return;
     }
 
     // 3. Coarse ring: queue builds for new coords, level changes, AND boundary
@@ -376,10 +390,12 @@ fn plan_lod_transitions(
             }
         }
     }
+    if queue.is_empty() && mgr.is_quiet() {
+        *settled = Some((center, cfg, entity_count));
+        return;
+    }
+    *settled = None;
     queue.sort_by_key(|(d2, _, _)| *d2);
-    let budget = streams.quality
-        .scaled(COARSE_TASK_BUDGET)
-        .saturating_sub(mgr.inflight.load(Ordering::Relaxed));
     for (_, coord, sig) in queue.into_iter().take(budget) {
         queue_coarse_build(&mut mgr, &world, coord, sig);
     }
