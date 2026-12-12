@@ -523,11 +523,15 @@ pub struct WeatherConfig {
     pub quality: WeatherQuality,
     /// World Y where rain morphs into drifting snowflakes (terrain snow line).
     pub snow_line_y: f32,
+    /// Sea plane in world Y (`TerrainConfig::sea_level`; 0 = no water surface).
+    /// Water is not opaque, so the roof-height map stops at the seabed — the
+    /// splash shader lifts surfaces up to this plane so rings ride the water.
+    pub sea_level: f32,
 }
 
 impl Default for WeatherConfig {
     fn default() -> Self {
-        Self { quality: WeatherQuality::Medium, snow_line_y: 176.0 }
+        Self { quality: WeatherQuality::Medium, snow_line_y: 176.0, sea_level: 0.0 }
     }
 }
 
@@ -611,7 +615,8 @@ pub struct SplashMaterial {
     /// (cycles/s), w = skip roofs more than this far above the camera.
     #[uniform(0)]
     pub params: Vec4,
-    /// xy = cell-snapped splash box min corner (world XZ), zw unused.
+    /// xy = cell-snapped splash box min corner (world XZ), z = sea plane
+    /// (water-surface lift), w unused.
     #[uniform(0)]
     pub box_min: Vec4,
     /// xy = occlusion map origin (cell coords), z = map edge (64), w unused.
@@ -894,6 +899,9 @@ fn sync_rain_fx(
     let flash = weather.lightning_flash;
     let tint = mix_rgba(state.fog_color, state.sun_light_color, 0.35)
         + LinearRgba::new(flash * 1.6, flash * 1.6, flash * 1.7, 1.0);
+    // Splash rings read as bright droplet crowns: lift them toward sky-white so
+    // they pop against dark wet ground and stay visible through the water.
+    let splash_tint = mix_rgba(tint, LinearRgba::new(1.25, 1.3, 1.4, 1.0), 0.55);
     let occ_uv = Vec4::new(
         occ.origin.x as f32,
         occ.origin.y as f32,
@@ -931,11 +939,11 @@ fn sync_rain_fx(
             box_min: Vec4::new(
                 pos.x.floor() - SPLASH_HALF,
                 pos.z.floor() - SPLASH_HALF,
-                0.0,
+                config.sea_level,
                 0.0,
             ),
             occ_origin: occ_uv,
-            tint,
+            tint: splash_tint,
             occlusion: mat.occlusion.clone(),
         };
         if *mat != want {
@@ -1056,15 +1064,16 @@ pub fn build(app: &mut App) {
         .add_systems(Update, (sync_wetness, weather_cycle_key).chain());
 }
 
-/// Installs the GPU precipitation (interactive mode only). `snow_line_y` comes
-/// from the terrain config so rain morphs to snow exactly where the world
-/// starts wearing caps.
-pub fn build_visuals(app: &mut App, snow_line_y: f32) {
+/// Installs the GPU precipitation (interactive mode only). `snow_line_y` and
+/// `sea_level` come from the terrain config so rain morphs to snow exactly
+/// where the world starts wearing caps, and splash rings ride the water plane.
+pub fn build_visuals(app: &mut App, snow_line_y: f32, sea_level: f32) {
     app.add_plugins(MaterialPlugin::<RainMaterial>::default())
         .add_plugins(MaterialPlugin::<SplashMaterial>::default())
         .insert_resource(WeatherConfig {
             quality: WeatherQuality::Medium,
             snow_line_y,
+            sea_level,
         })
         .add_systems(Startup, spawn_rain.after(crate::world_sync::setup_block_assets))
         .add_systems(Update, sync_water_rain)

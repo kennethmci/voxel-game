@@ -152,7 +152,7 @@ fn build_interactive(
     }
     // GPU precipitation (rain/snow streaks + ground splashes + roof
     // occlusion). Interactive default: auto-cycling weather starting clear.
-    weather::build_visuals(app, config.snow_line_y as f32);
+    weather::build_visuals(app, config.snow_line_y as f32, config.sea_level as f32);
     if let Some(q) = cli_weather_quality {
         app.world_mut().resource_mut::<weather::WeatherConfig>().quality = q;
     }

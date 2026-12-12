@@ -231,9 +231,11 @@ Precipitation is 100% GPU-driven — two draw calls, zero per-particle CPU:
   profile (`ax²·√ay`) tinted by fog/sun mix + lightning flash.
 - **Ground splashes** (`splash.wesl`): pooled horizontal quads wrapped in a
   24×24 XZ box (snapped to whole cells so rings never shimmer under sub-cell
-  camera motion), snapped to `roof + 0.03`, animating staggered expanding
-  ring phases (`fract(t·2.8 + hash)`); roofs far above the camera are
-  skipped.
+  camera motion), snapped to `surf + 0.05` where `surf` is the heightmap roof
+  lifted to the sea plane wherever terrain sits below it (water is not opaque,
+  so the heightmap alone would bury ocean splashes at the seabed), animating
+  staggered thin expanding-ring phases (`fract(t·2.8 + hash)`); surfaces far
+  above the camera are skipped.
 
 Quality: `WeatherQuality::{Low, Medium, High}` presets on `WeatherConfig`
 (streaks 2500/6000/8000, splashes 400/1000/2000) — switching swaps the two
