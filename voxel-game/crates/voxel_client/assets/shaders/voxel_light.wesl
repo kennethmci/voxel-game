@@ -304,19 +304,25 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     color = mix(color, material.fog_color, fog_t);
 
     // Subtle low-altitude ground fog (`params2.y` density, `params2.z` base Y):
-    // pools softly in valleys and above lake surfaces while hills rise clear.
-    // Disabled when distance fog is off (`fog_start >= 1e8`, e.g. diorama).
+    // stays completely clear near the player in Clear weather (starts past
+    // 75 blocks) and pools softly in distant valleys/lakes; creeps closer when
+    // wet/rainy (`params0.z`). Disabled when distance fog is off (`fog_start >= 1e8`).
     if (material.params2.y > 0.001 && material.fog_start < 1e8) {
-        let gf_h = exp(-max(input.world_position.y - material.params2.z, 0.0) * 0.11);
-        let gf_d = 1.0 - exp(-max(dist - 10.0, 0.0) * 0.012);
-        let gf_wisp = textureSampleLevel(
-            cloud_noise,
-            cloud_sampler,
-            input.world_position.xz * 0.008 + material.cloud_wind.xy * 0.00035,
-            0.0,
-        ).r;
-        let gf = clamp(gf_h * gf_d * material.params2.y * (0.72 + 0.28 * gf_wisp), 0.0, 0.42);
-        color = mix(color, material.fog_color, gf);
+        let damp = clamp(material.params0.z * 1.4, 0.0, 1.0);
+        let near_start = mix(75.0, 20.0, damp);
+        let near_end = mix(220.0, 120.0, damp);
+        let gf_d = smoothstep(near_start, near_end, dist);
+        if (gf_d > 0.001) {
+            let gf_h = exp(-max(input.world_position.y - material.params2.z, 0.0) * 0.11);
+            let gf_wisp = textureSampleLevel(
+                cloud_noise,
+                cloud_sampler,
+                input.world_position.xz * 0.008 + material.cloud_wind.xy * 0.00035,
+                0.0,
+            ).r;
+            let gf = clamp(gf_h * gf_d * material.params2.y * (0.72 + 0.28 * gf_wisp), 0.0, 0.38);
+            color = mix(color, material.fog_color, gf);
+        }
     }
 
     // Forward Mie in-scatter: a subtle glow when looking toward the sun/moon
@@ -330,12 +336,12 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     // dipping behind hills or tree edges. Strictly gated so looking away from
     // the sun or running on Low quality skips the loop with zero cost.
     let ray_strength = material.params2.w;
-    let low_sun = smoothstep(-0.02, 0.08, l.y) * (0.35 + 0.65 * (1.0 - smoothstep(0.18, 0.62, l.y)));
+    let low_sun = smoothstep(-0.01, 0.07, l.y) * (0.35 + 0.65 * (1.0 - smoothstep(0.16, 0.65, l.y)));
     if (ray_strength > 0.001 && material.sun_dir.w > 0.0 && material.fog_start < 1e8
-        && sun_align > 0.22 && low_sun > 0.01 && shadow_max > 0.0) {
-        let march_dist = min(dist, min(shadow_max * 0.65, 160.0));
-        if (march_dist > 6.0) {
-            let steps = select(6, 10, ray_strength > 0.26);
+        && sun_align > 0.20 && low_sun > 0.01 && shadow_max > 0.0) {
+        let march_dist = min(dist, min(shadow_max * 0.75, 200.0));
+        if (march_dist > 4.0) {
+            let steps = select(8, 14, ray_strength > 0.26);
             let jitter = fract(52.9829189 * fract(dot(input.frag_coord.xy, vec2<f32>(0.06711056, 0.00583715))));
             let cam_pos = view_bindings::view.world_position.xyz;
             let ray_dir = -v;
@@ -356,15 +362,14 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
                     sample_vz,
                     input.frag_coord.xy,
                 );
-                // Weight slightly toward low-altitude misty air where shafts read best.
-                let alt_w = 0.55 + 0.45 * exp(-max(sample_pos.y - material.params2.z, 0.0) * 0.04);
+                let alt_w = 0.65 + 0.35 * exp(-max(sample_pos.y - material.params2.z, 0.0) * 0.03);
                 lit_air += s * alt_w;
             }
             let shaft = lit_air / f32(steps);
-            let phase = pow(sun_align, 5.0) * 0.65 + pow(sun_align, 16.0) * 0.55;
-            let dist_w = smoothstep(8.0, 65.0, march_dist);
+            let phase = pow(sun_align, 4.0) * 0.55 + pow(sun_align, 14.0) * 0.65;
+            let dist_w = smoothstep(4.0, 45.0, march_dist);
             let beam = shaft * phase * low_sun * dist_w * ray_strength * material.sun_dir.w;
-            color = vec4<f32>(color.rgb + material.sun_color.rgb * beam * 0.42, color.a);
+            color = vec4<f32>(color.rgb + material.sun_color.rgb * beam * 1.45, color.a);
         }
     }
 

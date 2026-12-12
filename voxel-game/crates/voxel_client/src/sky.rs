@@ -355,13 +355,14 @@ fn dir4(v: Vec3, w: f32) -> Vec4 {
 
 fn sync_sky_uniforms(
     state: Res<AtmosphereState>,
+    lighting: Option<Res<crate::lighting::LightingConfig>>,
     time: Res<Time>,
     handles: Res<SkyHandles>,
     mut materials: ResMut<Assets<SkyMaterial>>,
 ) {
     let Some(mut mat) = materials.get_mut(&handles.sky) else { return };
-    let sun_amount = smoothstep(-0.04, 0.02, state.sun_elevation);
     let moon_amount = state.star_visibility * (0.3 + 0.7 * state.moon_fullness);
+    let god_ray_strength = lighting.as_deref().map_or(0.0, |l| l.quality.god_ray_strength());
     let want = SkyMaterial {
         zenith_color: state.zenith_color,
         horizon_color: state.horizon_color,
@@ -373,7 +374,7 @@ fn sync_sky_uniforms(
             state.star_visibility,
             time.elapsed_secs().min(100_000.0),
             moon_amount,
-            if sun_amount > 0.0 { 1.0 } else { 0.0 },
+            god_ray_strength,
         ),
     };
     if *mat != want {

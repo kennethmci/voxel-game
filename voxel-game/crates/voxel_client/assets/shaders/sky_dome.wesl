@@ -8,6 +8,7 @@
 
 import bevy_pbr::render::mesh_functions::{get_world_from_local, mesh_position_local_to_clip};
 import bevy_pbr::render::mesh_view_bindings as view_bindings;
+import bevy_pbr::render::shadows::fetch_directional_shadow;
 
 @if(TONEMAP_IN_SHADER)
 import bevy_core_pipeline::tonemapping::tone_mapping;
@@ -80,6 +81,40 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let disc = smoothstep(0.99965, 0.99985, sd);
     let corona = pow(max(sd, 0.0), 200.0) * 0.5 + pow(max(sd, 0.0), 20.0) * 0.10;
     sky = sky + material.sun_disc_color.rgb * (disc * 2.0 + corona) * sun_vis;
+
+    // Volumetric shadow-map god rays streaming past hills and tree edges into
+    // the sky around a low sun (`params.w` = LightingQuality god-ray strength).
+    let ray_strength = material.params.w;
+    let low_sun = smoothstep(-0.01, 0.07, elev) * (0.35 + 0.65 * (1.0 - smoothstep(0.16, 0.65, elev)));
+    if (ray_strength > 0.001 && low_sun > 0.01 && sd > 0.25 && dir.y > -0.05) {
+        let steps = select(10, 14, ray_strength > 0.26);
+        let jitter = fract(52.9829189 * fract(dot(input.clip_position.xy, vec2<f32>(0.06711056, 0.00583715))));
+        let cam_pos = view_bindings::view.world_position.xyz;
+        let march_dist = 180.0;
+        var lit_air = 0.0;
+        for (var i: i32 = 0; i < steps; i = i + 1) {
+            let frac = (f32(i) + jitter) / f32(steps);
+            let sample_pos = cam_pos + dir * (march_dist * frac * frac);
+            let sample_vz = dot(vec4<f32>(
+                view_bindings::view.view_from_world[0].z,
+                view_bindings::view.view_from_world[1].z,
+                view_bindings::view.view_from_world[2].z,
+                view_bindings::view.view_from_world[3].z,
+            ), vec4<f32>(sample_pos, 1.0));
+            let s = fetch_directional_shadow(
+                0u,
+                vec4<f32>(sample_pos, 1.0),
+                vec3<f32>(0.0, 1.0, 0.0),
+                sample_vz,
+                input.clip_position.xy,
+            );
+            lit_air += s;
+        }
+        let shaft = lit_air / f32(steps);
+        let phase = pow(max(sd, 0.0), 4.0) * 0.55 + pow(max(sd, 0.0), 14.0) * 0.65;
+        let beam = shaft * phase * low_sun * ray_strength * 1.15;
+        sky = sky + material.sun_disc_color.rgb * beam;
+    }
 
     // Moon: disc on moon_dir with an analytic terminator cap for the phase
     // (fullness 1 lights the whole disc, 0 hides it).
