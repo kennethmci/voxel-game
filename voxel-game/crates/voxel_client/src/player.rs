@@ -317,8 +317,13 @@ fn is_fluid_at(world: &voxel_core::world::VoxelWorld, p: Vec3) -> bool {
         .is_some_and(|c| voxel_core::blocks::is_fluid(c.block_id))
 }
 
-/// True if the player AABB (0.6×1.8, feet at `feet`) overlaps any solid cell.
-fn box_collides(world: &voxel_core::world::VoxelWorld, feet: Vec3) -> bool {
+/// True if the player AABB (0.6×1.8, feet at `feet`) overlaps any solid cell
+/// or solid tree trunk collider.
+fn box_collides(
+    world: &voxel_core::world::VoxelWorld,
+    veg: Option<&crate::vegetation_manager::VegLodManager>,
+    feet: Vec3,
+) -> bool {
     let min = feet - Vec3::Y * 0.001;
     let max = feet + Vec3::Y * HEIGHT;
     let x0 = (min.x - HALF_WIDTH).floor() as i32;
@@ -334,6 +339,13 @@ fn box_collides(world: &voxel_core::world::VoxelWorld, feet: Vec3) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    if let Some(veg) = veg {
+        let pmin = Vec3::new(min.x - HALF_WIDTH, min.y, min.z - HALF_WIDTH);
+        let pmax = Vec3::new(max.x + HALF_WIDTH, max.y, max.z + HALF_WIDTH);
+        if veg.collides_player(pmin, pmax) {
+            return true;
         }
     }
     false
@@ -352,6 +364,7 @@ fn apply_movement(
     mut selected: ResMut<SelectedSize>,
     mut last_a_tap: Local<f32>,
     underwater: Option<ResMut<crate::water::UnderwaterState>>,
+    veg: Option<Res<crate::vegetation_manager::VegLodManager>>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let Ok((mut player, mut transform)) = players.single_mut() else {
@@ -494,20 +507,21 @@ fn apply_movement(
     let mut feet = transform.translation - Vec3::Y * EYE_HEIGHT;
     player.grounded = false;
 
+    let veg_ref = veg.as_deref();
     let dx = player.velocity.x * dt;
-    if !box_collides(&world, feet + Vec3::X * dx) {
+    if !box_collides(&world, veg_ref, feet + Vec3::X * dx) {
         feet.x += dx;
     } else {
         player.velocity.x = 0.0;
     }
     let dz = player.velocity.z * dt;
-    if !box_collides(&world, feet + Vec3::Z * dz) {
+    if !box_collides(&world, veg_ref, feet + Vec3::Z * dz) {
         feet.z += dz;
     } else {
         player.velocity.z = 0.0;
     }
     let dy = player.velocity.y * dt;
-    if box_collides(&world, feet + Vec3::Y * dy) {
+    if box_collides(&world, veg_ref, feet + Vec3::Y * dy) {
         if dy < 0.0 {
             player.grounded = true;
             player.impact_speed = player.velocity.y.abs();

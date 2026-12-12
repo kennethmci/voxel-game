@@ -838,22 +838,31 @@ fn leaf_ellipsoid(g: &mut MicroGrid, rng: &mut Rng, c: [f32; 3], r: [f32; 3], ma
     }
 }
 
-/// Oak: rooted 2×2-micro trunk with forks + layered rounded leaf crown,
-/// `scale = 0.5` (trunk = 1×1 world unit, crown ~10–13 world units tall).
+/// Oak: rooted 2×2-micro trunk with forks + asymmetric layered leaf crown,
+/// `scale = 0.5` (trunk = 1×1 world unit, crown ~9–14 world units tall).
 fn build_oak_tree(rng: &mut Rng) -> MicroGrid {
-    let mut g = MicroGrid::new([26, 28, 26], 0.5);
-    let cx = 12;
-    let trunk_h = rng.range(10, 13);
-    g.fill_box([cx, 0, 12], [cx + 1, trunk_h, 13], MAT_TRUNK);
-    // Two or three fork branches angling up into the crown.
-    let forks = rng.range(2, 3);
+    let mut g = MicroGrid::new([28, 30, 28], 0.5);
+    let cx = 13;
+    let trunk_h = rng.range(8, 15);
+    let lean_x = rng.range(-1, 1);
+    let lean_z = rng.range(-1, 1);
+    for y in 0..=trunk_h {
+        let shift = if y > trunk_h / 2 { 1 } else { 0 };
+        let tx = cx + lean_x * shift;
+        let tz = 13 + lean_z * shift;
+        g.fill_box([tx, y, tz], [tx + 1, y, tz + 1], MAT_TRUNK);
+    }
+    let top_x = cx + lean_x;
+    let top_z = 13 + lean_z;
+    // Two to four fork branches angling up into the crown.
+    let forks = rng.range(2, 4);
     for _ in 0..forks {
-        let dir_x = rng.range(-1, 1) * 2;
-        let dir_z = rng.range(-1, 1) * 2;
-        let (mut x, mut y, mut z) = (cx, trunk_h, 12);
-        for _ in 0..rng.range(3, 5) {
-            x += dir_x.signum().max(-1).min(1);
-            z += dir_z.signum().max(-1).min(1);
+        let dir_x = rng.range(-1, 1);
+        let dir_z = rng.range(-1, 1);
+        let (mut x, mut y, mut z) = (top_x, trunk_h, top_z);
+        for _ in 0..rng.range(3, 6) {
+            x += dir_x;
+            z += dir_z;
             y += 1;
             g.set(x, y, z, MAT_TRUNK);
             g.set(x + 1, y, z, MAT_TRUNK);
@@ -861,32 +870,44 @@ fn build_oak_tree(rng: &mut Rng) -> MicroGrid {
             g.set(x + 1, y, z + 1, MAT_TRUNK);
         }
     }
-    // Layered crown: a wide lower ellipsoid + a smaller sunlit cap on top.
+    // Asymmetric layered crown: varied width/height + offset side lobe so
+    // neighboring oaks don't look like stamped clones.
     let base = trunk_h + 1;
-    leaf_ellipsoid(&mut g, rng, [13.0, base as f32 + 3.0, 13.0], [6.5, 4.0, 6.5], MAT_OAK_LEAF, 0.35);
-    leaf_ellipsoid(&mut g, rng, [13.0, base as f32 + 6.5, 13.0], [4.5, 3.0, 4.5], MAT_OAK_LEAF, 0.30);
+    let rx = 5.5 + rng.f() * 2.8;
+    let rz = 5.5 + rng.f() * 2.8;
+    let ry = 3.2 + rng.f() * 1.8;
+    let ox = top_x as f32 + 0.5 + (rng.f() - 0.5) * 2.0;
+    let oz = top_z as f32 + 0.5 + (rng.f() - 0.5) * 2.0;
+    let top_c = [
+        ox + (rng.f() - 0.5) * 3.0,
+        base as f32 + 5.8 + rng.f() * 1.5,
+        oz + (rng.f() - 0.5) * 3.0,
+    ];
+    leaf_ellipsoid(&mut g, rng, [ox, base as f32 + 2.8, oz], [rx, ry, rz], MAT_OAK_LEAF, 0.38);
+    leaf_ellipsoid(&mut g, rng, top_c, [rx * 0.68, ry * 0.72, rz * 0.68], MAT_OAK_LEAF, 0.34);
     hollow_interior(&mut g);
     g
 }
 
 /// Pine/spruce: slender trunk + tiered conical whorls, `scale = 0.5`,
-/// 12–18 world units tall — the mountain highland tree.
+/// 11–18 world units tall — the mountain highland tree.
 fn build_pine_tree(rng: &mut Rng) -> MicroGrid {
-    let mut g = MicroGrid::new([24, 36, 24], 0.5);
+    let mut g = MicroGrid::new([24, 38, 24], 0.5);
     let cx = 11;
-    let top = rng.range(30, 35);
+    let top = rng.range(24, 36);
     g.fill_box([cx, 0, 11], [cx + 1, top, 12], MAT_PINE_BARK);
-    // Conical whorls: disk radius shrinks linearly with height, edges eroded.
-    let start = 6;
+    // Conical whorls: varied skirt height, width, and subtle tier gaps.
+    let start = rng.range(4, 9);
+    let max_r = 7.0 + rng.f() * 3.5;
     for y in start..top {
-        let t = (y - start) as f32 / (top - start) as f32;
-        let r = (1.0 - t) * 9.5 + 0.8;
-        let r = r + rng.f() * 0.8;
+        let t = (y - start) as f32 / (top - start).max(1) as f32;
+        let tier = if (y - start) % 4 == 0 { 1.12 } else { 0.92 };
+        let r = ((1.0 - t) * max_r + 0.8) * tier + rng.f() * 0.9;
         let ri = r.floor() as i32;
         for dz in -ri..=ri {
             for dx in -ri..=ri {
                 let d = (dx as f32 * dx as f32 + dz as f32 * dz as f32).sqrt();
-                if d <= r && rng.f() > 0.12 * (d / r.max(0.001)) {
+                if d <= r && rng.f() > 0.16 * (d / r.max(0.001)) {
                     g.set(cx + dx, y, 11 + dz, MAT_PINE_LEAF);
                 }
             }
@@ -900,12 +921,27 @@ fn build_pine_tree(rng: &mut Rng) -> MicroGrid {
 
 /// Birch: slender white trunk, tall and narrow with a sparse high crown.
 fn build_birch_tree(rng: &mut Rng) -> MicroGrid {
-    let mut g = MicroGrid::new([20, 32, 20], 0.5);
-    let cx = 9;
-    let trunk_h = rng.range(20, 24);
-    g.fill_box([cx, 0, 9], [cx + 1, trunk_h, 10], MAT_BIRCH_BARK);
-    leaf_ellipsoid(&mut g, rng, [10.0, trunk_h as f32 + 2.0, 10.0], [4.6, 3.6, 4.6], MAT_BIRCH_LEAF, 0.45);
-    leaf_ellipsoid(&mut g, rng, [10.0, trunk_h as f32 + 5.0, 10.0], [3.0, 2.4, 3.0], MAT_BIRCH_LEAF, 0.40);
+    let mut g = MicroGrid::new([22, 34, 22], 0.5);
+    let cx = 10;
+    let trunk_h = rng.range(16, 25);
+    let bend_x = rng.range(-1, 1);
+    let bend_z = rng.range(-1, 1);
+    for y in 0..=trunk_h {
+        let s = if y > trunk_h * 2 / 3 { 1 } else { 0 };
+        g.fill_box([cx + bend_x * s, y, 10 + bend_z * s], [cx + 1 + bend_x * s, y, 11 + bend_z * s], MAT_BIRCH_BARK);
+    }
+    let ox = (cx + bend_x) as f32 + 0.5;
+    let oz = (10 + bend_z) as f32 + 0.5;
+    let rw = 3.8 + rng.f() * 2.0;
+    let b_ry1 = 3.2 + rng.f() * 1.4;
+    let b_top_c = [
+        ox + (rng.f() - 0.5) * 2.0,
+        trunk_h as f32 + 4.8,
+        oz + (rng.f() - 0.5) * 2.0,
+    ];
+    let b_ry2 = 2.2 + rng.f() * 1.0;
+    leaf_ellipsoid(&mut g, rng, [ox, trunk_h as f32 + 1.5, oz], [rw, b_ry1, rw], MAT_BIRCH_LEAF, 0.48);
+    leaf_ellipsoid(&mut g, rng, b_top_c, [rw * 0.65, b_ry2, rw * 0.65], MAT_BIRCH_LEAF, 0.44);
     hollow_interior(&mut g);
     g
 }
@@ -980,6 +1016,51 @@ pub struct VegInstance {
     pub tint: [f32; 3],
 }
 
+/// Solid trunk collision cylinder for a placed tree instance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeCollider {
+    pub x: f32,
+    pub z: f32,
+    pub y_min: f32,
+    pub y_max: f32,
+    pub radius: f32,
+}
+
+/// Returns the solid trunk collider for a tree instance, or `None` for
+/// non-colliding ground cover (grass, wildflowers, shrubs).
+pub fn tree_collider(inst: &VegInstance) -> Option<TreeCollider> {
+    let (base_r, base_h) = match inst.kind {
+        VegKind::OakTree => (0.52, 6.5),
+        VegKind::PineTree => (0.44, 12.0),
+        VegKind::BirchTree => (0.40, 9.5),
+        _ => return None,
+    };
+    Some(TreeCollider {
+        x: inst.x,
+        z: inst.z,
+        y_min: inst.y as f32,
+        y_max: inst.y as f32 + base_h * inst.scale,
+        radius: base_r * inst.scale,
+    })
+}
+
+/// True if an axis-aligned box `[min, max]` overlaps any tree trunk collider.
+pub fn aabb_collides_trees(min: [f32; 3], max: [f32; 3], colliders: &[TreeCollider]) -> bool {
+    for c in colliders {
+        if max[1] <= c.y_min || min[1] >= c.y_max {
+            continue;
+        }
+        let closest_x = c.x.clamp(min[0], max[0]);
+        let closest_z = c.z.clamp(min[2], max[2]);
+        let dx = c.x - closest_x;
+        let dz = c.z - closest_z;
+        if dx * dx + dz * dz < c.radius * c.radius {
+            return true;
+        }
+    }
+    false
+}
+
 /// Max surface slope for tree placement (sheer cliffs stay bare).
 pub const TREE_MAX_SLOPE: f32 = 0.85;
 /// Max surface slope for ground cover (a bit more forgiving than trees).
@@ -1029,7 +1110,8 @@ pub fn sample_chunk_vegetation(
     let mut out = Vec::new();
     let mut occupied = HashSet::new();
 
-    // -- Trees: 4×4 jittered grid, one candidate cell per 4×4 block ---------
+    // -- Trees: 4×4 jittered grid, ~80% sparser than original with multi-scale
+    // grove/clearing noise so stands look organic rather than uniform.
     for gz in 0..(dim / 4) {
         for gx in 0..(dim / 4) {
             let bx = coord.x * (dim / 4) + gx;
@@ -1037,12 +1119,15 @@ pub fn sample_chunk_vegetation(
             let h_tree = veg_hash(seed, bx, bz, 7);
             let wx0 = origin.x + gx * 4;
             let wz0 = origin.z + gz * 4;
-            let forest = value_noise(seed, wx0 as f32, wz0 as f32, 96.0, 11);
-            let mut p = 0.05 + 0.55 * forest * forest;
-            // Highland ground favors denser stands; heavily eroded ground thins.
+            let forest = value_noise(seed, wx0 as f32, wz0 as f32, 110.0, 11);
+            let grove = value_noise(seed, wx0 as f32, wz0 as f32, 38.0, 19);
+            let density = forest * 0.65 + grove * 0.35;
+            // ~20% of the previous 0.05 + 0.55*f^2 rate, clustered into natural
+            // groves with open meadows between them.
+            let mut p = 0.008 + 0.115 * density * density * density;
             let s_center = sample_at(wx0 + 2, wz0 + 2).copied().unwrap_or_default();
             if s_center.continent > 0.35 {
-                p *= 1.35;
+                p *= 1.25;
             }
             if unit(h_tree) >= p {
                 continue;
@@ -1077,11 +1162,16 @@ pub fn sample_chunk_vegetation(
                 }
             };
             occupied.insert((wx, wz));
-            out.push(stamp_instance(kind, variant, wx, s.height, wz, h_tree, 1.0, 0.15));
+            // Wide scale variation (0.65..1.35) + fractional XZ jitter so trees
+            // vary naturally from young saplings to tall old-growth stands.
+            let mut inst = stamp_instance(kind, variant, wx, s.height, wz, h_tree, 0.65, 0.70);
+            inst.x += (unit(h_tree >> 33) - 0.5) * 0.7;
+            inst.z += (unit(h_tree >> 37) - 0.5) * 0.7;
+            out.push(inst);
         }
     }
 
-    // -- Ground cover: grass tufts, flowers, shrubs --------------------------
+    // -- Ground cover: clumped grass patches, flowers, shrubs ----------------
     for lz in 0..dim {
         for lx in 0..dim {
             let wx = origin.x + lx;
@@ -1103,11 +1193,13 @@ pub fn sample_chunk_vegetation(
             }
             let h = veg_hash(seed, wx, wz, 5);
             let r = unit(h);
-            // Clumping meadow noise: dense tufts and open patches, not salt.
-            let meadow = value_noise(seed, wx as f32, wz as f32, 24.0, 13);
+            // Two-scale patch noise: grass grows in distinct natural batches
+            // with clean open turf between clumps instead of carpeting every cell.
+            let patch = value_noise(seed, wx as f32, wz as f32, 18.0, 13) * 0.65
+                + value_noise(seed, wx as f32, wz as f32, 7.0, 23) * 0.35;
             // Scree bands below cliffs get shrubs instead of grass.
             if s.slope > SCREE_SLOPE {
-                if r < 0.07 {
+                if r < 0.06 {
                     out.push(stamp_instance(
                         VegKind::Shrub,
                         (h as u8) % 2,
@@ -1115,13 +1207,15 @@ pub fn sample_chunk_vegetation(
                         s.height,
                         wz,
                         h,
-                        0.9,
-                        0.2,
+                        0.85,
+                        0.30,
                     ));
                 }
                 continue;
             }
-            let p_grass = 0.16 + 0.5 * meadow;
+            let clump = ((patch - 0.52) / 0.32).clamp(0.0, 1.0);
+            let p_grass = clump * clump * 0.68;
+            let p_flower = if patch > 0.48 { 0.028 } else { 0.004 };
             if r < p_grass {
                 out.push(stamp_instance(
                     VegKind::GrassTuft,
@@ -1130,10 +1224,10 @@ pub fn sample_chunk_vegetation(
                     s.height,
                     wz,
                     h,
-                    0.85,
-                    0.35,
+                    0.75,
+                    0.45,
                 ));
-            } else if r < p_grass + 0.035 {
+            } else if r < p_grass + p_flower {
                 out.push(stamp_instance(
                     VegKind::Wildflower,
                     (h as u8) % 3,
@@ -1141,10 +1235,10 @@ pub fn sample_chunk_vegetation(
                     s.height,
                     wz,
                     h,
-                    0.9,
-                    0.2,
+                    0.85,
+                    0.25,
                 ));
-            } else if r > 0.985 {
+            } else if r > 0.992 {
                 out.push(stamp_instance(
                     VegKind::Shrub,
                     (h as u8) % 2,
@@ -1152,8 +1246,8 @@ pub fn sample_chunk_vegetation(
                     s.height,
                     wz,
                     h,
-                    0.9,
-                    0.2,
+                    0.85,
+                    0.30,
                 ));
             }
         }
@@ -1184,11 +1278,11 @@ fn stamp_instance(
 ) -> VegInstance {
     let yaw = unit(h >> 13) * std::f32::consts::TAU;
     let scale = scale_lo + unit(h >> 21) * scale_span;
-    let base_tint = 0.88 + unit(h >> 29) * 0.24;
+    let base_tint = 0.80 + unit(h >> 29) * 0.38;
     let tint = [
-        base_tint * (0.94 + unit(h >> 5) * 0.12),
-        base_tint * (0.94 + unit(h >> 17) * 0.12),
-        base_tint * (0.94 + unit(h >> 25) * 0.12),
+        base_tint * (0.90 + unit(h >> 5) * 0.20),
+        base_tint * (0.92 + unit(h >> 17) * 0.16),
+        base_tint * (0.88 + unit(h >> 25) * 0.22),
     ];
     VegInstance {
         kind,
@@ -1651,6 +1745,29 @@ mod tests {
             cfg.level_at(center, IVec3::new(cfg.lod2_radius + 1, 0, 0)),
             None
         );
+    }
+
+    #[test]
+    fn tree_colliders_block_trunk_and_ignore_ground_cover() {
+        let oak = VegInstance {
+            kind: VegKind::OakTree,
+            variant: 0,
+            x: 10.5,
+            y: 20,
+            z: 10.5,
+            yaw: 0.0,
+            scale: 1.0,
+            tint: [1.0; 3],
+        };
+        let grass = VegInstance { kind: VegKind::GrassTuft, ..oak };
+        assert!(tree_collider(&grass).is_none());
+        let col = tree_collider(&oak).expect("oak must produce a collider");
+        // Overlapping trunk
+        assert!(aabb_collides_trees([10.0, 20.0, 10.0], [10.6, 21.8, 10.6], &[col]));
+        // Clearly beside trunk
+        assert!(!aabb_collides_trees([12.0, 20.0, 10.0], [12.6, 21.8, 10.6], &[col]));
+        // Above trunk height
+        assert!(!aabb_collides_trees([10.2, 30.0, 10.2], [10.8, 31.8, 10.8], &[col]));
     }
 }
 

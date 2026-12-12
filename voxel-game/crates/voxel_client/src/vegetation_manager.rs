@@ -27,7 +27,7 @@ use bevy::tasks::AsyncComputeTaskPool;
 use voxel_core::lod::column_distance_sq;
 use voxel_core::terrain::TerrainGenerator;
 use voxel_core::types::CHUNK_SIZE;
-use voxel_core::vegetation::{self, VegArchetypeLibrary, VegLodConfig, VegLodLevel};
+use voxel_core::vegetation::{self, TreeCollider, VegArchetypeLibrary, VegLodConfig, VegLodLevel};
 use voxel_core::world::VoxelWorld;
 
 use crate::vegetation::{VegetationMaterial, ATTRIBUTE_VEG_TINT};
@@ -47,8 +47,9 @@ pub struct VegAssets {
 }
 
 /// One finished chunk column: level it was meshed at + the Bevy mesh (`None`
-/// when the column holds no vegetation at that level).
-type VegDone = ((i32, i32), VegLodLevel, Option<Mesh>);
+/// when the column holds no vegetation at that level) + optional trunk
+/// colliders (populated for `VegLod0` columns near the player).
+type VegDone = ((i32, i32), VegLodLevel, Option<Mesh>, Option<Vec<TreeCollider>>);
 
 /// Drives the concentric vegetation disks around the streaming center.
 #[derive(Resource)]
@@ -62,6 +63,8 @@ pub struct VegLodManager {
     /// One render entity per column; its `Mesh3d` is swapped on level changes
     /// so transitions never show a hole.
     entities: HashMap<(i32, i32), Entity>,
+    /// Solid tree trunk colliders for near (`VegLod0`) columns.
+    tree_colliders: HashMap<(i32, i32), Vec<TreeCollider>>,
     /// Columns with a task in flight.
     pending: HashSet<(i32, i32)>,
     /// Lod0 chunk coords whose `modified` flag has already triggered a veg
@@ -90,6 +93,7 @@ pub fn build(
         world,
         rendered: HashMap::new(),
         entities: HashMap::new(),
+        tree_colliders: HashMap::new(),
         pending: HashSet::new(),
         edited_seen: HashSet::new(),
         inflight: Arc::new(AtomicUsize::new(0)),
@@ -134,6 +138,28 @@ impl VegLodManager {
     pub fn is_quiet(&self) -> bool {
         self.pending.is_empty() && self.inflight.load(Ordering::Relaxed) == 0
     }
+
+    /// True if an axis-aligned player box `[min, max]` overlaps any loaded
+    /// tree trunk collider in the overlapping chunk columns.
+    pub fn collides_player(&self, min: Vec3, max: Vec3) -> bool {
+        let cs = CHUNK_SIZE as i32;
+        let cx0 = (min.x - 1.5).floor() as i32;
+        let cx1 = (max.x + 1.5).floor() as i32;
+        let cz0 = (min.z - 1.5).floor() as i32;
+        let cz1 = (max.z + 1.5).floor() as i32;
+        let min_a = [min.x, min.y, min.z];
+        let max_a = [max.x, max.y, max.z];
+        for cz in cz0.div_euclid(cs)..=cz1.div_euclid(cs) {
+            for cx in cx0.div_euclid(cs)..=cx1.div_euclid(cs) {
+                if let Some(cols) = self.tree_colliders.get(&(cx, cz)) {
+                    if vegetation::aabb_collides_trees(min_a, max_a, cols) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Recomputes the vegetation disk plan around [`StreamingCenter`]: retire
@@ -162,6 +188,7 @@ fn plan_veg_lod(
             commands.entity(entity).despawn();
         }
         mgr.rendered.remove(&key);
+        mgr.tree_colliders.remove(&key);
     }
 
     // 2. Player edits: a loaded Lod0 chunk that just turned `modified` dirties
@@ -229,17 +256,22 @@ fn queue_veg_build(mgr: &mut VegLodManager, key: (i32, i32), level: VegLodLevel,
                 key.1 * CHUNK_SIZE as i32,
             );
             let column = IVec3::new(key.0, 0, key.1);
-            let mesh = {
+            let cleared = if edited {
                 let world = world.lock().unwrap();
-                // Only edited columns pay for the live-world cleared scan;
-                // untouched columns match the procedural heightmap exactly.
-                let cleared = if edited {
-                    compute_cleared(&world, &generator, key)
-                } else {
-                    HashSet::new()
-                };
-                let instances = vegetation::sample_chunk_vegetation(&generator, column, &cleared);
-                let veg = vegetation::mesh_chunk_vegetation(
+                compute_cleared(&world, &generator, key)
+            } else {
+                HashSet::new()
+            };
+            let instances = vegetation::sample_chunk_vegetation(&generator, column, &cleared);
+            let colliders = (level == VegLodLevel::VegLod0).then(|| {
+                instances
+                    .iter()
+                    .filter_map(vegetation::tree_collider)
+                    .collect::<Vec<_>>()
+            });
+            let veg = if level == VegLodLevel::VegLod0 {
+                let world = world.lock().unwrap();
+                vegetation::mesh_chunk_vegetation(
                     origin,
                     &instances,
                     level,
@@ -248,11 +280,21 @@ fn queue_veg_build(mgr: &mut VegLodManager, key: (i32, i32), level: VegLodLevel,
                         Some(l) => (l.skylight(), l.blocklight()),
                         None => (voxel_core::chunk::MAX_LIGHT, 0),
                     },
-                );
-                (!veg.is_empty()).then(|| to_bevy_veg_mesh(&veg))
+                )
+            } else {
+                // Distant vegetation rings sit outside loaded Lod0 chunks;
+                // skip locking the world mutex altogether.
+                vegetation::mesh_chunk_vegetation(
+                    origin,
+                    &instances,
+                    level,
+                    &archetypes,
+                    &|_| (voxel_core::chunk::MAX_LIGHT, 0),
+                )
             };
+            let mesh = (!veg.is_empty()).then(|| to_bevy_veg_mesh(&veg));
             inflight.fetch_sub(1, Ordering::Relaxed);
-            let _ = tx.send((key, level, mesh));
+            let _ = tx.send((key, level, mesh, colliders));
         })
         .detach();
 }
@@ -316,11 +358,20 @@ fn receive_veg_meshes(
         drained
     };
     let center = center.0;
-    for (key, level, mesh) in drained {
+    for (key, level, mesh, colliders) in drained {
         mgr.pending.remove(&key);
         let column = IVec3::new(key.0, 0, key.1);
         if mgr.config.level_at(center, column) != Some(level) {
             continue; // became stale in flight
+        }
+        if let Some(cols) = colliders {
+            if cols.is_empty() {
+                mgr.tree_colliders.remove(&key);
+            } else {
+                mgr.tree_colliders.insert(key, cols);
+            }
+        } else {
+            mgr.tree_colliders.remove(&key);
         }
         // Only the near disk casts into the shadow map; coarse rings are pure
         // receivers (same budget discipline as the terrain rings).
