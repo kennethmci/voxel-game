@@ -402,11 +402,12 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 /// Edge length (cells) of the rain-occlusion heightmap around the camera.
 pub const OCCLUSION_SIZE: i32 = 64;
 
-/// Highest opaque cell top `Y` for every `(x, z)` column in the window
+/// Highest opaque or fluid surface `Y` for every `(x, z)` column in the window
 /// `[origin.x, origin.x + size) × [origin.y, origin.y + size)` (row-major,
 /// `v * size + u`). Scans the loaded chunks top-down per chunk with linear
-/// (cache-friendly) cell order, resolving each column at its first opaque
-/// cell; columns with nothing loaded above the floor report `min_y`.
+/// (cache-friendly) cell order, resolving each column at its first opaque cell
+/// (top `y + 1`) or fluid cell (recessed meniscus `y + 1 - WATER_TOP_RECESS`);
+/// columns with nothing loaded above the floor report `min_y`.
 ///
 /// Exact by construction (this *is* the same top-surface the skylight column
 /// rule encodes), and cheap: only the ≤ 3×3 chunk columns and ≤ 8 vertical
@@ -451,6 +452,11 @@ pub fn compute_occlusion_heights(world: &VoxelWorld, origin: IVec2, size: i32) -
                             if voxel_core::blocks::is_opaque(cell.block_id) {
                                 resolved[idx] = true;
                                 heights[idx] = (cy * cs + ly + 1) as f32;
+                                unresolved -= 1;
+                            } else if voxel_core::blocks::is_fluid(cell.block_id) {
+                                resolved[idx] = true;
+                                heights[idx] = (cy * cs + ly + 1) as f32
+                                    - voxel_core::mesher::WATER_TOP_RECESS;
                                 unresolved -= 1;
                             }
                         }
@@ -1234,6 +1240,38 @@ mod tests {
         // falls freely where nothing is loaded).
         let empty = compute_occlusion_heights(&world, IVec2::new(200, 200), 16);
         assert!(empty.iter().all(|h| *h == world.min_y as f32));
+    }
+
+    #[test]
+    fn occlusion_resolves_water_at_meniscus_height() {
+        let mut world = VoxelWorld::new();
+        world.ensure_chunk(IVec3::ZERO);
+        let dirt = voxel_core::types::CellData { block_id: 1, size: 1, anchor_offset: 0 };
+        let water = voxel_core::types::CellData {
+            block_id: voxel_core::blocks::WATER,
+            size: 1,
+            anchor_offset: 0,
+        };
+        world.chunk_mut(IVec3::ZERO).unwrap().fill_box(
+            IVec3::new(0, 0, 0),
+            IVec3::new(15, 2, 15),
+            dirt,
+        );
+        // Water pool at y = 3..=6 over (2..10, 2..10); meniscus sits at 7 - WATER_TOP_RECESS.
+        world.chunk_mut(IVec3::ZERO).unwrap().fill_box(
+            IVec3::new(2, 3, 2),
+            IVec3::new(9, 6, 9),
+            water,
+        );
+        // Roof at y = 12 over (4, 4) still wins over the water below.
+        world
+            .place_block(IVec3::new(4, 12, 4), 1, voxel_core::types::BlockSize::S1)
+            .unwrap();
+        let heights = compute_occlusion_heights(&world, IVec2::ZERO, 16);
+        let expected_water = 7.0 - voxel_core::mesher::WATER_TOP_RECESS;
+        assert!((heights[5 * 16 + 5] - expected_water).abs() < 1e-5);
+        assert_eq!(heights[4 * 16 + 4], 13.0, "roof above water wins");
+        assert_eq!(heights[0], 3.0, "dry bank reports block top");
     }
 
     #[test]

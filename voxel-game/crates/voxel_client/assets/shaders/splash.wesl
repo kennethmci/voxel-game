@@ -4,10 +4,9 @@
 // cells so rings never shimmer with sub-cell camera motion). Each quad's
 // POSITION carries its seed `(rx, rz, extra) in [0,1)^3`, UV_0 its corner.
 // The vertex shader snaps to `surf` from the shared 64x64 roof-height map (so
-// splashes land on the actual exposed surface — roofs included), lifts that
-// surface to the sea plane where the terrain sits below it (water is not
-// opaque, so the heightmap stops at the seabed), skips surfaces far above the
-// camera, and animates a staggered 0.35 s phase (`fract(time * rate + hash)`).
+// splashes land on the actual exposed surface — roofs and water meniscuses
+// included), skips surfaces far above the camera, and animates a staggered
+// 0.35 s phase (`fract(time * rate + hash)`).
 //
 // The pool splits in two by seed hash: half draw flat expanding ground rings
 // (reads great from any elevated or steep view), half draw camera-facing
@@ -63,13 +62,10 @@ fn vertex(v: Vertex) -> VertexOutput {
     let box_size = material.params.x * 2.0;
     let p = fract(v.seed.xy + vec2<f32>(h, hash13(v.seed * 1.7))) * box_size + material.box_min.xy;
 
-    // Snap to the exposed surface from the shared roof-height map.
+    // Snap to the exposed surface from the shared roof-height map (which
+    // includes both opaque tops and fluid meniscuses).
     let texel = vec2<i32>(floor(p - material.occ_origin.xy));
-    let roof = textureLoad(occlusion_tex, clamp(texel, vec2<i32>(0, 0), vec2<i32>(63, 63)), 0).r;
-    // Water is not opaque, so the heightmap stops at the seabed: lift the
-    // surface to the sea plane (box_min.z) wherever the terrain sits below it,
-    // so splash rings ride oceans and lakes instead of hiding under them.
-    let surf = max(roof, material.box_min.z);
+    let surf = textureLoad(occlusion_tex, clamp(texel, vec2<i32>(0, 0), vec2<i32>(63, 63)), 0).r;
     // Surfaces far above the camera are out of the useful view; skip them.
     if (surf > material.cam_wind.y + material.params.w) {
         scale = 0.0;
@@ -97,7 +93,7 @@ fn vertex(v: Vertex) -> VertexOutput {
         world = vec3<f32>(p.x, surf + 0.05, p.y)
             + vec3<f32>(v.corner.x * size, 0.0, v.corner.y * size);
     }
-    out.clip_position = view_bindings::view.view_from_world * vec4<f32>(world, 1.0);
+    out.clip_position = view_bindings::view.clip_from_world * vec4<f32>(world, 1.0);
     out.uv = v.corner + vec2<f32>(0.5);
 
     var fade = smoothstep(0.3, 1.0, distance(world, material.cam_wind.xyz));

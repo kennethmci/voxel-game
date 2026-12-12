@@ -213,12 +213,13 @@ calls and `WeatherConfig`.
 Precipitation is 100% GPU-driven — two draw calls, zero per-particle CPU:
 
 - **Roof occlusion**: a 64×64 `R32Float` heightmap around the camera stores
-  the highest opaque cell Y per voxel column (exact top-down scan of the
-  loaded Lod0 chunks, rebuilt only when the camera crosses a cell boundary
-  or a window chunk is dirty). Both shaders `textureLoad` it in the vertex
-  stage (R32Float is non-filterable — no sampler) and collapse any particle
-  below the surface: rain never falls through roofs, caves, or overhangs,
-  and splashes snap to the real exposed surface.
+  the highest opaque cell top (`y + 1`) or fluid meniscus (`y + 1 -
+  WATER_TOP_RECESS`) per voxel column (exact top-down scan of the loaded Lod0
+  chunks, rebuilt only when the camera crosses a cell boundary or a window
+  chunk is dirty). Both shaders `textureLoad` it in the vertex stage (R32Float
+  is non-filterable — no sampler) and collapse any particle below the surface:
+  rain never falls through roofs, caves, overhangs, or underwater, and splashes
+  snap to the real exposed ground or water surface.
 - **Rain/snow streaks** (`rain.wesl`): one static mesh of streak quads whose
   POSITION carries a deterministic seed and UV_0 the quad corner. The vertex
   shader hides particles whose hash exceeds `rain_intensity` (smooth
@@ -231,14 +232,13 @@ Precipitation is 100% GPU-driven — two draw calls, zero per-particle CPU:
   profile (`ax²·√ay`) tinted by fog/sun mix + lightning flash.
 - **Ground splashes** (`splash.wesl`): pooled quads wrapped in a 24×24 XZ box
   (snapped to whole cells so rings never shimmer under sub-cell camera
-  motion), snapped to `surf + 0.05` where `surf` is the heightmap roof lifted
-  to the sea plane wherever terrain sits below it (water is not opaque, so
-  the heightmap alone would bury ocean splashes at the seabed); surfaces far
-  above the camera are skipped. The pool splits by seed hash: half draw flat
-  expanding thin rings (`fract(t·2.8 + hash)`), half draw camera-facing
-  droplet crowns that pop up ~0.35 units and fall back — flat rings are
-  edge-on (invisible) from a standing eye level, so the crowns are what make
-  splashes read at ground level.
+  motion), snapped to `surf + 0.05` where `surf` comes directly from the
+  heightmap (covering roofs, terrain, oceans, lakes, and player-placed water);
+  surfaces far above the camera are skipped. The pool splits by seed hash: half
+  draw flat expanding thin rings (`fract(t·2.8 + hash)`), half draw
+  camera-facing droplet crowns that pop up ~0.35 units and fall back — flat
+  rings are edge-on (invisible) from a standing eye level, so the crowns are
+  what make splashes read at ground level.
 
 Quality: `WeatherQuality::{Low, Medium, High}` presets on `WeatherConfig`
 (streaks 2500/6000/8000, splashes 400/1000/2000) — switching swaps the two

@@ -94,7 +94,7 @@ fn vertex(v: Vertex) -> VertexOutput {
     let world = world_p
         + material.cam_right.xyz * (v.corner.x * wid * scale)
         + dir * (v.corner.y * len * scale);
-    out.clip_position = view_bindings::view.view_from_world * vec4<f32>(world, 1.0);
+    out.clip_position = view_bindings::view.clip_from_world * vec4<f32>(world, 1.0);
     out.uv = v.corner + vec2<f32>(0.5);
 
     // Fades: never pop in front of the lens, and dissolve at the box walls so
