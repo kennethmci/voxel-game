@@ -640,11 +640,9 @@ fn block_interaction(
             .next()
             .is_some_and(|g| g.get(button).unwrap_or(0.0) > 0.3)
     };
-    let breaking = trigger(GamepadButton::LeftTrigger)
-        || trigger(GamepadButton::LeftTrigger2)
+    let breaking = trigger(GamepadButton::LeftTrigger2)
         || (grab.0 && mouse.pressed(MouseButton::Left));
-    let placing = trigger(GamepadButton::RightTrigger)
-        || trigger(GamepadButton::RightTrigger2)
+    let placing = trigger(GamepadButton::RightTrigger2)
         || (grab.0 && mouse.pressed(MouseButton::Right));
     if !breaking && !placing {
         return;

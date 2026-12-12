@@ -70,9 +70,9 @@ every move candidate collides), walk mode, yaw 45°.
 | B (East) | fly down |
 | X (West) | toggle fly ↔ walk |
 | Y (North) | cycle block size S1 → S2 → S4 |
-| D-Pad Left / Right | cycle active hotbar block slot |
-| LT / L2 | break targeted block (analog, > 0.3; works un-grabbed) |
-| RT / R2 | place active hotbar block (analog, > 0.3; works un-grabbed) |
+| LB / RB (or D-Pad Left / Right) | cycle active hotbar block slot |
+| LT | break targeted block (analog, > 0.3; works un-grabbed) |
+| RT | place active hotbar block (analog, > 0.3; works un-grabbed) |
 | Start | toggle real-time Graphics Settings screen |
 | (landing) | rumble pulse, strength ∝ impact speed |
 

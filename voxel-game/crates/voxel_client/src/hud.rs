@@ -844,10 +844,10 @@ fn update_hotbar_input(
             if d.just_pressed(GamepadButton::North) {
                 hotbar.cycle_size(true);
             }
-            if d.just_pressed(GamepadButton::DPadLeft) {
+            if d.just_pressed(GamepadButton::DPadLeft) || d.just_pressed(GamepadButton::LeftTrigger) {
                 hotbar.cycle(-1);
             }
-            if d.just_pressed(GamepadButton::DPadRight) {
+            if d.just_pressed(GamepadButton::DPadRight) || d.just_pressed(GamepadButton::RightTrigger) {
                 hotbar.cycle(1);
             }
         }
