@@ -41,6 +41,8 @@ struct VegetationMaterial {
     // xy = wind direction (unit XZ), z = wind strength 0..1,
     // w = grass fade end (world distance; 0 disables the shrink)
     wind: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    ground_bounce: vec4<f32>,
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VegetationMaterial;
@@ -135,16 +137,18 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
         shadow = mix(1.0, s, material.sun_dir.w);
     }
 
-    // Direct sun + backlit translucency: light leaking through leaves toward
+    // Direct sun/moon + backlit translucency: light leaking through leaves toward
     // the camera gets a soft warm glow (the plan's `pow(saturate(dot(-v,l)),4)`).
     var lit = vec3<f32>(material.params0.x);
-    lit += material.sun_color.rgb * ndotl * shadow * sky_gate;
+    let sun = material.sun_color.rgb * 0.78;
+    lit += sun * ndotl * shadow * sky_gate;
     let trans = pow(max(dot(-v, l), 0.0), 4.0) * 0.25 * shadow * sky_gate;
-    lit += material.sun_color.rgb * trans;
+    lit += sun * trans;
 
-    // Hemisphere sky bounce scaled by the baked skylight (canopy interiors
-    // read dark and sheltered), plus warm blocklight like the block shader.
-    let hemi = mix(vec3<f32>(0.16, 0.18, 0.21), material.sun_color.rgb * 0.55, 0.5);
+    // Hemisphere sky bounce mirrored directly from the block material's
+    // atmosphere-scaled `sky_zenith` / `ground_bounce` so vegetation darkens
+    // identically to terrain at night (no hardcoded bright floor).
+    let hemi = mix(material.ground_bounce.rgb, material.sky_zenith.rgb, n.y * 0.5 + 0.5);
     let indirect = hemi * sky;
     let block_term = material.torch_color.rgb * pow(input.light.g, 1.15);
 

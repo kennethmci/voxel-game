@@ -73,6 +73,12 @@ pub struct VegetationMaterial {
     /// w = grass fade end (world distance; 0 disables the shrink).
     #[uniform(0)]
     pub wind: Vec4,
+    /// Upward hemisphere sky bounce (mirrored from `VoxelLightMaterial`).
+    #[uniform(0)]
+    pub sky_zenith: Vec4,
+    /// Downward ground bounce (mirrored from `VoxelLightMaterial`).
+    #[uniform(0)]
+    pub ground_bounce: Vec4,
 }
 
 impl Material for VegetationMaterial {
@@ -161,15 +167,10 @@ pub fn sync_vegetation_material(
         None => (1e9, 1e9 + 1.0),
     };
     let want = VegetationMaterial {
-        sun_color: atmos.sun_light_color,
+        sun_color: block.map_or(atmos.sun_light_color, |b| b.sun_color),
         torch_color: atmos.torch_light_color,
         fog_color: atmos.fog_color,
-        sun_dir: Vec4::new(
-            atmos.sun_dir.x,
-            atmos.sun_dir.y,
-            atmos.sun_dir.z,
-            block.map_or(0.0, |b| b.sun_dir.w),
-        ),
+        sun_dir: block.map_or(Vec4::new(atmos.sun_dir.x, atmos.sun_dir.y, atmos.sun_dir.z, 0.0), |b| b.sun_dir),
         params0: Vec4::new(
             block.map_or(0.1, |b| b.min_ambient),
             fog_start,
@@ -177,6 +178,8 @@ pub fn sync_vegetation_material(
             time.elapsed_secs(),
         ),
         wind: Vec4::new(wind_dir.x, wind_dir.y, wind_strength, veg.grass_fade_end()),
+        sky_zenith: block.map_or(Vec4::new(0.2, 0.2, 0.25, 1.0), |b| b.sky_zenith),
+        ground_bounce: block.map_or(Vec4::new(0.05, 0.045, 0.04, 1.0), |b| b.ground_bounce),
     };
     if *mat != want {
         *mat = want;

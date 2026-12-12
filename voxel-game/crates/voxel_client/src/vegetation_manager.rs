@@ -124,6 +124,8 @@ fn setup_veg_assets(mut commands: Commands, mut materials: ResMut<Assets<Vegetat
         sun_dir: Vec4::Y,
         params0: Vec4::new(0.1, 1e9, 1e9 + 1.0, 0.0),
         wind: Vec4::new(1.0, 0.0, 0.15, 0.0),
+        sky_zenith: Vec4::new(0.2, 0.2, 0.25, 1.0),
+        ground_bounce: Vec4::new(0.05, 0.045, 0.04, 1.0),
     });
     commands.insert_resource(VegAssets { material });
 }
