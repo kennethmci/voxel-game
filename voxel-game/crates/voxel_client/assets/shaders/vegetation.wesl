@@ -43,6 +43,7 @@ struct VegetationMaterial {
     wind: vec4<f32>,
     sky_zenith: vec4<f32>,
     ground_bounce: vec4<f32>,
+    fog_params: vec4<f32>,
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VegetationMaterial;
@@ -173,12 +174,33 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
 
     var color = vec4<f32>(albedo_rgb * (lit + indirect + block_term), 1.0);
 
-    // Linear distance fog matching the block material's band (pushed in by
-    // `sync_vegetation_material` from the LOD ring fog) so trees dissolve into
-    // the same horizon haze as the terrain behind them.
+    // Distance fog + height mist + low-altitude ground fog matching
+    // `voxel_light.wesl` so trees standing in misty valleys or light fog fade
+    // softly into the exact fog color they sit in instead of staying dark.
     let fog_span = max(material.params0.z - material.params0.y, 0.0001);
-    let fog_t = clamp((dist - material.params0.y) / fog_span, 0.0, 1.0);
+    let fog_t0 = clamp((dist - material.params0.y) / fog_span, 0.0, 1.0);
+    let mist = exp(-max(input.world_position.y - material.fog_params.y, 0.0) * material.fog_params.w);
+    let fog_t = fog_t0 * mix(0.65, 1.0, mist);
     color = mix(color, material.fog_color, fog_t);
+
+    // Low-altitude ground fog (same near/far ramp as terrain).
+    if (material.fog_params.x > 0.001 && material.params0.y < 1e8) {
+        let damp = clamp(material.fog_params.z * 1.4, 0.0, 1.0);
+        let near_start = mix(75.0, 20.0, damp);
+        let near_end = mix(220.0, 120.0, damp);
+        let gf_d = smoothstep(near_start, near_end, dist);
+        if (gf_d > 0.001) {
+            let gf_h = exp(-max(input.world_position.y - material.fog_params.y, 0.0) * 0.10);
+            let gf = clamp(gf_h * gf_d * material.fog_params.x * 0.90, 0.0, 0.48);
+            color = mix(color, material.fog_color, gf);
+        }
+    }
+    // Gentle atmospheric aerial haze so mid-distance trees also soften slightly
+    // into the horizon fog before `fog_start`.
+    if (material.params0.y < 1e8) {
+        let aerial = smoothstep(45.0, material.params0.y, dist) * 0.22;
+        color = mix(color, material.fog_color, aerial);
+    }
 
     @if(DISTANCE_FOG)
     color = apply_fog(

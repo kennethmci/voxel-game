@@ -162,6 +162,14 @@ pub enum VegKind {
     PineTree,
     /// Slender white-barked birch with a sparse high crown.
     BirchTree,
+    /// Tall shoreline cattail/reed (crossed 2D sprite at lake edges).
+    ShoreReed,
+    /// Floating water lily pad on calm lake shallows (horizontal 2D sprite).
+    LilyPad,
+    /// Small subtle ground stone/rock scattered on grass & hillsides.
+    GroundStone,
+    /// Small smooth pebble scattered on sand beaches & shorelines.
+    BeachPebble,
 }
 
 impl VegKind {
@@ -183,6 +191,10 @@ impl VegKind {
             Self::OakTree => 4,
             Self::PineTree => 4,
             Self::BirchTree => 3,
+            Self::ShoreReed => 1,
+            Self::LilyPad => 1,
+            Self::GroundStone => 3,
+            Self::BeachPebble => 3,
         }
     }
 
@@ -191,10 +203,18 @@ impl VegKind {
         matches!(self, Self::OakTree | Self::PineTree | Self::BirchTree)
     }
 
-    /// `true` for the tiny ground cover (grass + flowers) that only exists at
+    /// `true` for small ground/shoreline cover that only exists at
     /// [`VegLodLevel::VegLod0`] and gets the shader-side distance shrink.
     pub fn is_ground_cover(self) -> bool {
-        matches!(self, Self::GrassTuft | Self::Wildflower)
+        matches!(
+            self,
+            Self::GrassTuft
+                | Self::Wildflower
+                | Self::ShoreReed
+                | Self::LilyPad
+                | Self::GroundStone
+                | Self::BeachPebble
+        )
     }
 }
 
@@ -724,6 +744,9 @@ fn build_archetype(kind: VegKind, variant: u8) -> MicroGrid {
         VegKind::OakTree => build_oak_tree(&mut rng),
         VegKind::PineTree => build_pine_tree(&mut rng),
         VegKind::BirchTree => build_birch_tree(&mut rng),
+        VegKind::ShoreReed | VegKind::LilyPad | VegKind::GroundStone | VegKind::BeachPebble => {
+            MicroGrid::new([1, 1, 1], 1.0)
+        }
     }
 }
 
@@ -1124,7 +1147,7 @@ pub fn sample_chunk_vegetation(
             let density = forest * 0.65 + grove * 0.35;
             // ~20% of the previous 0.05 + 0.55*f^2 rate, clustered into natural
             // groves with open meadows between them.
-            let mut p = 0.008 + 0.115 * density * density * density;
+            let mut p = 0.014 + 0.165 * density * density * density;
             let s_center = sample_at(wx0 + 2, wz0 + 2).copied().unwrap_or_default();
             if s_center.continent > 0.35 {
                 p *= 1.25;
@@ -1171,7 +1194,7 @@ pub fn sample_chunk_vegetation(
         }
     }
 
-    // -- Ground cover: clumped grass patches, flowers, shrubs ----------------
+    // -- Ground cover: clumped grass, flowers, shrubs, stones, pebbles, reeds, lilies
     for lz in 0..dim {
         for lx in 0..dim {
             let wx = origin.x + lx;
@@ -1180,10 +1203,7 @@ pub fn sample_chunk_vegetation(
                 continue;
             }
             let s = &samples[(lx + lz * dim) as usize];
-            if s.height <= sea || s.height >= snow || s.slope > COVER_MAX_SLOPE {
-                continue;
-            }
-            if gen.surface_material(s) != crate::blocks::GRASS {
+            if s.height >= snow {
                 continue;
             }
             if cleared.contains(&IVec3::new(wx, s.height, wz))
@@ -1193,13 +1213,81 @@ pub fn sample_chunk_vegetation(
             }
             let h = veg_hash(seed, wx, wz, 5);
             let r = unit(h);
-            // Two-scale patch noise: grass grows in distinct natural batches
-            // with clean open turf between clumps instead of carpeting every cell.
+            let surf = gen.surface_material(s);
+
+            // Calm shallow lake water: occasional floating lily pads
+            if s.height < sea {
+                if s.height >= sea - 3 {
+                    let lily_patch = value_noise(seed, wx as f32, wz as f32, 16.0, 31);
+                    if lily_patch > 0.60 && r < 0.10 {
+                        let mut inst = stamp_instance(
+                            VegKind::LilyPad,
+                            0,
+                            wx,
+                            sea,
+                            wz,
+                            h,
+                            0.85,
+                            0.35,
+                        );
+                        inst.x += (unit(h >> 33) - 0.5) * 0.4;
+                        inst.z += (unit(h >> 37) - 0.5) * 0.4;
+                        out.push(inst);
+                    }
+                }
+                continue;
+            }
+
+            if s.slope > COVER_MAX_SLOPE {
+                continue;
+            }
+
+            // Sand beaches & shorelines: smooth pebbles + shoreline cattail reeds
+            if surf == crate::blocks::SAND {
+                if s.height <= sea + 1 && r < 0.095 {
+                    let reed_patch = value_noise(seed, wx as f32, wz as f32, 14.0, 29);
+                    if reed_patch > 0.48 {
+                        out.push(stamp_instance(
+                            VegKind::ShoreReed,
+                            0,
+                            wx,
+                            s.height,
+                            wz,
+                            h,
+                            0.90,
+                            0.45,
+                        ));
+                        continue;
+                    }
+                }
+                if r > 0.945 {
+                    let mut inst = stamp_instance(
+                        VegKind::BeachPebble,
+                        (h as u8) % 3,
+                        wx,
+                        s.height,
+                        wz,
+                        h,
+                        0.75,
+                        0.55,
+                    );
+                    inst.x += (unit(h >> 33) - 0.5) * 0.5;
+                    inst.z += (unit(h >> 37) - 0.5) * 0.5;
+                    out.push(inst);
+                }
+                continue;
+            }
+
+            if surf != crate::blocks::GRASS || s.height <= sea {
+                continue;
+            }
+
+            // Two-scale patch noise: lush clumped grass batches with open turf between
             let patch = value_noise(seed, wx as f32, wz as f32, 18.0, 13) * 0.65
                 + value_noise(seed, wx as f32, wz as f32, 7.0, 23) * 0.35;
-            // Scree bands below cliffs get shrubs instead of grass.
+            // Scree bands below cliffs get shrubs and ground stones.
             if s.slope > SCREE_SLOPE {
-                if r < 0.06 {
+                if r < 0.07 {
                     out.push(stamp_instance(
                         VegKind::Shrub,
                         (h as u8) % 2,
@@ -1210,12 +1298,23 @@ pub fn sample_chunk_vegetation(
                         0.85,
                         0.30,
                     ));
+                } else if r < 0.11 {
+                    out.push(stamp_instance(
+                        VegKind::GroundStone,
+                        (h as u8) % 3,
+                        wx,
+                        s.height,
+                        wz,
+                        h,
+                        0.80,
+                        0.50,
+                    ));
                 }
                 continue;
             }
-            let clump = ((patch - 0.52) / 0.32).clamp(0.0, 1.0);
-            let p_grass = clump * clump * 0.68;
-            let p_flower = if patch > 0.48 { 0.028 } else { 0.004 };
+            let clump = ((patch - 0.44) / 0.34).clamp(0.0, 1.0);
+            let p_grass = clump * clump * 0.80;
+            let p_flower = if patch > 0.42 { 0.042 } else { 0.007 };
             if r < p_grass {
                 out.push(stamp_instance(
                     VegKind::GrassTuft,
@@ -1224,8 +1323,8 @@ pub fn sample_chunk_vegetation(
                     s.height,
                     wz,
                     h,
-                    0.75,
-                    0.45,
+                    0.80,
+                    0.48,
                 ));
             } else if r < p_grass + p_flower {
                 out.push(stamp_instance(
@@ -1235,10 +1334,10 @@ pub fn sample_chunk_vegetation(
                     s.height,
                     wz,
                     h,
-                    0.85,
-                    0.25,
+                    0.88,
+                    0.28,
                 ));
-            } else if r > 0.992 {
+            } else if r > 0.990 {
                 out.push(stamp_instance(
                     VegKind::Shrub,
                     (h as u8) % 2,
@@ -1249,6 +1348,20 @@ pub fn sample_chunk_vegetation(
                     0.85,
                     0.30,
                 ));
+            } else if r > 0.974 {
+                let mut inst = stamp_instance(
+                    VegKind::GroundStone,
+                    (h as u8) % 3,
+                    wx,
+                    s.height,
+                    wz,
+                    h,
+                    0.75,
+                    0.55,
+                );
+                inst.x += (unit(h >> 33) - 0.5) * 0.5;
+                inst.z += (unit(h >> 37) - 0.5) * 0.5;
+                out.push(inst);
             }
         }
     }
@@ -1358,24 +1471,91 @@ pub fn mesh_chunk_vegetation(
         let wx = inst.x.floor() as i32;
         let wz = inst.z.floor() as i32;
 
-        // Ground cover (grass tufts & wildflowers) renders as Minecraft-style
-        // crossed 2D sprite quads: 2 intersecting diagonal cards (8 verts,
-        // 4 tris total) instead of 80-200 micro-voxel triangles. Still sways
-        // in wind (top verts sway=1, base sway=0) and shrinks at VegLod0 edge.
+        // Ground cover: crossed 2D sprite quads (grass, flowers, shore reeds),
+        // flat floating lily pads, and tiny 3D stones/pebbles.
         if inst.kind.is_ground_cover() {
             let (sky0, blk0) = light_of(IVec3::new(wx, inst.y, wz));
             let sky = sky0 as f32 / 15.0;
             let blk = blk0 as f32 / 15.0;
+            let tint_rgb = [inst.tint[0], inst.tint[1], inst.tint[2]];
+
+            // Floating water lily pad: 1 horizontal quad at water surface + 0.03
+            if inst.kind == VegKind::LilyPad {
+                let half = 0.42 * s;
+                let y = oy - 0.09; // water top is recessed ~0.12 below top of cell
+                let base = out.vertices.len() as u32;
+                let corners = [
+                    (-half, -half, [0.0, 0.0]),
+                    (half, -half, [1.0, 0.0]),
+                    (half, half, [1.0, 1.0]),
+                    (-half, half, [0.0, 1.0]),
+                ];
+                for &(cx, cz, uv) in &corners {
+                    let rx = cx * cy + cz * sy;
+                    let rz = -cx * sy + cz * cy;
+                    out.vertices.push(VegVertex {
+                        position: [ox + rx, y, oz + rz],
+                        normal: [0.0, 1.0, 0.0],
+                        color: [sky, blk, 0.0, 9.0],
+                        tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 0.0],
+                        uv,
+                    });
+                }
+                out.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                continue;
+            }
+
+            // Small 3D ground stones & beach pebbles: low beveled micro-box (5 faces, 10 tris)
+            if matches!(inst.kind, VegKind::GroundStone | VegKind::BeachPebble) {
+                let (rx, ry, rz, base_col) = match (inst.kind, inst.variant % 3) {
+                    (VegKind::GroundStone, 0) => (0.18 * s, 0.11 * s, 0.15 * s, [0.44, 0.43, 0.42]),
+                    (VegKind::GroundStone, 1) => (0.22 * s, 0.14 * s, 0.16 * s, [0.38, 0.39, 0.41]),
+                    (VegKind::GroundStone, _) => (0.14 * s, 0.09 * s, 0.13 * s, [0.48, 0.46, 0.42]),
+                    (VegKind::BeachPebble, 0) => (0.13 * s, 0.055 * s, 0.10 * s, [0.62, 0.58, 0.50]),
+                    (VegKind::BeachPebble, 1) => (0.11 * s, 0.050 * s, 0.09 * s, [0.50, 0.50, 0.52]),
+                    _ => (0.14 * s, 0.060 * s, 0.11 * s, [0.68, 0.62, 0.52]),
+                };
+                let c = [
+                    base_col[0] * tint_rgb[0],
+                    base_col[1] * tint_rgb[1],
+                    base_col[2] * tint_rgb[2],
+                ];
+                let push_quad = |out: &mut VegMesh, pts: [[f32; 3]; 4], n: [f32; 3], shade: f32| {
+                    let b = out.vertices.len() as u32;
+                    let rn = [n[0] * cy + n[2] * sy, n[1], -n[0] * sy + n[2] * cy];
+                    for p in pts {
+                        let px = p[0] * cy + p[2] * sy;
+                        let pz = -p[0] * sy + p[2] * cy;
+                        out.vertices.push(VegVertex {
+                            position: [ox + px, oy + p[1], oz + pz],
+                            normal: rn,
+                            color: [sky * 0.9, blk * 0.9, 0.0, 0.0],
+                            tint: [c[0] * shade, c[1] * shade, c[2] * shade, p[1]],
+                            uv: [0.0, 0.0],
+                        });
+                    }
+                    out.indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                };
+                // Top + 4 sides (bottom buried in ground)
+                push_quad(&mut out, [[-rx, ry, -rz], [rx, ry, -rz], [rx, ry, rz], [-rx, ry, rz]], [0.0, 1.0, 0.0], 1.0);
+                push_quad(&mut out, [[-rx, 0.0, rz], [rx, 0.0, rz], [rx, ry, rz], [-rx, ry, rz]], [0.0, 0.0, 1.0], 0.84);
+                push_quad(&mut out, [[rx, 0.0, -rz], [-rx, 0.0, -rz], [-rx, ry, -rz], [rx, ry, -rz]], [0.0, 0.0, -1.0], 0.78);
+                push_quad(&mut out, [[rx, 0.0, rz], [rx, 0.0, -rz], [rx, ry, -rz], [rx, ry, rz]], [1.0, 0.0, 0.0], 0.86);
+                push_quad(&mut out, [[-rx, 0.0, -rz], [-rx, 0.0, rz], [-rx, ry, rz], [-rx, ry, -rz]], [-1.0, 0.0, 0.0], 0.76);
+                continue;
+            }
+
             let sprite_id = match inst.kind {
                 VegKind::GrassTuft => 1.0 + (inst.variant % 4) as f32,
                 VegKind::Wildflower => 5.0 + (inst.variant % 3) as f32,
+                VegKind::ShoreReed => 8.0,
                 _ => 1.0,
             };
             let (half_w, h) = match inst.kind {
                 VegKind::GrassTuft => (0.44 * s, 0.80 * s),
+                VegKind::ShoreReed => (0.46 * s, 1.55 * s),
                 _ => (0.36 * s, 0.72 * s),
             };
-            let tint_rgb = [inst.tint[0], inst.tint[1], inst.tint[2]];
             // Two quads rotated +/-45 deg around Y (then by instance yaw).
             let angles = [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4];
             for &a in &angles {
@@ -1384,7 +1564,6 @@ pub fn mesh_chunk_vegetation(
                 let dz = half_w * sa;
                 let base = out.vertices.len() as u32;
                 let n = [0.0, 1.0, 0.0];
-                // Bottom-left, bottom-right, top-right, top-left
                 out.vertices.push(VegVertex {
                     position: [ox - dx, oy, oz - dz],
                     normal: n,
@@ -1664,16 +1843,29 @@ mod tests {
                     let wz = inst.z.floor() as i32;
                     let s = g.sample_column(wx, wz);
                     checked += 1;
-                    assert!(s.height > sea, "nothing spawns underwater");
                     assert!(s.height < snow, "nothing spawns on snow peaks");
-                    assert!(
-                        s.slope <= if inst.kind.is_tree() { TREE_MAX_SLOPE } else { COVER_MAX_SLOPE },
-                        "{:?} spawned on slope {} (sheer cliff)",
-                        inst.kind,
-                        s.slope
-                    );
-                    assert_eq!(g.surface_material(&s), crate::blocks::GRASS);
-                    assert_eq!(inst.y, s.height + 1, "instance sits on the surface cell");
+                    match inst.kind {
+                        VegKind::LilyPad => {
+                            assert!(s.height < sea && s.height >= sea - 3, "lily pads float on shallow water");
+                            assert_eq!(inst.y, sea + 1);
+                        }
+                        VegKind::BeachPebble | VegKind::ShoreReed => {
+                            assert!(s.height >= sea, "shoreline scatter sits at/above sea level");
+                            assert_eq!(g.surface_material(&s), crate::blocks::SAND);
+                            assert_eq!(inst.y, s.height + 1);
+                        }
+                        _ => {
+                            assert!(s.height > sea, "land veg sits above sea level");
+                            assert!(
+                                s.slope <= if inst.kind.is_tree() { TREE_MAX_SLOPE } else { COVER_MAX_SLOPE },
+                                "{:?} spawned on slope {}",
+                                inst.kind,
+                                s.slope
+                            );
+                            assert_eq!(g.surface_material(&s), crate::blocks::GRASS);
+                            assert_eq!(inst.y, s.height + 1, "instance sits on the surface cell");
+                        }
+                    }
                 }
             }
         }
@@ -1775,7 +1967,7 @@ mod tests {
         for v in &mesh.vertices {
             assert!((0.0..=1.0).contains(&v.color[0]) && (0.0..=1.0).contains(&v.color[1]));
             assert!((0.0..=1.0).contains(&v.color[2]));
-            assert!((0.0..=7.0).contains(&v.color[3]));
+            assert!((0.0..=9.0).contains(&v.color[3]));
             saw_grass_flag |= v.color[3] > 0.5;
             saw_sway |= v.color[2] > 0.5;
             assert!(v.tint[0] >= 0.0 && v.tint[1] >= 0.0 && v.tint[2] >= 0.0);

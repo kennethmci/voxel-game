@@ -582,13 +582,14 @@ pub fn moon_icon_image() -> Image {
     image
 }
 
-/// 7-layer 16x16 Minecraft-style alpha-cutout sprite texture array for crossed
-/// 2D grass & wildflower cards:
+/// 9-layer 16x16 Minecraft-style alpha-cutout sprite texture array for crossed
+/// 2D grass, wildflowers, shoreline reeds, and floating lily pads:
 ///   0..=3: varied grass tufts (short, tall, lush fern, wild seed-head)
-///   4: yellow dandelion, 5: red poppy, 6: lavender bellflower.
+///   4: yellow dandelion, 5: red poppy, 6: lavender bellflower
+///   7: tall shoreline cattail reed, 8: floating water lily pad + lotus bud.
 pub fn veg_sprite_texture_array() -> Image {
     const S: u32 = 16;
-    const LAYERS: u32 = 7;
+    const LAYERS: u32 = 9;
     let mut data = vec![0u8; (S * S * 4 * LAYERS) as usize];
 
     let set_px = |buf: &mut [u8], layer: u32, x: i32, y: i32, rgba: [u8; 4]| {
@@ -663,6 +664,44 @@ pub fn veg_sprite_texture_array() -> Image {
         }
         set_px(&mut data, layer, 8, 5, center);
     }
+
+    // Layer 7: Tall shoreline reeds & cattails
+    let reed_dark = [34, 82, 28, 255];
+    let reed_tip = [78, 128, 44, 255];
+    let cattail = [98, 56, 30, 255];
+    let cattail_hi = [126, 74, 42, 255];
+    for &(bx, h, lean) in &[(3.0, 13, -1.6), (6.0, 15, -0.5), (9.0, 14, 0.7), (12.0, 12, 1.8)] {
+        draw_blade(&mut data, 7, bx, h, lean, reed_dark, reed_tip);
+    }
+    // Two cattail seed heads on the tallest stalks
+    for y in 2..=5 {
+        set_px(&mut data, 7, 5, y, cattail);
+        set_px(&mut data, 7, 6, y, cattail_hi);
+    }
+    for y in 3..=6 {
+        set_px(&mut data, 7, 9, y, cattail);
+        set_px(&mut data, 7, 10, y, cattail_hi);
+    }
+
+    // Layer 8: Floating water lily pad (notched circular leaf + tiny pink lotus bud)
+    for y in 0..S as i32 {
+        for x in 0..S as i32 {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let d = (dx * dx + dy * dy).sqrt();
+            // V-notch on the +X side
+            let in_notch = dx > 0.5 && dy.abs() < dx * 0.42;
+            if d <= 6.6 && !in_notch {
+                let rim = d > 5.4;
+                let col = if rim { [34, 96, 34, 255] } else { [54, 138, 48, 255] };
+                set_px(&mut data, 8, x, y, col);
+            }
+        }
+    }
+    // Tiny lotus bud near center
+    set_px(&mut data, 8, 6, 7, [238, 162, 188, 255]);
+    set_px(&mut data, 8, 7, 6, [248, 196, 214, 255]);
+    set_px(&mut data, 8, 7, 7, [252, 224, 140, 255]);
 
     let mut image = Image::new_fill(
         Extent3d {

@@ -79,8 +79,13 @@ pub struct VegetationMaterial {
     /// Downward ground bounce (mirrored from `VoxelLightMaterial`).
     #[uniform(0)]
     pub ground_bounce: Vec4,
-    /// 7-layer 16x16 alpha-cutout sprite array for Minecraft-style crossed
-    /// grass and wildflower cards.
+    /// x = ground fog density, y = ground fog base Y, z = wetness,
+    /// w = mist height falloff (mirrored from `VoxelLightMaterial` so trees
+    /// fade smoothly into the exact fog layer they sit in).
+    #[uniform(0)]
+    pub fog_params: Vec4,
+    /// 9-layer 16x16 alpha-cutout sprite array for Minecraft-style crossed
+    /// grass, wildflower, reed, and lily pad cards.
     #[texture(1, dimension = "2d_array")]
     #[sampler(2)]
     pub sprites: Handle<Image>,
@@ -196,6 +201,9 @@ pub fn sync_vegetation_material(
         wind: Vec4::new(wind_dir.x, wind_dir.y, wind_strength, veg.grass_fade_end()),
         sky_zenith: block.map_or(Vec4::new(0.2, 0.2, 0.25, 1.0), |b| b.sky_zenith),
         ground_bounce: block.map_or(Vec4::new(0.05, 0.045, 0.04, 1.0), |b| b.ground_bounce),
+        fog_params: block.map_or(Vec4::ZERO, |b| {
+            Vec4::new(b.params2.y, b.params2.z, b.params0.z, b.params0.x)
+        }),
         sprites: mat.sprites.clone(),
     };
     if *mat != want {

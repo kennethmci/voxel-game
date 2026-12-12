@@ -21,6 +21,7 @@ struct VegetationMaterial {
     wind: vec4<f32>,
     sky_zenith: vec4<f32>,
     ground_bounce: vec4<f32>,
+    fog_params: vec4<f32>,
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VegetationMaterial;

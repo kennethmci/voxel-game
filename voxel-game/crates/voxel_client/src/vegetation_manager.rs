@@ -131,6 +131,7 @@ fn setup_veg_assets(
         wind: Vec4::new(1.0, 0.0, 0.15, 0.0),
         sky_zenith: Vec4::new(0.2, 0.2, 0.25, 1.0),
         ground_bounce: Vec4::new(0.05, 0.045, 0.04, 1.0),
+        fog_params: Vec4::ZERO,
         sprites,
     });
     commands.insert_resource(VegAssets { material });
