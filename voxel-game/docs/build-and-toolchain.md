@@ -64,6 +64,7 @@ cargo run -p voxel_client -- --seed 1234            # interactive, seeded terrai
 cargo run -p voxel_client -- --cloud-quality low    # cloud raymarch preset (low|medium|high)
 cargo run -p voxel_client -- --lod-quality low      # LOD draw-distance preset (low|medium|high)
 cargo run -p voxel_client -- --stream-quality high  # streaming budget preset (low|medium|high)
+cargo run -p voxel_client -- --lighting-quality low # shadows/bloom/specular preset (low|medium|high)
 ```
 
 ## Verification commands (in order)

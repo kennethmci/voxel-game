@@ -144,7 +144,30 @@ alone.
   `app.add_plugins(MaterialPlugin::<T>::default())`.
 - `enable_prepass() -> false` opts a material out of the depth/normal prepass
   (and therefore out of shadow-map rendering, which reuses that pipeline).
-  `enable_shadows()` exists but is never read in 0.20.1 — use `enable_prepass`.
+  `enable_shadows() -> true` IS read in 0.20.1 (`bevy_pbr/src/render/light.rs`
+  gates shadow-caster collection on it) — set BOTH true to cast shadows. The
+  per-light switch is `DirectionalLight.shadow_maps_enabled` (there is no
+  `shadows_enabled` field).
+- **A custom material that enables the prepass needs a custom
+  `prepass_vertex_shader`.** `specialize` runs for the prepass pipeline too
+  and overwrites `descriptor.vertex.buffers`, but Bevy's stock prepass shader
+  reads its own attribute locations (UV at 1, normal at 3) — with a voxel
+  layout (UV at 2, block at 3, normal at 4) that is a validation error. Fix:
+  a minimal position-only prepass shader (`voxel_prepass.wesl`) reading ONLY
+  POSITION at location 0. The prepass is depth-only here (no
+  `NormalPrepass`/`MotionVector` components), so no prepass fragment is
+  needed.
+- **A custom fragment can sample Bevy's cascaded directional shadows
+  directly**: `import bevy_pbr::render::shadows::fetch_directional_shadow;`
+  then `fetch_directional_shadow(light_id, world_pos_vec4, normal, view_z,
+  frag_coord.xy)`. The shadow textures (view group 0, bindings 5/6) and the
+  `SHADOW_FILTER_METHOD_HARDWARE_2X2` define are unconditional in the mesh
+  pipeline layout, so the call is safe even with no shadows configured — with
+  `num_cascades = 0` it returns 1.0. `view_z` =
+  `dot(vec4(view.view_from_world[0..2].z, [3].z), vec4(world_pos, 1))`.
+- **WGSL has no swizzle assignment**: `color.rgb += x` is a *parse* error
+  (`cannot assign to this expression`), not a type error. Write
+  `color = vec4<f32>(color.rgb + x, color.a)`.
 - **Custom vertex attributes** need three coordinated pieces: a
   `MeshVertexAttribute::new("Name", <high random id>, VertexFormat::Float32)`
   constant, `mesh.insert_attribute(ATTR, data)`, and a `specialize` that

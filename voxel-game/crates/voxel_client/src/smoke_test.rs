@@ -97,6 +97,9 @@ fn build_diorama() -> VoxelWorld {
 fn setup_scene(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
+        bevy::camera::Hdr,
+        bevy::core_pipeline::tonemapping::Tonemapping::AgX,
+        bevy::core_pipeline::tonemapping::DebandDither::Enabled,
         Transform::from_xyz(13.0, 11.0, 13.0).looking_at(Vec3::new(6.0, 5.5, 6.0), Vec3::Y),
     ));
     commands.spawn((
@@ -183,6 +186,9 @@ pub fn build_lod(app: &mut App, seed: u32) {
     // The sky dome + cloud layer are part of this gate: the shot must show the
     // sky gradient and clouds dissolving into the horizon fog with no seam.
     crate::sky::build(app);
+    // Frozen noon (same as the diorama gate): the ring seams, fog gradient and
+    // sky/cloud dissolve must read clearly; the diorama shot carries the
+    // shadow/bloom evidence.
     app.insert_resource(crate::atmosphere::DayNight::frozen(0.5))
         .insert_resource(bevy::light::GlobalAmbientLight {
             color: Color::WHITE,
@@ -212,6 +218,9 @@ fn setup_lod_scene(mut commands: Commands, scene: Res<LodSmokeScene>) {
     let cam_y = scene.generator.config.max_height as f32 + 40.0;
     commands.spawn((
         Camera3d::default(),
+        bevy::camera::Hdr,
+        bevy::core_pipeline::tonemapping::Tonemapping::AgX,
+        bevy::core_pipeline::tonemapping::DebandDither::Enabled,
         Projection::Perspective(PerspectiveProjection {
             far: 4000.0,
             fov: 70f32.to_radians(),

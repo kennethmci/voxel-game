@@ -160,6 +160,7 @@ pub fn build(
 ) {
     material::build(app);
     crate::atmosphere::build(app);
+    crate::lighting::build(app);
     app.insert_resource(SharedWorld(Arc::new(Mutex::new(world))))
         .init_resource::<MeshChannel>()
         .init_resource::<ChunkEntities>()
@@ -190,7 +191,9 @@ pub(crate) fn setup_block_assets(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
 ) {
+    use crate::lighting::LightingConfig;
     let atlas = images.add(textures::block_texture_array());
+    let pbr_atlas = images.add(textures::block_pbr_texture_array());
     let cloud_noise = images.add(textures::cloud_noise_texture());
     let material = materials.add(VoxelLightMaterial {
         sun_color: LinearRgba::WHITE,
@@ -206,8 +209,27 @@ pub(crate) fn setup_block_assets(
         // Cloud shadows off until the sky system (sky.rs) turns them on.
         cloud_sun: Vec4::ZERO,
         cloud_wind: Vec4::ZERO,
+        // Sun direction + shadow strength land from `atmosphere.rs` /
+        // `lighting.rs` each frame; zenith/bounce from the atmosphere too.
+        sun_dir: Vec4::Y,
+        sky_zenith: Vec4::new(0.2, 0.2, 0.25, 1.0),
+        ground_bounce: Vec4::new(0.05, 0.045, 0.04, 1.0),
+        params0: Vec4::new(
+            LightingConfig::FOG_HEIGHT_FALLOFF,
+            LightingConfig::MIE_STRENGTH,
+            LightingConfig::WETNESS,
+            LightingConfig::EMISSIVE_BOOST,
+        ),
+        // Gains land from `lighting.rs` (quality) on the first frame.
+        params1: Vec4::new(
+            LightingConfig::MIST_BASE_Y,
+            1.0,
+            1.0,
+            LightingConfig::SUN_DIRECT_GAIN,
+        ),
         block_atlas: atlas,
         cloud_noise: cloud_noise.clone(),
+        block_pbr_atlas: pbr_atlas,
     });
     commands.insert_resource(BlockAssets { material, cloud_noise });
 }
@@ -394,7 +416,8 @@ pub fn receive_meshes(
 /// `ATTRIBUTE_COLOR` carries light (not material color): `r` skylight * ao,
 /// `g` blocklight * ao, `b` raw face shade, `a` raw ao (`0.45..=1.0`). Block
 /// identity moves to the custom float attribute the material uses as a
-/// texture-array layer index. Normals are dropped: the shader is unlit.
+/// texture-array layer index. The mesher's geometric face normal is forwarded
+/// so the material can do directional shading and sample the shadow map.
 pub fn to_bevy_mesh(cm: &ChunkMesh) -> Mesh {
     let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
     mesh.insert_attribute(
@@ -412,6 +435,10 @@ pub fn to_bevy_mesh(cm: &ChunkMesh) -> Mesh {
             .iter()
             .map(|v| textures::block_layer(v.block_id) as f32)
             .collect::<Vec<f32>>(),
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_NORMAL,
+        cm.vertices.iter().map(|v| v.normal).collect::<Vec<[f32; 3]>>(),
     );
     mesh.insert_indices(bevy::mesh::Indices::U32(cm.indices.clone()));
     mesh

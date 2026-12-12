@@ -3,23 +3,28 @@
 //! `voxel_core` computes two light channels per cell (skylight and blocklight)
 //! and bakes ambient occlusion and a directional face shade into the mesh's
 //! per-vertex color. This module owns the only thing that turns those numbers
-//! into pixels: a fully custom [`Material`] with hand-written WESL, so no Bevy
-//! PBR lighting, shadows, or prepass are involved. The colors themselves come
-//! from `atmosphere.rs` (day-night cycle), which is the sole writer of
-//! `sun_color` / `torch_color` / `min_ambient` / `fog_color`.
+//! into pixels: a fully custom [`Material`] with hand-written WESL — no Bevy
+//! PBR lighting stack, but it DOES sample Bevy's cascaded directional shadow
+//! map directly and renders depth in the shadow prepass (see
+//! `assets/shaders/voxel_light.wesl` and `lighting.rs`). The colors themselves
+//! come from `atmosphere.rs` (day-night cycle), which is the sole writer of
+//! `sun_color` / `torch_color` / `min_ambient` / `fog_color` / `sun_dir`.
 //!
 //! Bindings (material group 3):
 //!   0 uniform  `sun_color` / `torch_color` / `min_ambient` / `fog_start` /
 //!              `fog_end` / `fog_color` / `detail_fade_start` / `detail_fade_end`
-//!              / `cloud_sun` / `cloud_wind`
+//!              / `cloud_sun` / `cloud_wind` / `sun_dir` / `sky_zenith` /
+//!              `ground_bounce` / `params0` / `params1`
 //!   3 texture  16x16 mipmapped block texture array, one layer per `block_id`
 //!   4 sampler  nearest mag + trilinear min/mip + repeat, so `uv > 1.0` tiles without bleeding
 //!   5 texture  256x256 tileable cloud noise (shared with `clouds.wesl`)
 //!   6 sampler  linear + repeat
+//!   7 texture  companion PBR array (RG normal perturbation, B roughness, A emissive)
+//!   8 sampler  fully linear + repeat (micro-relief softens with distance)
 //!
 //! Vertex attributes (see [`ATTRIBUTE_BLOCK`] and `world_sync::to_bevy_mesh`):
 //!   0 position, 1 light (`r` sky*ao, `g` blocklight*ao, `b` face shade, `a` ao),
-//!   2 uv, 3 block id as a float layer index.
+//!   2 uv, 3 block id as a float layer index, 4 geometric face normal.
 
 use bevy::{
     mesh::{MeshVertexAttribute, MeshVertexBufferLayoutRef},
@@ -35,6 +40,10 @@ use bevy::{
 /// Shader asset path, relative to `crates/voxel_client/assets/` (Bevy resolves
 /// the project root to the crate directory, not the workspace root).
 pub const VOXEL_LIGHT_SHADER: &str = "shaders/voxel_light.wesl";
+
+/// Depth-only shadow prepass: reads POSITION at location 0 and nothing else,
+/// so it stays valid under the vertex layout `specialize` installs.
+pub const VOXEL_PREPASS_SHADER: &str = "shaders/voxel_prepass.wesl";
 
 /// A "high" random id keeps the custom attribute's sort order stable and its
 /// name collision-free, as Bevy's `MeshVertexAttribute` docs require.
@@ -83,6 +92,27 @@ pub struct VoxelLightMaterial {
     /// xy = cloud wind offset (world XZ), z = cloud coverage, w unused.
     #[uniform(0)]
     pub cloud_wind: Vec4,
+    /// xyz = unit direction toward the lighting body (sun by day, moon at
+    /// night — same body the `DirectionalLight` tracks), w = shadow strength
+    /// `0..1` (`0` skips the shadow-map sample entirely).
+    #[uniform(0)]
+    pub sun_dir: Vec4,
+    /// Upward hemisphere sky bounce color (pre-scaled by the atmosphere).
+    #[uniform(0)]
+    pub sky_zenith: Vec4,
+    /// Downward ground-bounce color (pre-scaled by the atmosphere).
+    #[uniform(0)]
+    pub ground_bounce: Vec4,
+    /// x = fog height falloff (`1/world unit` above `fog_base_y`),
+    /// y = Mie sun-in-scatter strength, z = wetness `0..1` (weather hook),
+    /// w = HDR emissive boost (lantern glow feeding bloom).
+    #[uniform(0)]
+    pub params0: Vec4,
+    /// x = mist base altitude (world Y), y = specular gain (quality knob),
+    /// z = micro-detail (normal-perturbation) gain (quality knob),
+    /// w = direct sun gain (calibration against the baked skylight channel).
+    #[uniform(0)]
+    pub params1: Vec4,
     /// 16x16 texture array, layer index == `block_id`.
     #[texture(3, dimension = "2d_array")]
     #[sampler(4)]
@@ -91,6 +121,11 @@ pub struct VoxelLightMaterial {
     #[texture(5)]
     #[sampler(6)]
     pub cloud_noise: Handle<Image>,
+    /// Companion PBR array: RG = tangent normal perturbation, B = roughness,
+    /// A = emissive mask, layer index == `block_id` (linear `Rgba8Unorm`).
+    #[texture(7, dimension = "2d_array")]
+    #[sampler(8)]
+    pub block_pbr_atlas: Handle<Image>,
 }
 
 impl Material for VoxelLightMaterial {
@@ -102,19 +137,32 @@ impl Material for VoxelLightMaterial {
         VOXEL_LIGHT_SHADER.into()
     }
 
-    /// Lighting is baked into the vertices, so there is nothing for a prepass
-    /// (depth/normals/shadow maps) to contribute.
+    /// Chunks render depth into the shadow map via a minimal custom prepass
+    /// (position-only). Bevy's *default* prepass shader cannot be used: it
+    /// expects its own attribute locations (UV at 1, normal at 3), and this
+    /// material's `specialize` rewrites the vertex layout for every pipeline
+    /// the material joins — so the prepass needs a shader that only reads
+    /// POSITION at location 0.
     fn enable_prepass() -> bool {
-        false
+        true
     }
 
+    /// The fragment shader samples Bevy's directional shadow map directly
+    /// (`fetch_directional_shadow`), so chunk geometry must be rendered into
+    /// it. `enable_shadows` gates shadow-caster collection in Bevy 0.20.1.
     fn enable_shadows() -> bool {
-        false
+        true
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        VOXEL_PREPASS_SHADER.into()
     }
 
     /// The mesh carries a custom attribute, so the vertex buffer layout has to
-    /// be rebuilt from the four attributes the shader actually reads. Anything
-    /// else on the mesh (e.g. normals) is dropped from the layout.
+    /// be rebuilt from exactly the five attributes the shader reads. This runs
+    /// for the main pass AND the shadow prepass pipeline (Bevy calls the
+    /// material's `specialize` on both), which is why the prepass shader above
+    /// reads only location 0.
     fn specialize(
         _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
@@ -126,6 +174,7 @@ impl Material for VoxelLightMaterial {
             Mesh::ATTRIBUTE_COLOR.at_shader_location(1),
             Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
             ATTRIBUTE_BLOCK.at_shader_location(3),
+            Mesh::ATTRIBUTE_NORMAL.at_shader_location(4),
         ])?;
         descriptor.vertex.buffers = vec![vertex_layout];
         Ok(())

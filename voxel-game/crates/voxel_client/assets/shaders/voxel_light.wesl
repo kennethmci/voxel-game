@@ -1,17 +1,22 @@
-// Dual-channel voxel light material.
+// Dual-channel voxel light material — hybrid baked-GI + real-time PBR.
 //
 // Per-vertex light arrives in ATTRIBUTE_COLOR: r = skylight * ao,
 // g = blocklight * ao, b = the face's raw directional shade, a = ao
 // (`0.45..=1.0`, `1.0` on unoccluded and coarse-LOD vertices). Block identity
 // is a custom float attribute that indexes a 2D texture array, one 16x16 layer
 // per block id, so UVs above 1.0 keep tiling with Repeat addressing instead of
-// being packed into an atlas.
+// being packed into an atlas. A companion PBR array carries per-texel normal
+// perturbation (RG), roughness (B) and an emissive mask (A).
 //
-// The material is fully unlit in Bevy's sense: no PBR lighting, no shadows, no
-// prepass. The sun/torch colors come from the day-night cycle resource.
+// The baked voxel channels act as global illumination (sky visibility + warm
+// emitter bounce + contact AO); on top of that this shader evaluates a direct
+// sun/moon term with Bevy's cascaded shadow map (`fetch_directional_shadow`),
+// a GGX specular highlight, hemisphere sky bounce, HDR emissive (feeding
+// bloom), height-aware aerial perspective, and forward Mie sun in-scatter.
 
 import bevy_pbr::render::mesh_functions::{get_world_from_local, mesh_position_local_to_clip};
 import bevy_pbr::render::mesh_view_bindings as view_bindings;
+import bevy_pbr::render::shadows::fetch_directional_shadow;
 
 @if(DISTANCE_FOG)
 import bevy_pbr::render::pbr_functions::apply_fog;
@@ -30,6 +35,11 @@ struct VoxelLightMaterial {
     detail_fade_end: f32,
     cloud_sun: vec4<f32>,
     cloud_wind: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    ground_bounce: vec4<f32>,
+    params0: vec4<f32>,
+    params1: vec4<f32>,
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VoxelLightMaterial;
@@ -37,6 +47,8 @@ struct VoxelLightMaterial {
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var block_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(5) var cloud_noise: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(6) var cloud_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(7) var block_pbr_atlas: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(8) var pbr_sampler: sampler;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
@@ -44,6 +56,7 @@ struct Vertex {
     @location(1) light: vec4<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) block: f32,
+    @location(4) normal: vec3<f32>,
 };
 
 struct VertexOutput {
@@ -52,6 +65,7 @@ struct VertexOutput {
     @location(1) uv: vec2<f32>,
     @location(2) block: f32,
     @location(3) world_position: vec3<f32>,
+    @location(4) normal: vec3<f32>,
 };
 
 @vertex
@@ -63,6 +77,9 @@ fn vertex(vertex: Vertex) -> VertexOutput {
         vec4<f32>(vertex.position, 1.0),
     );
     out.world_position = (world_from_local * vec4<f32>(vertex.position, 1.0)).xyz;
+    // Chunk transforms are pure translations, but transform the direction
+    // anyway so any future rotation stays correct.
+    out.normal = normalize((world_from_local * vec4<f32>(vertex.normal, 0.0)).xyz);
     out.light = vertex.light;
     out.uv = vertex.uv;
     // Every vertex of a quad carries the same block id, so interpolation is a
@@ -77,6 +94,7 @@ struct FragmentInput {
     @location(1) uv: vec2<f32>,
     @location(2) block: f32,
     @location(3) world_position: vec3<f32>,
+    @location(4) normal: vec3<f32>,
 };
 
 // Cloud-shadow projection: sample the same density field `clouds.wesl`
@@ -98,10 +116,24 @@ fn cloud_shadow(world_xz: vec2<f32>, sun_elev: f32) -> f32 {
     return mix(1.0, 0.72, cover * material.cloud_sun.w);
 }
 
+// Reconstruct an orthonormal tangent basis around an axis-aligned face normal
+// (the classic two-divide construction) and map a tangent-space normal into
+// world space. Voxel faces are axis-aligned, so no tangent vertex attribute
+// is needed.
+fn tangent_to_world(n: vec3<f32>, nt: vec3<f32>) -> vec3<f32> {
+    let sign = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (sign + n.z);
+    let b = n.x * n.y * a;
+    let t = vec3<f32>(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
+    let bt = vec3<f32>(b, sign + n.y * n.y * a, -sign * n.y);
+    return normalize(t * nt.x + bt * nt.y + n * nt.z);
+}
+
 @fragment
 fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let layer = i32(input.block + 0.5);
     let albedo = textureSample(block_atlas, block_sampler, input.uv, layer);
+    let pbr = textureSample(block_pbr_atlas, pbr_sampler, input.uv, layer);
     let dist = distance(input.world_position, view_bindings::view.world_position.xyz);
 
     // Distance-fade micro-scale shading before the Lod0 -> Lod1 seam so coarse
@@ -112,12 +144,29 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     //  * `face_shade` (`light.b`) smoothly pulls toward 1.0 across the same
     //    band and continues softening gently across the outer rings so 4x4 and
     //    8x8 height steps do not read as dark contour stripes.
+    //  * normal-map perturbation fades out over the same band (and with the
+    //    quality gain) so distant LODs never shimmer or sparkle.
     let detail_t = smoothstep(material.detail_fade_start, material.detail_fade_end, dist);
     let far_t = smoothstep(material.detail_fade_end, material.fog_end, dist);
     let ao = clamp(input.light.a, 0.45, 1.0);
     let ao_gain = mix(ao, 1.0, detail_t) / ao;
+    let ao_eff = mix(ao, 1.0, detail_t);
     let shade_pull = 0.70 * detail_t + 0.16 * far_t;
     let shade = mix(input.light.b, 1.0, shade_pull);
+
+    let n0 = normalize(input.normal);
+    let bump_gain = (1.0 - detail_t) * material.params1.z;
+    let nt = normalize(vec3<f32>(mix(vec2<f32>(0.0), pbr.rg * 2.0 - 1.0, bump_gain), 1.0));
+    let n = tangent_to_world(n0, nt);
+
+    let cam_to_world = view_bindings::view.world_position.xyz - input.world_position;
+    let v = normalize(cam_to_world);
+
+    // Weather wetness hook: sky-exposed faces get slick (low roughness) and
+    // slightly darker albedo so rain-soaked stone and grass gleam.
+    let wet = material.params0.z * step(0.5, input.light.r) * step(0.5, n0.y);
+    let roughness = clamp(mix(pbr.b, 0.12, wet), 0.05, 1.0);
+    let albedo_rgb = albedo.rgb * mix(1.0, 0.85, wet);
 
     // Drifting cloud shadows mute the skylight channel (strength 0 or a low
     // sun disables the sample entirely, keeping the diorama byte-stable).
@@ -126,19 +175,83 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
         cloud_shade = cloud_shadow(input.world_position.xz, material.cloud_sun.y);
     }
 
-    let direct = (material.sun_color.rgb * cloud_shade * input.light.r
-        + material.torch_color.rgb * input.light.g) * ao_gain;
+    // Real-time cascaded sun/moon shadow (Bevy's directional shadow map,
+    // light 0 — the scene's single tracked directional light).
+    var shadow = 1.0;
+    if (material.sun_dir.w > 0.0) {
+        let view_z = dot(vec4<f32>(
+            view_bindings::view.view_from_world[0].z,
+            view_bindings::view.view_from_world[1].z,
+            view_bindings::view.view_from_world[2].z,
+            view_bindings::view.view_from_world[3].z,
+        ), vec4<f32>(input.world_position, 1.0));
+        let s = fetch_directional_shadow(
+            0u,
+            vec4<f32>(input.world_position, 1.0),
+            n0,
+            view_z,
+            input.frag_coord.xy,
+        );
+        shadow = mix(1.0, s, material.sun_dir.w);
+    }
+    // The baked skylight gates the direct term so deep caves and interiors
+    // never catch shadow-map edge light beyond the cascade range.
+    let sky_gate = smoothstep(0.0, 0.25, input.light.r);
+
+    let l = material.sun_dir.xyz;
+    let ndotl = dot(n0, l);
+
+    // Direct sun/moon: lambert diffuse + lightweight GGX specular (F0 0.04,
+    // Smith-Schlick G approximated by its 0.25 midpoint), attenuated by the
+    // shadow map, cloud shade, and baked AO.
+    var lit = vec3<f32>(material.min_ambient);
+    if (ndotl > 0.0) {
+        let sun = material.sun_color.rgb * material.params1.w;
+        lit += sun * ndotl * shadow * sky_gate * cloud_shade * ao_eff;
+        let spec_gain = material.params1.y * shadow * sky_gate * cloud_shade;
+        if (spec_gain > 0.0) {
+            let hv = normalize(l + v);
+            let ndoth = max(dot(n, hv), 0.0);
+            let ndotv = max(dot(n, v), 1e-4);
+            let a = roughness * roughness;
+            let a2 = a * a;
+            let dh = ndoth * ndoth * (a2 - 1.0) + 1.0;
+            let d = a2 / max(3.14159265 * dh * dh, 1e-7);
+            let f = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
+            let spec = d * f * 0.25 / max(ndotl * ndotv, 1e-3);
+            lit += sun * min(spec, 8.0) * spec_gain * ao_eff;
+        }
+    }
+
+    // Indirect: hemisphere sky bounce scaled by the baked skylight channel
+    // (our sky-visibility GI), keeping the face-shade distance fade so coarse
+    // LODs meet Lod0 seamlessly.
+    let hemi = mix(material.ground_bounce.rgb, material.sky_zenith.rgb, n0.y * 0.5 + 0.5);
+    let indirect = input.light.r * hemi * cloud_shade * ao_gain * shade;
+
+    // Warm local blocklight with a slightly nonlinear falloff near lanterns,
+    // plus HDR emissive so bloom wraps lanterns/glowstone in a soft halo.
+    let block_term = material.torch_color.rgb * pow(input.light.g, 1.15) * ao_gain;
+    let emissive = albedo_rgb * pbr.a * material.params0.w;
+
     var color = vec4<f32>(
-        albedo.rgb * (direct * shade + vec3<f32>(material.min_ambient)),
+        albedo_rgb * (lit + indirect + block_term) + emissive,
         albedo.a,
     );
 
-    // Material-owned linear distance fog: blends distant fragments into the
-    // sky color so coarse-LOD ring loading at the horizon is invisible.
+    // Material-owned linear distance fog blended with a height-exponential
+    // mist: valleys hold atmospheric haze while mountain peaks stay crisp.
     // `fog_start >= fog_end` (or absurdly large values) disables the blend.
     let fog_span = max(material.fog_end - material.fog_start, 0.0001);
-    let fog_t = clamp((dist - material.fog_start) / fog_span, 0.0, 1.0);
+    let fog_t0 = clamp((dist - material.fog_start) / fog_span, 0.0, 1.0);
+    let mist = exp(-max(input.world_position.y - material.params1.x, 0.0) * material.params0.x);
+    let fog_t = fog_t0 * mix(0.55, 1.0, mist);
     color = mix(color, material.fog_color, fog_t);
+
+    // Forward Mie in-scatter: a subtle glow when looking toward the sun/moon
+    // through the haze — cinematic backlit atmosphere in the distance band.
+    let mie = pow(max(dot(-v, l), 0.0), 9.0) * material.params0.y * fog_t;
+    color = vec4<f32>(color.rgb + mie * material.sun_color.rgb, color.a);
 
     @if(DISTANCE_FOG)
     color = apply_fog(

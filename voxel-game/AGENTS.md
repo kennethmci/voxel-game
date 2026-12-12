@@ -86,10 +86,13 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   (one mipmapped 16×16 layer per `block_id`); never a packed 2D sprite sheet.
   Unknown `block_id` renders magenta on purpose.
 - Chunks render with a hand-written custom `Material` (`material.rs` +
-  `assets/shaders/voxel_light.wesl`, WESL not WGSL): no Bevy PBR lighting,
-  no prepass, no shadows. See the gotchas doc before touching bindings —
-  uniform merging, `dimension = "2d_array"`, and WGSL `@binding` indices all
-  have to line up, and every mistake is a runtime validation error.
+  `assets/shaders/voxel_light.wesl`, WESL not WGSL): no Bevy PBR lighting
+  stack, but it DOES render depth into the shadow map via a custom
+  position-only prepass (`voxel_prepass.wesl`) and samples Bevy's cascaded
+  directional shadows directly (`fetch_directional_shadow`). See the gotchas
+  doc before touching bindings — uniform merging, `dimension = "2d_array"`,
+  and WGSL `@binding` indices all have to line up, and every mistake is a
+  runtime validation error.
 - Required bevy features beyond the spec list: `tonemapping_luts`,
   `zstd_rust`, `bevy_log` (+ `bevy_anti_alias`, `bevy_post_process`,
   `bevy_image`, `bevy_ui_render`, `bevy_text`, `default_font`, `bevy_gilrs`)
@@ -111,6 +114,14 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   distance (`lod_manager::LodQuality` → `LodConfig` radii, `--lod-quality`)
   and streaming budgets (`world_sync::StreamQuality` → `StreamConfig` scales
   all five per-frame budgets ×0.5/×1/×2, `--stream-quality`).
+- Cinematic lighting quality: `LightingQuality::{Low,Medium,High}` presets
+  (`lighting.rs`) drive cascaded shadow maps (0/3/4 cascades @2048), GGX
+  specular + normal-map micro-relief gains, and HDR bloom as data via the
+  `LightingConfig` resource — the settings-screen seam; `--lighting-quality
+  low|medium|high` on the CLI (interactive + both smoke gates). The block
+  shader adds a real-time direct sun/moon term (CSM shadows), GGX specular,
+  hemisphere sky bounce, HDR emissive (→ bloom), height-mist aerial fog and
+  Mie in-scatter on top of the baked GI; cameras run `Hdr` + `Tonemapping::AgX`.
 - `AssetPlugin::file_path` is baked from `env!("CARGO_MANIFEST_DIR")` in
   `main.rs` — do NOT remove it. Without it, launching `./target/debug/
   voxel_client` directly can't find `assets/shaders/voxel_light.wesl`, and

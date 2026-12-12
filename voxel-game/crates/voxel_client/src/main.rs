@@ -6,6 +6,7 @@
 
 mod atmosphere;
 mod debris;
+mod lighting;
 mod lod_manager;
 mod material;
 mod player;
@@ -31,6 +32,8 @@ fn main() {
         arg_val(&args, "--lod-quality").and_then(lod_manager::LodQuality::parse);
     let cli_stream_quality =
         arg_val(&args, "--stream-quality").and_then(world_sync::StreamQuality::parse);
+    let cli_lighting_quality =
+        arg_val(&args, "--lighting-quality").and_then(lighting::LightingQuality::parse);
 
     let mut app = App::new();
     app.add_plugins(
@@ -67,7 +70,14 @@ fn main() {
             cli_cloud_quality,
             cli_lod_quality,
             cli_stream_quality,
+            cli_lighting_quality,
         );
+    }
+    // The smoke gates honor `--lighting-quality` too, so the Low (no shadow
+    // maps/bloom) and High (4 cascades) paths are verifiable headlessly.
+    if (smoke || smoke_lod) && cli_lighting_quality.is_some() {
+        let q = cli_lighting_quality.unwrap();
+        app.world_mut().resource_mut::<lighting::LightingConfig>().quality = q;
     }
     app.run();
 }
@@ -91,6 +101,7 @@ fn build_interactive(
     cli_cloud_quality: Option<sky::CloudQuality>,
     cli_lod_quality: Option<lod_manager::LodQuality>,
     cli_stream_quality: Option<world_sync::StreamQuality>,
+    cli_lighting_quality: Option<lighting::LightingQuality>,
 ) {
     let config = TerrainConfig { seed, ..default() };
     let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
@@ -107,6 +118,10 @@ fn build_interactive(
     // `--stream-quality low|medium|high` — the settings-screen seam, CLI form.
     if let Some(q) = cli_stream_quality {
         app.world_mut().resource_mut::<world_sync::StreamConfig>().quality = q;
+    }
+    // `--lighting-quality low|medium|high` — shadows/bloom/specular seam.
+    if let Some(q) = cli_lighting_quality {
+        app.world_mut().resource_mut::<lighting::LightingConfig>().quality = q;
     }
     if std::env::var("VOXEL_NO_LOD").is_err() {
         lod_manager::build(app, lod, generator);

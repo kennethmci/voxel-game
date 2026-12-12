@@ -549,19 +549,30 @@ fn receive_lod_meshes(
         mgr.air.remove(&coord);
         let handle = meshes.add(mesh);
         mgr.cache.insert(coord, chunk);
+        // Perf: distant coarse rings (Lod2/Lod3) never bloat the shadow map —
+        // they still receive shadows and aerial perspective as receivers.
+        let shadow_caster = (sig.level as u8) <= crate::lighting::SHADOW_CASTER_MAX_LOD;
         match mgr.entities.get(&coord).copied() {
             Some(entity) => {
-                commands.entity(entity).insert(Mesh3d(handle));
+                let mut entity = commands.entity(entity);
+                entity.insert(Mesh3d(handle));
+                if shadow_caster {
+                    entity.remove::<bevy::light::NotShadowCaster>();
+                } else {
+                    entity.insert(bevy::light::NotShadowCaster);
+                }
             }
             None => {
                 let origin = (coord * CHUNK_SIZE as i32).as_vec3();
-                let entity = commands
-                    .spawn((
-                        Mesh3d(handle),
-                        MeshMaterial3d(assets.material.clone()),
-                        Transform::from_translation(origin),
-                    ))
-                    .id();
+                let mut spawn = commands.spawn((
+                    Mesh3d(handle),
+                    MeshMaterial3d(assets.material.clone()),
+                    Transform::from_translation(origin),
+                ));
+                if !shadow_caster {
+                    spawn.insert(bevy::light::NotShadowCaster);
+                }
+                let entity = spawn.id();
                 mgr.entities.insert(coord, entity);
             }
         }

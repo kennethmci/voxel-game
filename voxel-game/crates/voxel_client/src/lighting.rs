@@ -1,0 +1,239 @@
+//! Cinematic lighting quality presets and their consumers — the settings-
+//! screen seam for the whole post/shadow pipeline.
+//!
+//! [`LightingQuality`] carries every per-level knob (shadow cascades, shadow
+//! map size, specular / micro-detail gains, bloom) as *data*; [`LightingConfig`]
+//! holds the current level and the sync systems below push it into the scene as
+//! plain components/uniforms, so switching a level at runtime needs no
+//! recompile. `--lighting-quality low|medium|high` is the interim CLI surface.
+//!
+//! Ownership split (single-source-of-truth rule, see `atmosphere.rs`):
+//! * this module owns the shadow *machinery* (`shadow_maps_enabled`,
+//!   `CascadeShadowConfig`, shadow biases, `DirectionalLightShadowMap` size,
+//!   the `Bloom` component) and the material's `params1` gain vector;
+//! * `atmosphere.rs` keeps owning every *color* plus `sun_dir` (it reads
+//!   [`LightingQuality::shadow_strength`] to fill `sun_dir.w`).
+
+use bevy::light::{
+    CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap,
+};
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
+use bevy::prelude::*;
+
+use crate::material::VoxelLightMaterial;
+use crate::world_sync::BlockAssets;
+
+/// Shadow-caster LOD cutoff: chunk rings at or above this `LodLevel` skip the
+/// shadow map entirely (they still *receive* shadows and aerial perspective).
+/// Keeps the shadow pass cheap while Lod0/Lod1 carry all caster detail.
+pub const SHADOW_CASTER_MAX_LOD: u8 = 1;
+
+/// Lighting quality presets — the settings-screen seam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightingQuality {
+    /// No shadow maps, no bloom, no specular/micro-relief: the flat baked-GI
+    /// look of earlier builds, cheapest possible fragment + shadow pass.
+    Low,
+    /// 3 cascades @ 2048, soft bloom, full specular and micro-relief.
+    Medium,
+    /// 4 cascades @ 2048, everything on (the reference look).
+    High,
+}
+
+impl LightingQuality {
+    /// Shadow cascades rendered per frame (0 disables the shadow machinery).
+    pub fn shadow_cascades(self) -> usize {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 3,
+            Self::High => 4,
+        }
+    }
+
+    /// Directional shadow map atlas edge length in texels.
+    pub fn shadow_map_size(self) -> usize {
+        match self {
+            Self::Low => 0,
+            Self::Medium | Self::High => 2048,
+        }
+    }
+
+    /// Multiplier on the shadow-map sample (`0` = shader skips it entirely).
+    pub fn shadow_strength(self) -> f32 {
+        if self.shadow_cascades() == 0 {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    /// GGX specular gain (`0` disables the highlight).
+    pub fn specular(self) -> f32 {
+        if self == Self::Low {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Normal-perturbation (micro-relief) gain (`0` keeps surfaces flat).
+    pub fn micro_detail(self) -> f32 {
+        if self == Self::Low {
+            0.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Whether the HDR bloom post node is attached to cameras.
+    pub fn bloom(self) -> bool {
+        self != Self::Low
+    }
+
+    /// Parse the `--lighting-quality low|medium|high` CLI value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+/// Holds the current lighting quality; written by the CLI now and the
+/// settings screen later.
+#[derive(Resource, Clone, Debug)]
+pub struct LightingConfig {
+    pub quality: LightingQuality,
+}
+
+impl Default for LightingConfig {
+    fn default() -> Self {
+        Self { quality: LightingQuality::Medium }
+    }
+}
+
+impl LightingConfig {
+    /// Direct-sun gain: calibrated so a fully sky-lit unoccluded top face at
+    /// noon lands near the legacy `sun_color * skylight` brightness (~0.95
+    /// linear with the hemisphere bounce below).
+    pub const SUN_DIRECT_GAIN: f32 = 1.0;
+    /// Hemisphere bounce scale applied to `sky_zenith` / `ground_bounce`.
+    /// Sized so backlit faces (ndotl = 0) keep the legacy `sun * face_shade`
+    /// brightness instead of collapsing to black.
+    pub const HEMI_GAIN: f32 = 0.55;
+    /// Height-exponential mist falloff (1/world-unit above `MIST_BASE_Y`).
+    pub const FOG_HEIGHT_FALLOFF: f32 = 0.006;
+    /// World Y the valley mist is densest at; above it haze thins exponentially.
+    pub const MIST_BASE_Y: f32 = 24.0;
+    /// Forward Mie in-scatter strength toward the sun/moon.
+    pub const MIE_STRENGTH: f32 = 0.18;
+    /// HDR emissive multiplier (lantern/glowstone albedo x this feeds bloom).
+    pub const EMISSIVE_BOOST: f32 = 3.0;
+    /// Weather wetness hook `0..1` (written by `plan-rain-weather.md`).
+    pub const WETNESS: f32 = 0.0;
+}
+
+/// Soft physical bloom: HDR threshold just above 1.0 so only emissive
+/// voxels, specular glints and the sun disc glow; additive composite because
+/// the prefilter is non-energy-conserving.
+fn cinematic_bloom() -> Bloom {
+    Bloom {
+        intensity: 0.12,
+        low_frequency_boost: 0.6,
+        high_pass_frequency: 1.0,
+        prefilter: BloomPrefilter { threshold: 1.05, threshold_softness: 0.35 },
+        composite_mode: BloomCompositeMode::Additive,
+        ..default()
+    }
+}
+
+/// Installs the quality resource and its sync systems. Called from
+/// `world_sync::build` so every mode (interactive + both smoke tests) gets it.
+pub fn build(app: &mut App) {
+    app.init_resource::<LightingConfig>().add_systems(
+        Update,
+        (sync_shadow_setup, sync_bloom, sync_material_gains).chain(),
+    );
+}
+
+/// Pushes the quality's shadow machinery onto every directional light and the
+/// global shadow map: cascade count/extent, biases, and the on/off switch.
+/// Voxel shadow acne is fought with a small depth bias and a modest normal
+/// bias (coplanar voxel faces self-shadow cleanly at these values).
+fn sync_shadow_setup(
+    config: Res<LightingConfig>,
+    mut lights: Query<(&mut DirectionalLight, &mut CascadeShadowConfig)>,
+    mut shadow_map: ResMut<DirectionalLightShadowMap>,
+    mut applied: Local<Option<LightingQuality>>,
+) {
+    let q = config.quality;
+    if *applied == Some(q) {
+        return;
+    }
+    *applied = Some(q);
+    shadow_map.size = q.shadow_map_size().max(1024);
+    // `Low` disables `shadow_maps_enabled` per light, so the (still attached)
+    // cascade config is inert; `max(1)` keeps the builder's assert happy.
+    let cascade = CascadeShadowConfigBuilder {
+        num_cascades: q.shadow_cascades().max(1),
+        minimum_distance: 0.2,
+        first_cascade_far_bound: 24.0,
+        maximum_distance: 280.0,
+        overlap_proportion: 0.2,
+    }
+    .build();
+    for (mut light, mut light_cascades) in &mut lights {
+        light.shadow_maps_enabled = q.shadow_cascades() > 0;
+        light.shadow_depth_bias = 0.03;
+        light.shadow_normal_bias = 0.6;
+        *light_cascades = cascade.clone();
+    }
+}
+
+/// Attaches/removes the bloom component on every 3D camera per quality.
+fn sync_bloom(
+    config: Res<LightingConfig>,
+    mut commands: Commands,
+    cameras: Query<(Entity, Option<&Bloom>), With<Camera3d>>,
+    mut applied: Local<Option<LightingQuality>>,
+) {
+    let q = config.quality;
+    if *applied == Some(q) {
+        return;
+    }
+    *applied = Some(q);
+    for (entity, bloom) in &cameras {
+        match (q.bloom(), bloom) {
+            (true, None) => {
+                commands.entity(entity).insert(cinematic_bloom());
+            }
+            (false, Some(_)) => {
+                commands.entity(entity).remove::<Bloom>();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Writes the quality gains into the block material's `params1` vector
+/// (x = mist base Y, y = specular gain, z = micro-detail gain, w = sun gain).
+fn sync_material_gains(
+    config: Res<LightingConfig>,
+    assets: Option<Res<BlockAssets>>,
+    mut materials: ResMut<Assets<VoxelLightMaterial>>,
+) {
+    let Some(assets) = assets else { return };
+    let Some(mut mat) = materials.get_mut(&assets.material) else { return };
+    let q = config.quality;
+    let want = Vec4::new(
+        LightingConfig::MIST_BASE_Y,
+        q.specular(),
+        q.micro_detail(),
+        LightingConfig::SUN_DIRECT_GAIN,
+    );
+    if mat.params1 != want {
+        mat.params1 = want;
+    }
+}

@@ -542,23 +542,49 @@ pub(crate) fn evaluate_atmosphere(
 }
 
 /// Writes the atmosphere's colors into the shared block material. `lod_manager`
-/// owns the fog *distances*; this owns `fog_color` (single-source-of-truth rule).
+/// owns the fog *distances*; this owns `fog_color` (single-source-of-truth rule)
+/// plus the sun/moon direction and the hemisphere bounce colors.
 fn sync_voxel_material(
     state: Res<AtmosphereState>,
+    lighting: Res<crate::lighting::LightingConfig>,
     assets: Option<Res<world_sync::BlockAssets>>,
     mut materials: ResMut<Assets<crate::material::VoxelLightMaterial>>,
 ) {
     let Some(assets) = assets else { return };
     let Some(mut mat) = materials.get_mut(&assets.material) else { return };
+    // The block material's direct term must follow the same body the
+    // `DirectionalLight` (and therefore its shadow map) tracks.
+    let day_w = smoothstep(-0.05, 0.10, state.sun_elevation);
+    let track = if day_w >= 0.5 { state.sun_dir } else { state.moon_dir };
+    let hemi = crate::lighting::LightingConfig::HEMI_GAIN;
+    let zen = state.sky_ambient_color;
+    let day = state.sun_elevation.clamp(0.0, 1.0);
+    let gb = 0.35 + 0.65 * day;
+    let star = state.star_visibility * 0.005;
+    let want_sun_dir = Vec4::new(track.x, track.y, track.z, lighting.quality.shadow_strength());
+    let want_zenith = Vec4::new(zen.red * hemi, zen.green * hemi, zen.blue * hemi, 1.0);
+    // Warm earth bounce under the horizon plane; faint starlight at night.
+    let want_bounce = Vec4::new(
+        0.06 * gb + star,
+        0.05 * gb + star,
+        0.035 * gb + star,
+        1.0,
+    );
     if mat.sun_color != state.sun_light_color
         || mat.torch_color != state.torch_light_color
         || mat.min_ambient != state.min_ambient
         || mat.fog_color != state.fog_color
+        || mat.sun_dir != want_sun_dir
+        || mat.sky_zenith != want_zenith
+        || mat.ground_bounce != want_bounce
     {
         mat.sun_color = state.sun_light_color;
         mat.torch_color = state.torch_light_color;
         mat.min_ambient = state.min_ambient;
         mat.fog_color = state.fog_color;
+        mat.sun_dir = want_sun_dir;
+        mat.sky_zenith = want_zenith;
+        mat.ground_bounce = want_bounce;
     }
 }
 

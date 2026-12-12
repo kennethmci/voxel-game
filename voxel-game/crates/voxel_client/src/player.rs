@@ -122,6 +122,11 @@ pub fn spawn(commands: &mut Commands, config: &TerrainConfig) {
             impact_speed: 0.0,
         },
         Camera3d::default(),
+        // HDR pipeline: emissive voxels and specular glints exceed 1.0 and
+        // bloom in the post chain; AgX gives filmic highlight rolloff.
+        bevy::camera::Hdr,
+        bevy::core_pipeline::tonemapping::Tonemapping::AgX,
+        bevy::core_pipeline::tonemapping::DebandDither::Enabled,
         // Mountain peaks at y = 220 are visible from far beyond Bevy's default
         // 1000-unit far plane; the outer Lod3 ring reaches ~1536 units.
         Projection::Perspective(PerspectiveProjection {

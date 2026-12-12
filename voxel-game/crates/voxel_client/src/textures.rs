@@ -139,22 +139,144 @@ pub fn block_texture_array() -> Image {
     image
 }
 
+/// Per-block surface material properties — the single table a new block type
+/// adds ONE row to. `block_color` and `block_pbr_texture_array` both read it,
+/// so albedo and micro-surface can never drift apart.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockMaterialProps {
+    /// Linear albedo tint (sRGB-ish values, same convention as before).
+    pub base_color: [f32; 3],
+    /// Perceptual roughness `0..=1` (GGX alpha = roughness²).
+    pub roughness: f32,
+    /// Metallic factor (all voxels are dielectric today; hook for future ore).
+    // Consumed by a future ore/metal block (hook kept for the material table).
+    #[allow(dead_code)]
+    pub metallic: f32,
+    /// Normal-map perturbation multiplier baked into the PBR array's RG.
+    pub bump_strength: f32,
+    /// Emissive mask `0..=1` (HDR boost applied in the shader).
+    pub emissive: f32,
+}
+
+/// The material table, indexed by `block_id`. Roughness values follow the
+/// cinematic-lighting plan: stone 0.78, dirt 0.92, grass 0.85, wood 0.72,
+/// snow 0.45, lantern/glowstone 0.35.
+pub fn block_props(id: u16) -> BlockMaterialProps {
+    let (base_color, roughness, bump_strength, emissive) = match id {
+        1 => ([0.55, 0.55, 0.58], 0.78, 1.00, 0.0), // stone
+        2 => ([0.55, 0.38, 0.24], 0.92, 0.80, 0.0), // dirt
+        3 => ([0.36, 0.62, 0.28], 0.85, 0.90, 0.0), // grass
+        4 => ([0.72, 0.55, 0.34], 0.72, 1.20, 0.0), // wood
+        5 => ([1.00, 0.80, 0.40], 0.35, 0.40, 1.0), // lantern (emissive)
+        6 => ([1.00, 0.91, 0.58], 0.35, 0.40, 1.0), // glowstone (emissive)
+        7 => ([0.94, 0.96, 0.98], 0.45, 0.50, 0.0), // snow (alpine caps)
+        8 => ([0.38, 0.38, 0.42], 0.82, 1.10, 0.0), // cliff rock
+        9 => ([0.83, 0.76, 0.55], 0.88, 0.70, 0.0), // sand / scree
+        _ => ([1.0, 0.0, 1.0], 0.50, 0.50, 0.0),    // unknown: magenta
+    };
+    BlockMaterialProps { base_color, roughness, metallic: 0.0, bump_strength, emissive }
+}
+
 /// Palette color per block material ID (RGBA, linear-ish sRGB values). Also
 /// used for debris and particles, which have no texture layer of their own.
 pub fn block_color(id: u16) -> [f32; 4] {
-    let rgb: [f32; 3] = match id {
-        1 => [0.55, 0.55, 0.58], // stone
-        2 => [0.55, 0.38, 0.24], // dirt
-        3 => [0.36, 0.62, 0.28], // grass
-        4 => [0.72, 0.55, 0.34], // wood
-        5 => [1.00, 0.80, 0.40], // lantern (emissive)
-        6 => [1.00, 0.91, 0.58], // glowstone (emissive)
-        7 => [0.94, 0.96, 0.98], // snow (alpine caps)
-        8 => [0.38, 0.38, 0.42], // cliff rock (exposed steep slopes)
-        9 => [0.83, 0.76, 0.55], // sand / scree
-        _ => [1.0, 0.0, 1.0],    // unknown: magenta
+    let c = block_props(id).base_color;
+    [c[0], c[1], c[2], 1.0]
+}
+
+/// Sobel gradient of the shared speckle height field at `(x, y)`, wrapping so
+/// the derived normal map tiles seamlessly like the albedo does.
+fn speckle_sobel(x: u32, y: u32) -> (f32, f32) {
+    let h = |dx: i32, dy: i32| {
+        speckle(
+            (x as i32 + dx).rem_euclid(TEXTURE_SIZE as i32) as u32,
+            (y as i32 + dy).rem_euclid(TEXTURE_SIZE as i32) as u32,
+        ) as f32
+            / 255.0
     };
-    [rgb[0], rgb[1], rgb[2], 1.0]
+    let gx = (h(-1, -1) + 2.0 * h(-1, 0) + h(-1, 1)) - (h(1, -1) + 2.0 * h(1, 0) + h(1, 1));
+    let gy = (h(-1, -1) + 2.0 * h(0, -1) + h(1, -1)) - (h(-1, 1) + 2.0 * h(0, 1) + h(1, 1));
+    (gx, gy)
+}
+
+/// Companion to [`block_texture_array`]: same layer layout, but each texel is
+/// a **linear** (`Rgba8Unorm`, NOT srgb) micro-surface packet:
+/// `R,G` = tangent-space normal `(nx, ny)` (Sobel of the speckle height field
+/// scaled by the block's `bump_strength`, encoded `0.5 + 0.5 * n`),
+/// `B` = perceptual roughness, `A` = emissive mask. Mips average the encoded
+/// bytes linearly (no gamma), and the shader renormalizes after filtering.
+pub fn block_pbr_texture_array() -> Image {
+    let mut data = Vec::with_capacity((341 * 4 * BLOCK_LAYERS) as usize);
+    for layer in 0..BLOCK_LAYERS {
+        let props = block_props(layer as u16);
+        let mut base = Vec::with_capacity((TEXTURE_SIZE * TEXTURE_SIZE) as usize);
+        for y in 0..TEXTURE_SIZE {
+            for x in 0..TEXTURE_SIZE {
+                let (gx, gy) = speckle_sobel(x, y);
+                // Scale so the border/speckle relief reads as crisp bevels.
+                let nx = (-(gx * 4.0) * props.bump_strength).clamp(-1.0, 1.0);
+                let ny = (-(gy * 4.0) * props.bump_strength).clamp(-1.0, 1.0);
+                let px = [
+                    ((0.5 + 0.5 * nx) * 255.0) as u8,
+                    ((0.5 + 0.5 * ny) * 255.0) as u8,
+                    (props.roughness * 255.0) as u8,
+                    (props.emissive * 255.0) as u8,
+                ];
+                data.extend_from_slice(&px);
+                base.push(px.map(|b| b as f32 / 255.0));
+            }
+        }
+        // Linear box-filter mip chain (encoded normals/roughness are already
+        // linear data — averaging bytes is exactly what the sampler would do).
+        let mut size = TEXTURE_SIZE;
+        let mut cur = base;
+        while size > 1 {
+            let next_size = size / 2;
+            let mut next = Vec::with_capacity((next_size * next_size) as usize);
+            for y in 0..next_size {
+                for x in 0..next_size {
+                    let i00 = ((2 * y) * size + (2 * x)) as usize;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + size as usize;
+                    let i11 = i01 + 1;
+                    let mut px = [0u8; 4];
+                    for c in 0..4 {
+                        let avg = 0.25
+                            * (cur[i00][c] + cur[i10][c] + cur[i01][c] + cur[i11][c]);
+                        px[c] = (avg * 255.0) as u8;
+                    }
+                    data.extend_from_slice(&px);
+                    next.push(px.map(|b| b as f32 / 255.0));
+                }
+            }
+            cur = next;
+            size = next_size;
+        }
+    }
+    let mut image = Image::new_fill(
+        Extent3d {
+            width: TEXTURE_SIZE,
+            height: TEXTURE_SIZE,
+            depth_or_array_layers: BLOCK_LAYERS,
+        },
+        TextureDimension::D2,
+        &[128, 128, 200, 0],
+        TextureFormat::Rgba8Unorm,
+        default(),
+    );
+    image.texture_descriptor.mip_level_count = BLOCK_MIP_LEVELS;
+    image.data = Some(data);
+    // Fully linear filtering: micro-relief should soften (not shimmer) with
+    // distance; the shader additionally fades the perturbation to flat.
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        ..ImageSamplerDescriptor::linear()
+    });
+    image
 }
 
 /// Deterministic LCG so crack patterns are stable per stage (no rand dep).

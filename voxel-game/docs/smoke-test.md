@@ -21,9 +21,10 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
   makes the whole scene lit. Dropping it renders the diorama pitch black.
 - `DayNight::frozen(0.5)` — clock stopped at local noon so the PNG is stable
   and a fully lit top face lands at ~1.0 linear.
-- Camera: `(13, 11, 13)` looking at `(6, 5.5, 6)`; sun 10k lux; ambient 350
-  (those drive only the `StandardMaterial` props — the terrain is lit by the
-  vertex channels).
+- Camera: `(13, 11, 13)` looking at `(6, 5.5, 6)` with `Hdr` + `Tonemapping::AgX`;
+  sun 10k lux; ambient 350 (the directional light lights the
+  `StandardMaterial` props **and** casts the shadow map the block shader
+  samples; the terrain's base lighting is still the vertex channels).
 - `world_sync::build(app, diorama, None, 4)` — no terrain streaming.
 
 ## Capture flow
@@ -52,6 +53,13 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
   visibly darker than open ground; zoom in, the seam is subtle.
 - **Blocklight**: the lantern reads as the brightest object with a warm pool
   on the wood below it.
+- **Shadows**: the cantilevered stone shelf casts a soft shadow on the grass
+  step beneath it (cascaded directional shadow map; `--lighting-quality low`
+  removes it). No shadow acne (self-shadow banding) on flat faces.
+- **Bloom**: the lantern's HDR emissive wraps it in a soft halo (AgX rolloff,
+  not a hard white clip; `--lighting-quality low` removes it).
+- **Micro-relief**: the PBR normal-map perturbation is visible as fine bevels
+  on the block borders at this distance.
 - **Exposure**: if the scene looks flat and washed out, the sun is too strong
   and the tonemapper is eating the gradients (see rendering-and-assets.md).
 
@@ -104,6 +112,7 @@ side faces, not holes.
 | magenta on some blocks | unknown `block_id` → palette fallback |
 | pitch-black terrain | world never relit (`relight_all` missing) or light channels are 0 |
 | flat, gradient-free terrain | sun_color too hot, or AO/light merge collapsed the gradients |
+| striped/banded shadows on flat faces | shadow acne — raise `shadow_depth_bias` / `shadow_normal_bias` in `lighting::sync_shadow_setup` |
 | geometry missing but exit 0 | capture fired before pipelines prepared → raise the 5 s gate; check `RUST_LOG=warn` |
 | hang / no exit | screenshot observer never fired — check `ScreenshotCaptured` wiring |
 | exit ≠ 0 | build error or panic — run with `RUST_LOG=warn` |
