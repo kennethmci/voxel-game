@@ -132,7 +132,7 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   `WeatherAtmosphereModifiers` (clouds/fog/sun + lightning flash) and scale
   `sync_lod_fog`'s band. `WeatherQuality::{Low,Medium,High}` particle budgets
   (`WeatherConfig::quality`), `--weather` / `--weather-quality` on the CLI,
-  `F6` cycles live.
+  `F6` cycles live, `Shift+1..4` snaps clear/overcast/rain/storm (HUD shows it).
 - `AssetPlugin::file_path` is baked from `env!("CARGO_MANIFEST_DIR")` in
   `main.rs` — do NOT remove it. Without it, launching `./target/debug/
   voxel_client` directly can't find `assets/shaders/voxel_light.wesl`, and

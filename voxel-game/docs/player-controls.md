@@ -21,6 +21,8 @@ every move candidate collides), walk mode, yaw 45°.
 | Shift | fly down |
 | F | toggle fly ↔ walk |
 | 1 / 2 / 3 | selected block size S1 / S2 / S4 (`SelectedSize` resource) |
+| F6 | cycle weather target (debug; disables the auto-cycle) |
+| Shift+1 / 2 / 3 / 4 | snap weather to clear / overcast / rain / storm (debug; plain `1..3` stay on block size) |
 | left click (grabbed) | break the targeted block (whole block, any size) — takes multiple hits |
 | right click (grabbed) | place stone (id 1) of the selected size flush to the face |
 

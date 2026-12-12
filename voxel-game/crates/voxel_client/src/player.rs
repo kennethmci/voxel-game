@@ -830,6 +830,7 @@ fn spawn_debug_hud(mut commands: Commands) {
 fn update_debug_hud(
     players: Query<(&Transform, &Player)>,
     diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
+    weather: Res<crate::weather::WeatherState>,
     mut hud: Query<&mut Text, With<DebugHud>>,
 ) {
     let (Ok((t, p)), Ok(mut text)) = (players.single(), hud.single_mut()) else {
@@ -840,7 +841,7 @@ fn update_debug_hud(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     text.0 = format!(
-        "pos {:.1}, {:.1}, {:.1}   chunk {},{}   yaw {:+.0}deg   pitch {:+.0}deg   fps {:.0}",
+        "pos {:.1}, {:.1}, {:.1}   chunk {},{}   yaw {:+.0}deg   pitch {:+.0}deg   fps {:.0}   weather {} (Shift+1-4)",
         t.translation.x,
         t.translation.y,
         t.translation.z,
@@ -849,6 +850,7 @@ fn update_debug_hud(
         p.yaw.to_degrees(),
         p.pitch.to_degrees(),
         fps,
+        weather.target.name(),
     );
 }
 

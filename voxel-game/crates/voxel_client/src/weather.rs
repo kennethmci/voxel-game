@@ -78,6 +78,16 @@ impl WeatherKind {
             _ => None,
         }
     }
+
+    /// Lowercase display name (HUD + docs).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Overcast => "overcast",
+            Self::Rain => "rain",
+            Self::Storm => "storm",
+        }
+    }
 }
 
 /// Data-driven parameter set for one [`WeatherKind`]. `cloud_coverage` is a
@@ -1034,8 +1044,10 @@ fn sync_water_rain(
     }
 }
 
-/// `F6` cycles the weather immediately (debug/testing surface). Taking manual
-/// control disables the auto-cycle.
+/// Debug/testing surface: `F6` cycles the target smoothly; `Shift+1..4`
+/// (or `Shift+Numpad1..4`) snaps straight to Clear/Overcast/Rain/Storm.
+/// Taking manual control disables the auto-cycle. Plain `1..3` stay bound to
+/// block size in `player.rs`, hence the Shift modifier.
 fn weather_cycle_key(
     keys: Res<ButtonInput<KeyCode>>,
     mut weather: ResMut<WeatherState>,
@@ -1044,6 +1056,28 @@ fn weather_cycle_key(
         weather.auto_cycle = false;
         let next = weather.target.next();
         weather.set_target(next);
+        return;
+    }
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if !shift {
+        return;
+    }
+    let pick = [
+        (KeyCode::Digit1, WeatherKind::Clear),
+        (KeyCode::Digit2, WeatherKind::Overcast),
+        (KeyCode::Digit3, WeatherKind::Rain),
+        (KeyCode::Digit4, WeatherKind::Storm),
+        (KeyCode::Numpad1, WeatherKind::Clear),
+        (KeyCode::Numpad2, WeatherKind::Overcast),
+        (KeyCode::Numpad3, WeatherKind::Rain),
+        (KeyCode::Numpad4, WeatherKind::Storm),
+    ]
+    .into_iter()
+    .find(|(k, _)| keys.just_pressed(*k))
+    .map(|(_, kind)| kind);
+    if let Some(kind) = pick {
+        weather.auto_cycle = false;
+        weather.snap_to(kind);
     }
 }
 

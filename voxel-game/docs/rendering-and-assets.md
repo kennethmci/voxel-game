@@ -242,7 +242,9 @@ Quality: `WeatherQuality::{Low, Medium, High}` presets on `WeatherConfig`
 static meshes once at runtime, no recompile; `--weather-quality
 low|medium|high` on the CLI. `--weather clear|overcast|rain|storm` pins a
 regime instantly (`snap_to`, auto-cycle off) for testing and `VOXEL_SHOT`
-verification shots; `F6` cycles the target live.
+verification shots; `F6` cycles the target live and `Shift+1..4` snaps
+straight to clear/overcast/rain/storm (both disable the auto-cycle; the debug
+HUD prints the current weather).
 
 ## Lighting quality (`lighting.rs`)
 
