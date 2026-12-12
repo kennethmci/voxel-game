@@ -184,6 +184,19 @@ pub fn build_lod(app: &mut App, seed: u32) {
     };
     world_sync::build(app, VoxelWorld::new(), Some(generator.clone()), lod.lod0_radius);
     lod_manager::build(app, lod, generator.clone());
+    // Micro-voxel vegetation is part of this gate: the shot must show lush
+    // grass/trees nearby dissolving through VegLod1/VegLod2 into the fogged
+    // horizon (plan-micro-voxel-vegetation.md). The diorama gate stays
+    // vegetation-free (unchanged baseline).
+    {
+        let world = app.world().resource::<world_sync::SharedWorld>().0.clone();
+        crate::vegetation_manager::build(
+            app,
+            voxel_core::vegetation::VegLodConfig::default(),
+            generator.clone(),
+            world,
+        );
+    }
     // Water is part of this gate: the streamed terrain carries oceans and
     // lakes through every ring, so the shot exercises the water material
     // (waves, Fresnel, depth tint, fog) end to end.
@@ -300,6 +313,7 @@ fn capture_lod_when_ready(
     entities: Res<world_sync::ChunkEntities>,
     stream: Res<world_sync::TerrainStream>,
     lod: Res<LodWorldManager>,
+    veg: Option<Res<crate::vegetation_manager::VegLodManager>>,
     mut commands: Commands,
 ) {
     if *taken {
@@ -308,7 +322,8 @@ fn capture_lod_when_ready(
     let converged = entities.map.len() >= EXPECTED_LOD0_CHUNKS
         && lod.rendered.len() >= EXPECTED_COARSE_CHUNKS
         && stream.is_quiet()
-        && lod.is_quiet();
+        && lod.is_quiet()
+        && veg.as_ref().is_none_or(|v| v.is_quiet());
     *stable = if converged { *stable + 1 } else { 0 };
     // Vertical stacks arrive in waves; require a quiet stretch before shooting.
     if time.elapsed_secs() < 6.0 || (*stable < 45 && time.elapsed_secs() < 40.0) {

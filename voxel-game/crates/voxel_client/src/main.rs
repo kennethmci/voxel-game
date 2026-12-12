@@ -13,6 +13,8 @@ mod player;
 mod sky;
 mod smoke_test;
 mod textures;
+mod vegetation;
+mod vegetation_manager;
 mod water;
 mod weather;
 mod world_sync;
@@ -41,6 +43,8 @@ fn main() {
     let cli_weather = arg_val(&args, "--weather").and_then(weather::WeatherKind::parse);
     let cli_weather_quality =
         arg_val(&args, "--weather-quality").and_then(weather::WeatherQuality::parse);
+    let cli_veg_quality =
+        arg_val(&args, "--veg-quality").and_then(voxel_core::vegetation::VegQuality::parse);
 
     let mut app = App::new();
     app.add_plugins(
@@ -81,6 +85,7 @@ fn main() {
             cli_water_quality,
             cli_weather,
             cli_weather_quality,
+            cli_veg_quality,
         );
     }
     // The smoke gates honor `--lighting-quality` too, so the Low (no shadow
@@ -115,6 +120,7 @@ fn build_interactive(
     cli_water_quality: Option<water::WaterQuality>,
     cli_weather: Option<weather::WeatherKind>,
     cli_weather_quality: Option<weather::WeatherQuality>,
+    cli_veg_quality: Option<voxel_core::vegetation::VegQuality>,
 ) {
     let config = TerrainConfig { seed, ..default() };
     let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
@@ -137,7 +143,17 @@ fn build_interactive(
         app.world_mut().resource_mut::<lighting::LightingConfig>().quality = q;
     }
     if std::env::var("VOXEL_NO_LOD").is_err() {
-        lod_manager::build(app, lod, generator);
+        lod_manager::build(app, lod.clone(), generator.clone());
+    }
+    // Micro-voxel vegetation on its own dedicated LOD disks; `--veg-quality
+    // low|medium|high` is the settings-screen seam, CLI form.
+    if std::env::var("VOXEL_NO_VEG").is_err() {
+        let veg = match cli_veg_quality {
+            Some(q) => voxel_core::vegetation::VegLodConfig::from_quality(q),
+            None => voxel_core::vegetation::VegLodConfig::default(),
+        };
+        let world = app.world().resource::<world_sync::SharedWorld>().0.clone();
+        vegetation_manager::build(app, veg, generator.clone(), world);
     }
     sky::build(app);
     // `--cloud-quality low|medium|high` — the settings-screen seam, CLI form.
@@ -208,7 +224,8 @@ fn build_interactive(
 }
 
 /// Headless screenshot hook for debugging shared views:
-/// `VOXEL_SHOT=1` captures the window 5 s after teleport (default t=0) and exits;
+/// `VOXEL_SHOT=1` captures the window once terrain/LOD/vegetation streaming
+/// has converged after the teleport (30 quiet frames, 40 s ceiling) and exits;
 /// `VOXEL_SHOT_VIEW="x,y,z,yaw_deg,pitch_deg"` teleports the player there (flying),
 /// and optional `VOXEL_SHOT_DELAY=secs` waits before teleporting (so LOD rings
 /// first converge around spawn, exercising ring-shift transitions).
@@ -250,19 +267,38 @@ fn add_shot_hook(app: &mut App) {
             move |time: Res<Time>,
                   mut commands: Commands,
                   mut fired: Local<bool>,
-                  shot: Res<ShotState>| {
-                if !*fired && time.elapsed_secs() > delay + 5.0 {
-                    *fired = true;
-                    commands
-                        .spawn(Screenshot::primary_window())
-                        .observe(save_to_disk("hud_check.png"))
-                        .observe(|_: On<ScreenshotCaptured>, mut shot: ResMut<ShotState>| {
-                            shot.0 = true;
-                        });
-                }
+                  mut stable: Local<u32>,
+                  shot: Res<ShotState>,
+                  stream: Option<Res<world_sync::TerrainStream>>,
+                  lod: Option<Res<lod_manager::LodWorldManager>>,
+                  veg: Option<Res<vegetation_manager::VegLodManager>>| {
+                // Convergence gate (mirrors `capture_lod_when_ready`): wait
+                // until terrain streaming, the LOD rings, AND the vegetation
+                // disks are all quiet for 30 straight frames — a fixed timer
+                // used to capture half-streamed scenes (coarse Lod1/2 ground
+                // and mid-pop vegetation) after a teleport. The 40 s ceiling
+                // guarantees the shot always fires.
                 if shot.0 {
                     commands.write_message(AppExit::Success);
+                    return;
                 }
+                if *fired || time.elapsed_secs() < delay + 2.0 {
+                    return;
+                }
+                let quiet = stream.as_ref().is_none_or(|s| s.is_quiet())
+                    && lod.as_ref().is_none_or(|l| l.is_quiet())
+                    && veg.as_ref().is_none_or(|v| v.is_quiet());
+                *stable = if quiet { *stable + 1 } else { 0 };
+                if *stable < 30 && time.elapsed_secs() < delay + 40.0 {
+                    return;
+                }
+                *fired = true;
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(save_to_disk("hud_check.png"))
+                    .observe(|_: On<ScreenshotCaptured>, mut shot: ResMut<ShotState>| {
+                        shot.0 = true;
+                    });
             },
         )
             .chain(),

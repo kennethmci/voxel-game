@@ -1,0 +1,173 @@
+// Micro-voxel vegetation material — wind, translucency, and the same baked-GI
+// + fog language as `voxel_light.wesl` so grass and trees sit in the terrain's
+// light instead of floating on top of it.
+//
+// Vertex attributes (see `vegetation_manager::to_bevy_veg_mesh`):
+//   0 position, 1 normal,
+//   2 light: r = skylight * ao, g = blocklight * ao, b = sway_weight,
+//            a = grass fade flag (1 for grass/flowers, 0 otherwise)
+//   3 tint:  rgb = baked albedo (palette x face shade x canopy x tint jitter),
+//            a   = height above the instance base in world units
+//
+// The vertex shader does two CPU-free animations:
+//   * wind sway: a world-space sinusoid displaces xz by `sway_weight`, so
+//     trunks stay planted while leaf tips and blade tops whip in the gusts;
+//   * grass distance shrink: past 72% of the VegLod0 radius, grass vertices
+//     slide down toward their roots (`tint.a * shrink`) so the VegLod0 ->
+//     VegLod1 boundary (where grass vanishes) never pops.
+//
+// The fragment shader reuses the block material's sun + torch + ambient +
+// linear-fog equation (minus texture arrays — vegetation is flat-tinted micro
+// voxels), samples Bevy's cascaded shadow map at close range, and adds a
+// backlit translucency term so sun through a canopy glows warm.
+
+import bevy_pbr::render::mesh_functions::{get_world_from_local};
+import bevy_pbr::render::mesh_view_bindings as view_bindings;
+import bevy_pbr::render::shadows::fetch_directional_shadow;
+
+@if(DISTANCE_FOG)
+import bevy_pbr::render::pbr_functions::apply_fog;
+
+@if(TONEMAP_IN_SHADER)
+import bevy_core_pipeline::tonemapping::tone_mapping;
+
+struct VegetationMaterial {
+    sun_color: vec4<f32>,
+    torch_color: vec4<f32>,
+    fog_color: vec4<f32>,
+    sun_dir: vec4<f32>,
+    // x = min_ambient, y = fog_start, z = fog_end, w = time (seconds)
+    params0: vec4<f32>,
+    // xy = wind direction (unit XZ), z = wind strength 0..1,
+    // w = grass fade end (world distance; 0 disables the shrink)
+    wind: vec4<f32>,
+};
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VegetationMaterial;
+
+struct Vertex {
+    @builtin(instance_index) instance_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) light: vec4<f32>,
+    @location(3) tint: vec4<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) light: vec4<f32>,
+    @location(1) world_position: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) tint: vec4<f32>,
+};
+
+@vertex
+fn vertex(vertex: Vertex) -> VertexOutput {
+    var out: VertexOutput;
+    let world_from_local = get_world_from_local(vertex.instance_index);
+    var wp = (world_from_local * vec4<f32>(vertex.position, 1.0)).xyz;
+    let cam = view_bindings::view.world_position.xyz;
+    let dist = distance(wp, cam);
+
+    // Grass distance shrink: sink the blade into the turf across the outer
+    // 28% of the VegLod0 disk so the grass cutoff is a slide, never a pop.
+    if (vertex.light.a > 0.5 && material.wind.w > 0.0) {
+        let shrink = smoothstep(material.wind.w * 0.72, material.wind.w, dist);
+        wp.y -= vertex.tint.a * shrink;
+    }
+
+    // Wind sway: a slow world-space wave; amplitude scales with weather wind
+    // and per-vertex sway weight (0 at roots, 1 at tips). (WGSL forbids
+    // swizzle assignment, so x and z are displaced individually.)
+    let phase = dot(wp.xz, vec2<f32>(0.18, 0.13))
+        + material.params0.w * (1.8 + material.wind.z * 2.5);
+    let amp = (0.06 + 0.14 * material.wind.z) * sin(phase);
+    wp.x += material.wind.x * amp * vertex.light.b;
+    wp.z += material.wind.y * amp * vertex.light.b;
+
+    out.clip_position = view_bindings::view.clip_from_world * vec4<f32>(wp, 1.0);
+    out.world_position = wp;
+    out.normal = normalize((world_from_local * vec4<f32>(vertex.normal, 0.0)).xyz);
+    out.light = vertex.light;
+    out.tint = vertex.tint;
+    return out;
+}
+
+struct FragmentInput {
+    @builtin(position) frag_coord: vec4<f32>,
+    @location(0) light: vec4<f32>,
+    @location(1) world_position: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) tint: vec4<f32>,
+};
+
+@fragment
+fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
+    let n = normalize(input.normal);
+    let cam = view_bindings::view.world_position.xyz;
+    let dist = distance(input.world_position, cam);
+    let v = (cam - input.world_position) / max(dist, 1e-4);
+    let l = material.sun_dir.xyz;
+
+    // Baked channels (AO already multiplied in by the chunk mesher).
+    let sky = input.light.r;
+    let sky_gate = smoothstep(0.0, 0.25, sky);
+
+    // Cascaded sun/moon shadow (same machinery as voxel_light.wesl, gated to
+    // sky-exposed fragments; vegetation only exists near the camera so no
+    // cascade-range fade is needed).
+    var shadow = 1.0;
+    let ndotl = max(dot(n, l), 0.0);
+    if (material.sun_dir.w > 0.0 && ndotl > 0.0 && sky_gate > 0.001) {
+        let view_z = dot(vec4<f32>(
+            view_bindings::view.view_from_world[0].z,
+            view_bindings::view.view_from_world[1].z,
+            view_bindings::view.view_from_world[2].z,
+            view_bindings::view.view_from_world[3].z,
+        ), vec4<f32>(input.world_position, 1.0));
+        let s = fetch_directional_shadow(
+            0u,
+            vec4<f32>(input.world_position, 1.0),
+            n,
+            view_z,
+            input.frag_coord.xy,
+        );
+        shadow = mix(1.0, s, material.sun_dir.w);
+    }
+
+    // Direct sun + backlit translucency: light leaking through leaves toward
+    // the camera gets a soft warm glow (the plan's `pow(saturate(dot(-v,l)),4)`).
+    var lit = vec3<f32>(material.params0.x);
+    lit += material.sun_color.rgb * ndotl * shadow * sky_gate;
+    let trans = pow(max(dot(-v, l), 0.0), 4.0) * 0.25 * shadow * sky_gate;
+    lit += material.sun_color.rgb * trans;
+
+    // Hemisphere sky bounce scaled by the baked skylight (canopy interiors
+    // read dark and sheltered), plus warm blocklight like the block shader.
+    let hemi = mix(vec3<f32>(0.16, 0.18, 0.21), material.sun_color.rgb * 0.55, 0.5);
+    let indirect = hemi * sky;
+    let block_term = material.torch_color.rgb * pow(input.light.g, 1.15);
+
+    var color = vec4<f32>(input.tint.rgb * (lit + indirect + block_term), 1.0);
+
+    // Linear distance fog matching the block material's band (pushed in by
+    // `sync_vegetation_material` from the LOD ring fog) so trees dissolve into
+    // the same horizon haze as the terrain behind them.
+    let fog_span = max(material.params0.z - material.params0.y, 0.0001);
+    let fog_t = clamp((dist - material.params0.y) / fog_span, 0.0, 1.0);
+    color = mix(color, material.fog_color, fog_t);
+
+    @if(DISTANCE_FOG)
+    color = apply_fog(
+        view_bindings::fog,
+        color,
+        input.world_position,
+        view_bindings::view.world_position.xyz,
+        input.frag_coord.xy,
+    );
+
+    @if(TONEMAP_IN_SHADER)
+    color = tone_mapping(color, view_bindings::view.color_grading);
+
+    return color;
+}

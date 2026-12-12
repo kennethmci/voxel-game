@@ -11,4 +11,5 @@ pub mod mesher;
 pub mod raycast;
 pub mod terrain;
 pub mod types;
+pub mod vegetation;
 pub mod world;
