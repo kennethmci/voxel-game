@@ -98,6 +98,7 @@ fn setup_scene(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
         bevy::core_pipeline::prepass::DepthPrepass,
+        bevy::pbr::ScreenSpaceTransmission::default(),
         bevy::camera::Hdr,
         bevy::core_pipeline::tonemapping::Tonemapping::AgX,
         bevy::core_pipeline::tonemapping::DebandDither::Enabled,
@@ -237,6 +238,7 @@ fn setup_lod_scene(mut commands: Commands, scene: Res<LodSmokeScene>) {
     commands.spawn((
         Camera3d::default(),
         bevy::core_pipeline::prepass::DepthPrepass,
+        bevy::pbr::ScreenSpaceTransmission::default(),
         bevy::camera::Hdr,
         bevy::core_pipeline::tonemapping::Tonemapping::AgX,
         bevy::core_pipeline::tonemapping::DebandDither::Enabled,

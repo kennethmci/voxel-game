@@ -251,7 +251,7 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     @if(VIEW_TRANSMISSION_TEXTURE && DEPTH_PREPASS)
     {
         if (n0.y > 0.5 && under < 0.5) {
-            let n_ssr = normalize(mix(n0, n_eff, 0.55));
+            let n_ssr = normalize(mix(n0, n_eff, 0.28));
             let r_ssr = reflect(-v, n_ssr);
             let ssr = trace_ssr(input.world_position, r_ssr, v, dist);
             reflection = mix(reflection, ssr.rgb, ssr.a);

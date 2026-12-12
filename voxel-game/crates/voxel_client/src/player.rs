@@ -126,6 +126,10 @@ pub fn spawn(commands: &mut Commands, config: &TerrainConfig) {
         // gives Early-Z rejection for the voxel fragment shader AND supplies
         // exact water-column thickness for Beer-Lambert tint + shoreline foam.
         bevy::core_pipeline::prepass::DepthPrepass,
+        // Populates `view_transmission_texture` with the resolved opaque scene
+        // before the transmissive water pass so `water.wesl` can raymarch real
+        // screen-space reflections (SSR) of mountains, hills, and trees.
+        bevy::pbr::ScreenSpaceTransmission::default(),
         // HDR pipeline: emissive voxels and specular glints exceed 1.0 and
         // bloom in the post chain; AgX gives filmic highlight rolloff.
         bevy::camera::Hdr,
