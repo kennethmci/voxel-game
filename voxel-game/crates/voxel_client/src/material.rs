@@ -114,6 +114,11 @@ pub struct VoxelLightMaterial {
     /// w = direct sun gain (calibration against the baked skylight channel).
     #[uniform(0)]
     pub params1: Vec4,
+    /// x = rain puddle level `0..1` (written by `weather.rs`, shrinks over 20s
+    /// when rain stops), y = ground fog density `0..1`, z = ground fog ceiling
+    /// altitude (world Y), w = volumetric god-ray strength `0..1`.
+    #[uniform(0)]
+    pub params2: Vec4,
     /// 16x16 texture array, layer index == `block_id`.
     #[texture(3, dimension = "2d_array")]
     #[sampler(4)]

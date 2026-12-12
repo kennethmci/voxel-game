@@ -40,6 +40,7 @@ struct VoxelLightMaterial {
     ground_bounce: vec4<f32>,
     params0: vec4<f32>,
     params1: vec4<f32>,
+    params2: vec4<f32>,
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VoxelLightMaterial;
@@ -169,9 +170,32 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     // a strong baked skylight channel are sky-exposed, so they get slick (low
     // roughness) and visibly darker albedo while rain-soaked, dry cave
     // interiors (skylight < 0.6) stay untouched.
-    let wet = material.params0.z * smoothstep(0.6, 0.95, input.light.r) * step(0.5, n0.y);
-    let roughness = clamp(mix(pbr.b, 0.12, wet), 0.05, 1.0);
-    let albedo_rgb = albedo.rgb * mix(1.0, 0.78, wet);
+    let sky_exposed = smoothstep(0.6, 0.95, input.light.r) * step(0.5, n0.y);
+    let wet = material.params0.z * sky_exposed;
+    var roughness = clamp(mix(pbr.b, 0.14, wet), 0.05, 1.0);
+    var albedo_rgb = albedo.rgb * mix(1.0, 0.80, wet);
+
+    // Subtle rain puddles (`params2.x`): form on sky-exposed flat ground during
+    // rain and physically shrink inward over 20s after rain stops by raising
+    // the noise threshold as `puddle_level` decays toward 0.
+    var puddle = 0.0;
+    let puddle_level = material.params2.x;
+    if (puddle_level > 0.005 && sky_exposed > 0.01 && dist < 140.0) {
+        let p_n1 = textureSampleLevel(cloud_noise, cloud_sampler, input.world_position.xz * 0.055, 0.0).r;
+        let p_n2 = textureSampleLevel(cloud_noise, cloud_sampler, input.world_position.xz * 0.14 + vec2<f32>(0.37, 0.71), 0.0).g;
+        let p_val = p_n1 * 0.70 + p_n2 * 0.30;
+        let thresh = mix(0.95, 0.56, puddle_level);
+        let p_dist = 1.0 - smoothstep(85.0, 140.0, dist);
+        puddle = smoothstep(thresh, thresh + 0.08, p_val)
+            * smoothstep(0.0, 0.15, puddle_level)
+            * p_dist
+            * sky_exposed;
+        if (puddle > 0.005) {
+            n = normalize(mix(n, n0, puddle * 0.92));
+            roughness = mix(roughness, 0.03, puddle);
+            albedo_rgb = albedo_rgb * mix(1.0, 0.76, puddle);
+        }
+    }
 
     // Linear distance fog factor computed early so fully fogged horizon
     // fragments can skip cloud shadows and shadow-map lookups.
@@ -262,10 +286,15 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let block_term = material.torch_color.rgb * pow(input.light.g, 1.15) * ao_gain;
     let emissive = albedo_rgb * pbr.a * material.params0.w;
 
-    var color = vec4<f32>(
-        albedo_rgb * (lit + indirect + block_term) + spec_light + emissive,
-        albedo.a,
-    );
+    var surface_rgb = albedo_rgb * (lit + indirect + block_term) + spec_light + emissive;
+    if (puddle > 0.005) {
+        // Subtle glassy sky reflection in standing puddles (Schlick Fresnel).
+        let nv_p = max(dot(n, v), 0.0);
+        let f_puddle = clamp(0.03 + 0.97 * pow(1.0 - nv_p, 5.0), 0.0, 1.0);
+        let puddle_sky = mix(material.fog_color.rgb, material.sky_zenith.rgb * 2.2, 0.40);
+        surface_rgb = mix(surface_rgb, puddle_sky, puddle * f_puddle * 0.62);
+    }
+    var color = vec4<f32>(surface_rgb, albedo.a);
 
     // Material-owned linear distance fog blended with a height-exponential
     // mist: valleys hold atmospheric haze while mountain peaks stay crisp.

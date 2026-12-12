@@ -184,6 +184,9 @@ pub struct WeatherState {
     /// 0..1 surface wetness: rises at `+0.08/s * rain_intensity`, decays at
     /// `-0.025/s` when dry (so ground stays damp long after the rain stops).
     pub wetness: f32,
+    /// 0..1 rain puddle fill: builds while raining and shrinks linearly to 0
+    /// over 20 seconds once rain stops.
+    pub puddle_level: f32,
     /// Unit XZ wind direction (slowly drifting).
     pub wind_dir: Vec2,
     /// Decaying lightning spike 0..1 (multi-flicker envelope, see `advance`).
@@ -220,6 +223,7 @@ impl Default for WeatherState {
             sun_dimming: p.sun_dimming,
             wind_strength: p.wind_strength,
             wetness: 0.0,
+            puddle_level: 0.0,
             wind_dir: Vec2::new(1.0, 0.35).normalize(),
             lightning_flash: 0.0,
             from: p,
@@ -261,6 +265,12 @@ impl WeatherState {
         self.to = p;
         self.t = 1.0;
         self.apply_profile(&p);
+        // Keep puddle_level in sync for instant snaps (e.g. CLI --weather rain),
+        // while leaving smooth Clear transitions to shrink over 20 seconds.
+        if p.rain_intensity > 0.0 {
+            self.wetness = self.wetness.max(p.rain_intensity);
+            self.puddle_level = self.puddle_level.max(p.rain_intensity);
+        }
         self.next_strike = f32::INFINITY;
     }
 
@@ -333,6 +343,15 @@ pub fn advance(state: &mut WeatherState, dt: f32) {
         state.wetness = (state.wetness + 0.08 * state.rain_intensity * dt).min(1.0);
     } else {
         state.wetness = (state.wetness - 0.025 * dt).max(0.0);
+    }
+
+    // -- rain puddles: form during rain, shrink to 0 over 20 seconds once dry --
+    const PUDDLE_SHRINK_SECS: f32 = 20.0;
+    if state.rain_intensity > 0.05 {
+        state.puddle_level =
+            (state.puddle_level + 0.08 * state.rain_intensity * dt).min(1.0);
+    } else {
+        state.puddle_level = (state.puddle_level - dt / PUDDLE_SHRINK_SECS).max(0.0);
     }
 
     // -- wind: direction wanders slowly, strength follows the profile --
@@ -1030,6 +1049,9 @@ fn sync_wetness(
         if mat.params0.z != weather.wetness {
             mat.params0.z = weather.wetness;
         }
+        if mat.params2.x != weather.puddle_level {
+            mat.params2.x = weather.puddle_level;
+        }
     }
 }
 
@@ -1178,6 +1200,25 @@ mod tests {
         assert!(dried > 0.0, "dry air damps: {dried}");
         // 5 s of rain adds more than 5 s of drying removes.
         assert!(wet_after_rain > dried);
+    }
+
+    #[test]
+    fn puddles_form_in_rain_and_shrink_over_20_seconds() {
+        let mut w = WeatherState::default();
+        w.snap_to(WeatherKind::Storm);
+        step(&mut w, 2.0, 1.0 / 60.0);
+        assert!((w.puddle_level - 1.0).abs() < 1e-4, "storm fills puddles: {}", w.puddle_level);
+        w.snap_to(WeatherKind::Clear);
+        // After 10 seconds dry, puddles are ~half shrunk.
+        step(&mut w, 10.0, 1.0 / 60.0);
+        assert!(
+            (w.puddle_level - 0.5).abs() < 0.03,
+            "after 10s dry puddles should be ~0.5, got {}",
+            w.puddle_level
+        );
+        // After another 10.5 seconds (total >20s), puddles are completely gone.
+        step(&mut w, 10.5, 1.0 / 60.0);
+        assert_eq!(w.puddle_level, 0.0, "puddles must shrink to 0 over 20s");
     }
 
     #[test]

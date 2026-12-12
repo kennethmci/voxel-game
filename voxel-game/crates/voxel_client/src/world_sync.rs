@@ -233,6 +233,7 @@ pub(crate) fn setup_block_assets(
             1.0,
             LightingConfig::SUN_DIRECT_GAIN,
         ),
+        params2: Vec4::ZERO,
         block_atlas: atlas,
         cloud_noise: cloud_noise.clone(),
         block_pbr_atlas: pbr_atlas,
