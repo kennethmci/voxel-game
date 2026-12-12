@@ -1,10 +1,12 @@
 // Volumetric-lite cloud slab: the carrier quad is a horizontal plane at
 // mid-slab height; each fragment intersects the camera ray with the slab
-// [base_y, top_y] and marches 8 steps through the shared tileable cloud noise,
-// with 2-step self-shadowing toward the sun, Henyey-Greenstein forward
-// scattering (silver lining), and Beer-Lambert transmittance. Distant clouds
-// tint toward `fog_color` and dissolve before the quad edge, so the horizon
-// seam is impossible. `params.y = 1` switches to a single-sample flat slice.
+// [base_y, top_y] and marches `quality.x` steps through the shared tileable
+// cloud noise, with `quality.y`-step self-shadowing toward the sun,
+// Henyey-Greenstein forward scattering (silver lining), and Beer-Lambert
+// transmittance. Step counts are uniform-driven (`CloudQuality` presets).
+// Distant clouds tint toward `fog_color` and dissolve before the quad edge, so
+// the horizon seam is impossible. `params.y = 1` switches to a single-sample
+// flat slice.
 //
 // NOTE: `cloud_density` constants must stay in sync with the cloud-shadow
 // sampler in voxel_light.wesl so terrain shadows match the clouds above.
@@ -24,6 +26,7 @@ struct CloudMaterial {
     wind: vec4<f32>,      // xy wind offset, z coverage, w ambient amount
     slab: vec4<f32>,      // x base y, y top y, z fog start, w fog end
     params: vec4<f32>,    // x elapsed, y mode (0 march, 1 flat), z fade distance
+    quality: vec4<f32>,   // x march steps, y self-shadow steps, z shadow reach
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: CloudMaterial;
@@ -113,7 +116,11 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let hg_norm = 7.66; // HG(g, cos=1) for normalization
 
     let flat = material.params.y > 0.5;
-    let steps: i32 = select(10, 1, flat);
+    // Step counts come from `CloudQuality` (uniform), so a settings screen can
+    // trade samples-per-pixel for quality at runtime.
+    let steps: i32 = select(i32(max(material.quality.x, 2.0)), 1, flat);
+    let shadow_steps: i32 = i32(material.quality.y);
+    let shadow_reach: f32 = material.quality.z;
     let span = t1 - t0;
     let step_len = span / f32(steps);
     let slab_h = max(material.slab.y - material.slab.x, 0.001);
@@ -141,11 +148,11 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
         if (d <= 0.002) {
             continue;
         }
-        // Self-shadow: march 2 steps toward the sun (Beer).
+        // Self-shadow: march toward the sun (Beer), sample count from quality.
         var shadow_len = 0.0;
         if (sun_amt > 0.01) {
-            for (var j: i32 = 1; j <= 2; j = j + 1) {
-                shadow_len = shadow_len + slab_density(p + material.sun_dir.xyz * (f32(j) * step_len * 2.0));
+            for (var j: i32 = 1; j <= shadow_steps; j = j + 1) {
+                shadow_len = shadow_len + slab_density(p + material.sun_dir.xyz * (f32(j) * step_len * shadow_reach));
             }
         }
         let light_t = exp(-shadow_len * step_len * 0.11);

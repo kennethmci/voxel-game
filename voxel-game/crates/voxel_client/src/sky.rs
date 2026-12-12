@@ -9,12 +9,12 @@
 //!   it always draws strictly behind world geometry without clipping.
 //! * **Cloud slab** (`assets/shaders/clouds.wesl`): a huge horizontal quad at
 //!   [`CloudConfig::quad_y`] (camera-XZ-snapped to a 16-unit grid to avoid
-//!   shimmer) whose fragments raymarch a 6–8-step volumetric-lite slab
-//!   `[base_y, top_y]` through the shared tileable cloud noise texture, with
-//!   cheap self-shadowing + Henyey-Greenstein forward scattering. The slab
-//!   sits above the tallest terrain (`max_height = 220`) and above the LOD
-//!   smoke camera, and fades into the material fog band so it dissolves
-//!   seamlessly at the horizon.
+//!   shimmer) whose fragments raymarch a uniform-driven (see [`CloudQuality`])
+//!   volumetric-lite slab `[base_y, top_y]` through the shared tileable cloud
+//!   noise texture, with cheap self-shadowing + Henyey-Greenstein forward
+//!   scattering. The slab sits above the tallest terrain (`max_height = 220`)
+//!   and above the LOD smoke camera, and fades into the material fog band so
+//!   it dissolves seamlessly at the horizon.
 //!
 //! This module also owns `ClearColor` (kept equal to the horizon color) and
 //! pushes the cloud-shadow projection uniforms into `VoxelLightMaterial`.
@@ -38,6 +38,9 @@ pub const SKY_RADIUS: f32 = 3000.0;
 #[derive(Resource, Clone, Debug)]
 pub struct CloudConfig {
     pub mode: CloudMode,
+    /// Raymarch quality (the settings-screen seam: write these fields or swap
+    /// a preset in, and the shader follows via uniforms — no recompile).
+    pub quality: CloudQuality,
     /// Slab bottom / top altitude (world Y). Above `max_height = 220` AND
     /// above the elevated LOD-smoke camera (y = 260) so that gate never
     /// renders from inside the clouds.
@@ -57,12 +60,68 @@ impl Default for CloudConfig {
     fn default() -> Self {
         Self {
             mode: CloudMode::VolumetricLite,
+            quality: CloudQuality::Medium,
             base_y: 300.0,
             top_y: 340.0,
             quad_y: 320.0,
             extent: 4800.0,
             wind_dir: Vec2::new(1.0, 0.35).normalize(),
             shadow_strength: 0.55,
+        }
+    }
+}
+
+/// Cloud raymarch quality presets. Each march step costs 4 noise samples and
+/// each self-shadow step 4 more, so the presets trade samples-per-pixel
+/// against softness: HIGH is the original 10-step look (up to ~120 samples),
+/// MEDIUM (default) halves the cost, LOW drops self-shadowing entirely for
+/// weak GPUs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudQuality {
+    /// 4 march steps, no self-shadow.
+    Low,
+    /// 6 march steps, 1-step self-shadow.
+    Medium,
+    /// 10 march steps, 2-step self-shadow (original look).
+    High,
+}
+
+impl CloudQuality {
+    /// Pack into the `quality` uniform vec4 (x march, y shadow steps, z reach).
+    fn uniform(self) -> Vec4 {
+        Vec4::new(self.march_steps() as f32, self.shadow_steps() as f32, self.shadow_reach(), 0.0)
+    }
+
+    /// March samples along the view ray through the slab.
+    pub fn march_steps(self) -> u32 {
+        match self {
+            Self::Low => 4,
+            Self::Medium => 6,
+            Self::High => 10,
+        }
+    }
+
+    /// Density samples toward the sun per lit step (0 = no self-shadow).
+    pub fn shadow_steps(self) -> u32 {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 1,
+            Self::High => 2,
+        }
+    }
+
+    /// Self-shadow sample spacing, in march-step lengths.
+    pub fn shadow_reach(self) -> f32 {
+        2.0
+    }
+
+    /// Parse the `--cloud-quality low|medium|high` CLI value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
         }
     }
 }
@@ -129,6 +188,10 @@ pub struct CloudMaterial {
     /// x = elapsed seconds, y = mode (0 raymarch, 1 flat), z = horizon fade distance.
     #[uniform(0)]
     pub params: Vec4,
+    /// x = march steps, y = self-shadow steps, z = shadow reach (step lengths).
+    /// Mirrors [`CloudQuality`]; the settings screen writes that, this ships it.
+    #[uniform(0)]
+    pub quality: Vec4,
     /// Shared tileable cloud noise (same texture the block material samples
     /// for cloud shadows on the terrain).
     #[texture(1)]
@@ -251,6 +314,7 @@ fn spawn_sky(
         wind: Vec4::ZERO,
         slab: Vec4::new(config.base_y, config.top_y, 1e9, 1e9 + 1.0),
         params: Vec4::ZERO,
+        quality: config.quality.uniform(),
         noise: assets.cloud_noise.clone(),
     });
     commands.spawn((
@@ -360,6 +424,7 @@ fn sync_cloud_uniforms(
                 fog_end / density,
             ),
             params: Vec4::new(elapsed, mode, fog_end / density * 2.2, 0.0),
+            quality: config.quality.uniform(),
             noise: mat.noise.clone(),
         };
         if *mat != want {

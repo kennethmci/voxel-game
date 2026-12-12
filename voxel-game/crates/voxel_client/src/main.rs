@@ -25,6 +25,8 @@ fn main() {
     // Interactive time controls for instant dawn/noon/sunset/midnight testing.
     let cli_time = arg_val(&args, "--time").and_then(|s| s.parse::<f32>().ok());
     let cli_day_length = arg_val(&args, "--day-length").and_then(|s| s.parse::<f32>().ok());
+    let cli_cloud_quality =
+        arg_val(&args, "--cloud-quality").and_then(sky::CloudQuality::parse);
 
     let mut app = App::new();
     app.add_plugins(
@@ -53,7 +55,7 @@ fn main() {
     } else if smoke_lod {
         smoke_test::build_lod(&mut app, seed);
     } else {
-        build_interactive(&mut app, seed, cli_time, cli_day_length);
+        build_interactive(&mut app, seed, cli_time, cli_day_length, cli_cloud_quality);
     }
     app.run();
 }
@@ -74,6 +76,7 @@ fn build_interactive(
     seed: u32,
     cli_time: Option<f32>,
     cli_day_length: Option<f32>,
+    cli_cloud_quality: Option<sky::CloudQuality>,
 ) {
     let config = TerrainConfig { seed, ..default() };
     let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
@@ -88,6 +91,10 @@ fn build_interactive(
         lod_manager::build(app, lod, generator);
     }
     sky::build(app);
+    // `--cloud-quality low|medium|high` — the settings-screen seam, CLI form.
+    if let Some(q) = cli_cloud_quality {
+        app.world_mut().resource_mut::<sky::CloudConfig>().quality = q;
+    }
     atmosphere::add_time_controls(app);
     player::build(app);
     add_shot_hook(app);

@@ -176,14 +176,20 @@ rotation (see above).
   never shimmers under sub-cell motion) with the slab at `[300, 340]` — kept
   above the LOD smoke camera at y = 260 so the gate always views clouds from
   below. Each fragment intersects the camera
-  ray with the slab and marches 10 steps through the shared `cloud_noise`
-  texture (same density constants as the block material's shadow sampler),
-  with 2-step self-shadowing toward the sun, Henyey-Greenstein forward
-  scattering (silver lining), and Beer-Lambert transmittance. A per-pixel
-  hash jitter of the march offset breaks the regular sample grid that
-  otherwise prints comb rows at grazing angles. Distant clouds tint toward
-  `fog_color` over `[fog_start, fog_end]` and their alpha dissolves to 0
-  before the quad edge, so no horizon seam is possible. `params.y = 1`
+  ray with the slab and marches `CloudQuality::march_steps` steps through the
+  shared `cloud_noise` texture (same density constants as the block
+  material's shadow sampler), with `shadow_steps`-step self-shadowing toward
+  the sun, Henyey-Greenstein forward scattering (silver lining), and
+  Beer-Lambert transmittance. Step counts are **uniform-driven** via
+  `CloudConfig::quality` (`CloudQuality::{Low, Medium, High}` = 4/0, 6/1,
+  10/2 march/shadow steps; Medium is the default — High is the original look,
+  ~2× the samples-per-pixel). This is the settings-screen seam: a graphics
+  menu writes `CloudConfig::quality` (or the `--cloud-quality
+  low|medium|high` CLI does) and the shader follows with no recompile. A
+  per-pixel hash jitter of the march offset breaks the regular sample grid
+  that otherwise prints comb rows at grazing angles. Distant clouds tint
+  toward `fog_color` over `[fog_start, fog_end]` and their alpha dissolves to
+  0 before the quad edge, so no horizon seam is possible. `params.y = 1`
   switches to a single-sample flat slice (`CloudMode::Flat`) for weak GPUs.
 - **Cloud shadows**: `sync_cloud_uniforms` writes `cloud_sun` / `cloud_wind`
   into the block material (bindings above); `voxel_light.wesl` projects the

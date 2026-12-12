@@ -61,6 +61,7 @@ and rebuild with the env var.
 cargo run -p voxel_client -- --smoke-test           # screenshot gate, exit 0
 cargo run -p voxel_client -- --smoke-test-lod       # LOD ring gate, exit 0 (accepts --seed N)
 cargo run -p voxel_client -- --seed 1234            # interactive, seeded terrain
+cargo run -p voxel_client -- --cloud-quality low    # cloud raymarch preset (low|medium|high)
 ```
 
 ## Verification commands (in order)
