@@ -242,7 +242,8 @@ Precipitation is 100% GPU-driven — two draw calls, zero per-particle CPU:
   what make splashes read at ground level.
 
 Quality: `WeatherQuality::{Low, Medium, High}` presets on `WeatherConfig`
-(streaks 2500/6000/8000, splashes 1000/2500/5000) — switching swaps the two
+(streaks 2500/6000/8000, splashes 700/1750/3500 with per-cycle rate/size/position
+jitter and intermittent duty cycle) — switching swaps the two
 static meshes once at runtime, no recompile; `--weather-quality
 low|medium|high` on the CLI. `--weather clear|overcast|rain|storm` pins a
 regime instantly (`snap_to`, auto-cycle off) for testing and `VOXEL_SHOT`

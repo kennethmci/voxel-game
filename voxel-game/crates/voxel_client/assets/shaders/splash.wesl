@@ -58,9 +58,29 @@ fn vertex(v: Vertex) -> VertexOutput {
     // sprinkles fewer rings.
     var scale = select(0.0, 1.0, intensity > 0.0 && h <= intensity);
 
+    // Per-splash speed jitter and intermittent duty cycle: each splash runs at
+    // its own cadence, pauses between hits, and respawns at a fresh random XZ
+    // spot on every cycle so splashes never feel stamped or rhythmic.
+    let h_rate = hash13(v.seed * 2.31 + vec3<f32>(0.17, 0.43, 0.71));
+    let rate = material.params.z * mix(0.65, 1.35, h_rate);
+    let raw = t * rate + h * 17.0;
+    let cycle = floor(raw);
+    let u = fract(raw);
+    let cseed = v.seed + vec3<f32>(cycle * 0.137, cycle * 0.293, cycle * 0.419);
+    let h_pos_x = hash13(cseed * 1.7 + vec3<f32>(0.31, 0.11, 0.59));
+    let h_pos_z = hash13(cseed * 2.9 + vec3<f32>(0.73, 0.23, 0.13));
+    let h_var = hash13(cseed * 3.7 + vec3<f32>(0.19, 0.67, 0.83));
+    let h_alpha = hash13(cseed * 4.3 + vec3<f32>(0.53, 0.41, 0.29));
+
+    let duty = mix(0.55, 0.85, h_var);
+    if (u >= duty) {
+        scale = 0.0;
+    }
+    let phase = min(u / duty, 1.0);
+
     // Wrap the pool around the camera inside the cell-snapped box.
     let box_size = material.params.x * 2.0;
-    let p = fract(v.seed.xy + vec2<f32>(h, hash13(v.seed * 1.7))) * box_size + material.box_min.xy;
+    let p = vec2<f32>(h_pos_x, h_pos_z) * box_size + material.box_min.xy;
 
     // Snap to the exposed surface from the shared roof-height map (which
     // includes both opaque tops and fluid meniscuses).
@@ -71,9 +91,9 @@ fn vertex(v: Vertex) -> VertexOutput {
         scale = 0.0;
     }
 
-    // Staggered phase: rings expand, crowns pop up and fall back.
-    let phase = fract(t * material.params.z + h);
-    let crown = select(0.0, 1.0, fract(h * 7.31) < 0.5);
+    // Staggered phase: rings expand, crowns pop up and fall back, each with
+    // per-hit size, height, and brightness variation.
+    let crown = select(0.0, 1.0, fract(h_var * 7.31) < 0.5);
     out.kind = crown;
 
     var world: vec3<f32>;
@@ -84,12 +104,12 @@ fn vertex(v: Vertex) -> VertexOutput {
         let vm = view_bindings::view.view_from_world;
         let right = vec3<f32>(vm[0][0], vm[1][0], vm[2][0]);
         let up = vec3<f32>(vm[0][1], vm[1][1], vm[2][1]);
-        let rise = sin(phase * 3.14159265) * 0.35;
-        let csz = mix(0.16, 0.05, phase) * scale;
+        let rise = sin(phase * 3.14159265) * mix(0.18, 0.42, h_alpha);
+        let csz = mix(0.15, 0.04, phase) * mix(0.65, 1.25, h_var) * scale;
         world = vec3<f32>(p.x, surf + 0.04 + rise, p.y)
             + right * (v.corner.x * csz) + up * (v.corner.y * csz);
     } else {
-        let size = mix(0.15, 0.9, phase) * scale;
+        let size = mix(0.12, 0.90, phase) * mix(0.55, 1.15, h_var) * scale;
         world = vec3<f32>(p.x, surf + 0.05, p.y)
             + vec3<f32>(v.corner.x * size, 0.0, v.corner.y * size);
     }
@@ -102,7 +122,7 @@ fn vertex(v: Vertex) -> VertexOutput {
         material.params.x,
         length(p - material.cam_wind.xz),
     );
-    let fade = near_fade * far_fade * 0.5;
+    let fade = near_fade * far_fade * 0.5 * mix(0.65, 1.15, h_alpha);
     out.ring = vec2<f32>(phase, (1.0 - phase) * fade * scale);
     return out;
 }

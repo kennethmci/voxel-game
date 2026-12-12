@@ -495,11 +495,11 @@ fn window_chunks_dirty(world: &VoxelWorld, origin: IVec2, size: i32) -> bool {
 /// no recompile); Medium reproduces the shipped look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WeatherQuality {
-    /// 2,500 streaks, 1,000 splashes.
+    /// 2,500 streaks, 700 splashes.
     Low,
-    /// 6,000 streaks, 2,500 splashes (shipped default).
+    /// 6,000 streaks, 1,750 splashes (shipped default).
     Medium,
-    /// 8,000 streaks, 5,000 splashes.
+    /// 8,000 streaks, 3,500 splashes.
     High,
 }
 
@@ -516,9 +516,9 @@ impl WeatherQuality {
     /// Ground splash quads around the camera.
     pub fn splashes(self) -> usize {
         match self {
-            Self::Low => 1_000,
-            Self::Medium => 2_500,
-            Self::High => 5_000,
+            Self::Low => 700,
+            Self::Medium => 1_750,
+            Self::High => 3_500,
         }
     }
 
