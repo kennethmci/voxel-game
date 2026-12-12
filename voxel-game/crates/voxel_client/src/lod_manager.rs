@@ -508,16 +508,12 @@ fn queue_coarse_build(
                 &grid,
                 &LodMeshOptions { scale: level.step() as f32, skirts },
             );
+            let opaque = (!meshes.opaque.vertices.is_empty())
+                .then(|| crate::world_sync::to_bevy_mesh(&meshes.opaque));
             let water = (!meshes.water.vertices.is_empty())
                 .then(|| crate::world_sync::to_bevy_mesh(&meshes.water));
             inflight.fetch_sub(1, Ordering::Relaxed);
-            let _ = tx.send((
-                coord,
-                sig,
-                Some(chunk),
-                Some(crate::world_sync::to_bevy_mesh(&meshes.opaque)),
-                water,
-            ));
+            let _ = tx.send((coord, sig, Some(chunk), opaque, water));
         })
         .detach();
 }
@@ -556,21 +552,25 @@ fn receive_lod_meshes(
             Some(LodLevel::Lod0) if chunk_entities.map.contains_key(&coord) => continue,
             _ => {}
         }
-        let (Some(chunk), Some(mesh)) = (chunk, mesh) else {
+        let Some(chunk) = chunk else {
             // Sky stack: remember it so the planner stops re-queueing it.
             mgr.air.insert(coord);
             continue;
         };
         mgr.air.remove(&coord);
-        let handle = meshes.add(mesh);
         mgr.cache.insert(coord, chunk);
-        // Perf: distant coarse rings (Lod2/Lod3) never bloat the shadow map —
+        let handle = mesh.map(|m| meshes.add(m));
+        // Perf: distant coarse rings (Lod3) never bloat the shadow map —
         // they still receive shadows and aerial perspective as receivers.
         let shadow_caster = (sig.level as u8) <= crate::lighting::SHADOW_CASTER_MAX_LOD;
         let parent = match mgr.entities.get(&coord).copied() {
             Some(entity) => {
                 let mut entity = commands.entity(entity);
-                entity.insert(Mesh3d(handle));
+                if let Some(h) = handle {
+                    entity.insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
+                } else {
+                    entity.remove::<(Mesh3d, MeshMaterial3d<crate::material::VoxelLightMaterial>)>();
+                }
                 if shadow_caster {
                     entity.remove::<bevy::light::NotShadowCaster>();
                 } else {
@@ -581,10 +581,12 @@ fn receive_lod_meshes(
             None => {
                 let origin = (coord * CHUNK_SIZE as i32).as_vec3();
                 let mut spawn = commands.spawn((
-                    Mesh3d(handle),
-                    MeshMaterial3d(assets.material.clone()),
                     Transform::from_translation(origin),
+                    Visibility::default(),
                 ));
+                if let Some(h) = handle {
+                    spawn.insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
+                }
                 if !shadow_caster {
                     spawn.insert(bevy::light::NotShadowCaster);
                 }

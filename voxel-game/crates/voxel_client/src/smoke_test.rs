@@ -97,6 +97,7 @@ fn build_diorama() -> VoxelWorld {
 fn setup_scene(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
+        bevy::core_pipeline::prepass::DepthPrepass,
         bevy::camera::Hdr,
         bevy::core_pipeline::tonemapping::Tonemapping::AgX,
         bevy::core_pipeline::tonemapping::DebandDither::Enabled,
@@ -222,6 +223,7 @@ fn setup_lod_scene(mut commands: Commands, scene: Res<LodSmokeScene>) {
     let cam_y = scene.generator.config.max_height as f32 + 40.0;
     commands.spawn((
         Camera3d::default(),
+        bevy::core_pipeline::prepass::DepthPrepass,
         bevy::camera::Hdr,
         bevy::core_pipeline::tonemapping::Tonemapping::AgX,
         bevy::core_pipeline::tonemapping::DebandDither::Enabled,

@@ -174,28 +174,28 @@ struct Keyframe {
 const KEYFRAMES: [Keyframe; 8] = [
     Keyframe {
         time: 0.00,
-        zenith: [0.008, 0.012, 0.035],
-        horizon: [0.020, 0.032, 0.070],
-        fog: [0.022, 0.034, 0.072],
+        zenith: [0.002, 0.004, 0.012],
+        horizon: [0.005, 0.009, 0.022],
+        fog: [0.005, 0.009, 0.022],
         sun_disc: [0.55, 0.60, 0.80],
-        sun_light: [0.018, 0.024, 0.045],
-        torch: [1.10, 0.682, 0.308],
-        cloud_lit: [0.06, 0.08, 0.14],
-        cloud_shadow: [0.02, 0.03, 0.06],
-        min_ambient: 0.060,
+        sun_light: [0.010, 0.015, 0.030],
+        torch: [1.35, 0.80, 0.34],
+        cloud_lit: [0.018, 0.024, 0.048],
+        cloud_shadow: [0.006, 0.009, 0.020],
+        min_ambient: 0.005,
         star: 1.0,
     },
     Keyframe {
         time: 0.21,
-        zenith: [0.030, 0.050, 0.120],
-        horizon: [0.120, 0.090, 0.150],
-        fog: [0.090, 0.085, 0.150],
+        zenith: [0.014, 0.024, 0.060],
+        horizon: [0.060, 0.048, 0.085],
+        fog: [0.048, 0.045, 0.085],
         sun_disc: [0.90, 0.45, 0.30],
-        sun_light: [0.050, 0.050, 0.090],
-        torch: [1.05, 0.660, 0.300],
-        cloud_lit: [0.12, 0.11, 0.18],
-        cloud_shadow: [0.04, 0.05, 0.09],
-        min_ambient: 0.075,
+        sun_light: [0.032, 0.032, 0.058],
+        torch: [1.20, 0.72, 0.31],
+        cloud_lit: [0.07, 0.06, 0.11],
+        cloud_shadow: [0.02, 0.025, 0.05],
+        min_ambient: 0.012,
         star: 0.70,
     },
     Keyframe {
@@ -208,7 +208,7 @@ const KEYFRAMES: [Keyframe; 8] = [
         torch: [0.95, 0.600, 0.280],
         cloud_lit: [1.00, 0.62, 0.38],
         cloud_shadow: [0.28, 0.20, 0.22],
-        min_ambient: 0.100,
+        min_ambient: 0.035,
         star: 0.0,
     },
     Keyframe {
@@ -221,11 +221,12 @@ const KEYFRAMES: [Keyframe; 8] = [
         torch: [0.80, 0.520, 0.240],
         cloud_lit: [0.95, 0.92, 0.88],
         cloud_shadow: [0.42, 0.45, 0.55],
-        min_ambient: 0.115,
+        min_ambient: 0.045,
         star: 0.0,
     },
     Keyframe {
-        // Noon reproduces the legacy calibrated noon exactly.
+        // Noon: crisp daylight calibrated with `SUN_DIRECT_GAIN` + `HEMI_GAIN`
+        // so sunlit top faces land around ~0.75-0.85 linear without clipping.
         time: 0.50,
         zenith: [0.120, 0.320, 0.620],
         horizon: [0.2738, 0.5870, 0.8900],
@@ -235,7 +236,7 @@ const KEYFRAMES: [Keyframe; 8] = [
         torch: [0.65, 0.403, 0.182],
         cloud_lit: [1.00, 0.99, 0.97],
         cloud_shadow: [0.45, 0.50, 0.60],
-        min_ambient: 0.130,
+        min_ambient: 0.050,
         star: 0.0,
     },
     Keyframe {
@@ -248,7 +249,7 @@ const KEYFRAMES: [Keyframe; 8] = [
         torch: [0.75, 0.460, 0.200],
         cloud_lit: [1.00, 0.75, 0.48],
         cloud_shadow: [0.35, 0.30, 0.35],
-        min_ambient: 0.120,
+        min_ambient: 0.045,
         star: 0.0,
     },
     Keyframe {
@@ -261,20 +262,20 @@ const KEYFRAMES: [Keyframe; 8] = [
         torch: [0.95, 0.600, 0.280],
         cloud_lit: [1.05, 0.58, 0.32],
         cloud_shadow: [0.26, 0.18, 0.20],
-        min_ambient: 0.100,
+        min_ambient: 0.035,
         star: 0.05,
     },
     Keyframe {
         time: 0.81,
-        zenith: [0.050, 0.070, 0.160],
-        horizon: [0.220, 0.120, 0.160],
-        fog: [0.160, 0.110, 0.160],
+        zenith: [0.022, 0.032, 0.075],
+        horizon: [0.100, 0.060, 0.085],
+        fog: [0.075, 0.055, 0.085],
         sun_disc: [0.60, 0.40, 0.40],
-        sun_light: [0.070, 0.060, 0.100],
-        torch: [1.05, 0.650, 0.300],
-        cloud_lit: [0.22, 0.15, 0.18],
-        cloud_shadow: [0.06, 0.06, 0.10],
-        min_ambient: 0.080,
+        sun_light: [0.042, 0.036, 0.062],
+        torch: [1.20, 0.72, 0.31],
+        cloud_lit: [0.10, 0.07, 0.10],
+        cloud_shadow: [0.025, 0.028, 0.050],
+        min_ambient: 0.014,
         star: 0.60,
     },
 ];
@@ -437,11 +438,11 @@ pub fn evaluate(
     let dark = 1.0 - weather.cloud_darkness.clamp(0.0, 1.0);
     let lin = |c: [f32; 3], scale: f32| LinearRgba::new(c[0] * scale, c[1] * scale, c[2] * scale, 1.0);
 
-    let ambient_scale = 0.55 + 0.45 * sun_elevation.clamp(0.0, 1.0);
+    let ambient_scale = 0.25 + 0.75 * sun_elevation.clamp(0.0, 1.0);
     let mut sky_ambient = [0.0f32; 3];
     for i in 0..3 {
         sky_ambient[i] = (k.horizon[i] * 0.6 + k.zenith[i] * 0.4) * ambient_scale
-            + k.star * 0.010;
+            + k.star * 0.003;
     }
 
     AtmosphereState {
@@ -544,47 +545,56 @@ pub(crate) fn evaluate_atmosphere(
 /// Writes the atmosphere's colors into the shared block material. `lod_manager`
 /// owns the fog *distances*; this owns `fog_color` (single-source-of-truth rule)
 /// plus the sun/moon direction and the hemisphere bounce colors.
-fn sync_voxel_material(
+pub(crate) fn sync_voxel_material(
     state: Res<AtmosphereState>,
     lighting: Res<crate::lighting::LightingConfig>,
     assets: Option<Res<world_sync::BlockAssets>>,
     mut materials: ResMut<Assets<crate::material::VoxelLightMaterial>>,
 ) {
     let Some(assets) = assets else { return };
-    let Some(mut mat) = materials.get_mut(&assets.material) else { return };
     // The block material's direct term must follow the same body the
     // `DirectionalLight` (and therefore its shadow map) tracks.
     let day_w = smoothstep(-0.05, 0.10, state.sun_elevation);
     let track = if day_w >= 0.5 { state.sun_dir } else { state.moon_dir };
+    // Fade shadow strength to 0 when the tracked body grazes the horizon so
+    // infinite-length shadows never stretch or snap-flip at sunrise/sunset.
+    let horizon_fade = smoothstep(0.03, 0.14, track.y);
+    let shadow_strength = lighting.quality.shadow_strength() * horizon_fade;
     let hemi = crate::lighting::LightingConfig::HEMI_GAIN;
     let zen = state.sky_ambient_color;
     let day = state.sun_elevation.clamp(0.0, 1.0);
-    let gb = 0.35 + 0.65 * day;
-    let star = state.star_visibility * 0.005;
-    let want_sun_dir = Vec4::new(track.x, track.y, track.z, lighting.quality.shadow_strength());
+    let gb = 0.02 + 0.98 * day;
+    let star = state.star_visibility * 0.002;
+    let want_sun_dir = Vec4::new(track.x, track.y, track.z, shadow_strength);
     let want_zenith = Vec4::new(zen.red * hemi, zen.green * hemi, zen.blue * hemi, 1.0);
     // Warm earth bounce under the horizon plane; faint starlight at night.
+    // `w` carries the active cascade max distance so the shader can softly fade
+    // shadows at the boundary and skip shadow-map taps beyond it.
     let want_bounce = Vec4::new(
-        0.06 * gb + star,
-        0.05 * gb + star,
-        0.035 * gb + star,
-        1.0,
+        0.045 * gb + star,
+        0.038 * gb + star,
+        0.026 * gb + star,
+        lighting.quality.shadow_max_distance(),
     );
-    if mat.sun_color != state.sun_light_color
-        || mat.torch_color != state.torch_light_color
-        || mat.min_ambient != state.min_ambient
-        || mat.fog_color != state.fog_color
-        || mat.sun_dir != want_sun_dir
-        || mat.sky_zenith != want_zenith
-        || mat.ground_bounce != want_bounce
-    {
-        mat.sun_color = state.sun_light_color;
-        mat.torch_color = state.torch_light_color;
-        mat.min_ambient = state.min_ambient;
-        mat.fog_color = state.fog_color;
-        mat.sun_dir = want_sun_dir;
-        mat.sky_zenith = want_zenith;
-        mat.ground_bounce = want_bounce;
+    let needs_write = materials.get(&assets.material).is_some_and(|mat| {
+        mat.sun_color != state.sun_light_color
+            || mat.torch_color != state.torch_light_color
+            || mat.min_ambient != state.min_ambient
+            || mat.fog_color != state.fog_color
+            || mat.sun_dir != want_sun_dir
+            || mat.sky_zenith != want_zenith
+            || mat.ground_bounce != want_bounce
+    });
+    if needs_write {
+        if let Some(mut mat) = materials.get_mut(&assets.material) {
+            mat.sun_color = state.sun_light_color;
+            mat.torch_color = state.torch_light_color;
+            mat.min_ambient = state.min_ambient;
+            mat.fog_color = state.fog_color;
+            mat.sun_dir = want_sun_dir;
+            mat.sky_zenith = want_zenith;
+            mat.ground_bounce = want_bounce;
+        }
     }
 }
 
@@ -712,14 +722,21 @@ mod tests {
     #[test]
     fn noon_keyframe_reproduces_the_legacy_calibration() {
         let s = evaluate(0.5, 0, &WeatherAtmosphereModifiers::default());
-        // Legacy sun_color_at(0.5) / torch_color_at(0.5) / min_ambient_at(0.5).
         assert!((s.sun_light_color.red - 0.81).abs() < 1e-4);
         assert!((s.sun_light_color.green - 0.792).abs() < 1e-4);
         assert!((s.sun_light_color.blue - 0.765).abs() < 1e-4);
         assert!((s.torch_light_color.red - 0.65).abs() < 1e-4);
-        assert!((s.min_ambient - 0.13).abs() < 1e-4);
+        assert!((s.min_ambient - 0.05).abs() < 1e-4);
         // The orbital plane's 20 deg Z tilt caps the zenith component at cos(20 deg).
         assert!((s.sun_elevation - 20f32.to_radians().cos()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn midnight_is_genuinely_dark() {
+        let s = evaluate(0.0, 0, &WeatherAtmosphereModifiers::default());
+        assert!(s.min_ambient <= 0.01, "midnight ambient floor must be dark: {}", s.min_ambient);
+        assert!(s.sky_ambient_color.blue < 0.02, "midnight sky ambient must stay dark");
+        assert!(s.torch_light_color.red > 1.0, "torches should pop warmly at night");
     }
 
     #[test]

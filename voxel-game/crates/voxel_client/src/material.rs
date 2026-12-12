@@ -100,7 +100,8 @@ pub struct VoxelLightMaterial {
     /// Upward hemisphere sky bounce color (pre-scaled by the atmosphere).
     #[uniform(0)]
     pub sky_zenith: Vec4,
-    /// Downward ground-bounce color (pre-scaled by the atmosphere).
+    /// rgb = downward ground-bounce color (pre-scaled by the atmosphere),
+    /// w = active shadow cascade maximum distance (0 disables shadow sampling).
     #[uniform(0)]
     pub ground_bounce: Vec4,
     /// x = fog height falloff (`1/world unit` above `fog_base_y`),

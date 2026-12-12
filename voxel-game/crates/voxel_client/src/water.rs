@@ -248,9 +248,10 @@ pub fn build(app: &mut App, sea_level: f32) {
             Update,
             (sync_underwater_fog, sync_water_material, underwater_overlay)
                 .chain()
-                // Colors and fog distances must be final before they are
-                // mirrored / overridden on the water material.
-                .after(crate::atmosphere::evaluate_atmosphere),
+                // Must run after `sync_voxel_material` so underwater fog
+                // overrides stick and above-water colors/fog are final before
+                // being mirrored onto the water material.
+                .after(crate::atmosphere::sync_voxel_material),
         );
 }
 
@@ -273,17 +274,21 @@ fn setup_water_assets(
         params1: Vec4::new(1e9, 1e9 + 1.0, 0.16, 0.0),
         params2: Vec4::new(0.0, 0.0, 0.02, 0.98),
         params3: Vec4::new(0.6, 0.5, 0.72, 0.31),
-        params4: Vec4::new(2.0, 0.055, 0.0, 0.0),
+        params4: Vec4::new(2.0, 0.014, 0.0, 0.0),
         flow_noise: assets.cloud_noise.clone(),
     });
     commands.insert_resource(WaterAssets { material });
 }
 
+/// Base shallow/deep water body tints at full daylight; modulated by the
+/// atmosphere's sun + sky illumination so oceans darken naturally at night.
+const BASE_SHALLOW: [f32; 3] = [0.12, 0.44, 0.48];
+const BASE_DEEP: [f32; 3] = [0.015, 0.08, 0.18];
+
 /// Underwater fog override: while the eyes are in fluid, the block material's
-/// fog collapses to a short blue-green murk; the frame the camera breaches the
-/// surface, the LOD ring distances and the atmosphere's fog color are restored
-/// (transition-driven, so the color/distance owners are never overwritten
-/// while the camera is above water).
+/// fog collapses to a short blue-green murk (scaled by day/night light so
+/// underwater at midnight stays dark); the frame the camera breaches the
+/// surface, the LOD ring distances and the atmosphere's fog color are restored.
 fn sync_underwater_fog(
     underwater: Res<UnderwaterState>,
     lod: Option<Res<crate::lod_manager::LodWorldManager>>,
@@ -293,24 +298,44 @@ fn sync_underwater_fog(
     mut was: Local<bool>,
 ) {
     let Some(assets) = assets else { return };
-    let Some(mut mat) = materials.get_mut(&assets.material) else { return };
     let submerged = underwater.eyes_submerged;
-    if submerged == *was {
+    if !submerged && !*was {
         return;
     }
     *was = submerged;
     if submerged {
-        mat.fog_start = 2.0;
-        mat.fog_end = 36.0;
-        mat.fog_color = LinearRgba::new(0.012, 0.11, 0.16, 1.0);
+        let day_scale = (state.sun_light_color.red * 0.35
+            + state.sun_light_color.green * 0.45
+            + state.sun_light_color.blue * 0.20)
+            .clamp(0.05, 1.0);
+        let want_start = 2.0;
+        let want_end = 36.0;
+        let want_color = LinearRgba::new(
+            0.012 * day_scale,
+            0.10 * day_scale,
+            0.15 * day_scale,
+            1.0,
+        );
+        let needs_write = materials.get(&assets.material).is_some_and(|m| {
+            m.fog_start != want_start || m.fog_end != want_end || m.fog_color != want_color
+        });
+        if needs_write {
+            if let Some(mut mat) = materials.get_mut(&assets.material) {
+                mat.fog_start = want_start;
+                mat.fog_end = want_end;
+                mat.fog_color = want_color;
+            }
+        }
     } else {
         // Restore exactly what the owners would have written this frame.
-        if let Some(mgr) = lod {
-            let (start, end) = crate::lod_manager::fog_band(&mgr.config);
-            mat.fog_start = start;
-            mat.fog_end = end;
+        if let Some(mut mat) = materials.get_mut(&assets.material) {
+            if let Some(mgr) = lod {
+                let (start, end) = crate::lod_manager::fog_band(&mgr.config);
+                mat.fog_start = start;
+                mat.fog_end = end;
+            }
+            mat.fog_color = state.fog_color;
         }
-        mat.fog_color = state.fog_color;
     }
 }
 
@@ -360,16 +385,29 @@ fn sync_water_material(
     );
     let want_params3 = Vec4::new(quality.sparkle(), quality.foam(), mat.params3.z, mat.params3.w);
     let want_params4 = Vec4::new(quality.octaves(), mat.params4.y, 0.0, 0.0);
-    // The sky reflection reads best slightly brighter than the block GI bounce.
-    let zen = state.sky_ambient_color;
-    let want_zenith = LinearRgba::new(
-        zen.red * 2.2 + 0.02,
-        zen.green * 2.2 + 0.03,
-        zen.blue * 2.6 + 0.06,
+    // Scale water body colors by current sun + sky illumination so midnight
+    // oceans drop into deep dark navy instead of glowing daytime turquoise.
+    let illum_r = (state.sun_light_color.red * 0.85 + state.sky_ambient_color.red * 0.45).clamp(0.02, 1.1);
+    let illum_g = (state.sun_light_color.green * 0.85 + state.sky_ambient_color.green * 0.45).clamp(0.02, 1.1);
+    let illum_b = (state.sun_light_color.blue * 0.85 + state.sky_ambient_color.blue * 0.45).clamp(0.03, 1.1);
+    let want_shallow = Vec4::new(
+        BASE_SHALLOW[0] * illum_r,
+        BASE_SHALLOW[1] * illum_g,
+        BASE_SHALLOW[2] * illum_b,
         1.0,
     );
+    let want_deep = Vec4::new(
+        BASE_DEEP[0] * illum_r,
+        BASE_DEEP[1] * illum_g,
+        BASE_DEEP[2] * illum_b,
+        1.0,
+    );
+    // Sky reflections track the actual zenith/horizon colors without a bright
+    // floor so nighttime reflections stay dark and starry.
+    let zen = state.zenith_color;
+    let want_zenith = LinearRgba::new(zen.red * 1.15, zen.green * 1.15, zen.blue * 1.25, 1.0);
     let hor = state.horizon_color;
-    let want_horizon = LinearRgba::new(hor.red * 1.6, hor.green * 1.6, hor.blue * 1.7, 1.0);
+    let want_horizon = LinearRgba::new(hor.red * 1.1, hor.green * 1.1, hor.blue * 1.15, 1.0);
 
     if mat.sun_dir != want_sun_dir {
         mat.sun_dir = want_sun_dir;
@@ -385,6 +423,12 @@ fn sync_water_material(
     }
     if mat.fog_color != fog_color {
         mat.fog_color = fog_color;
+    }
+    if mat.shallow != want_shallow {
+        mat.shallow = want_shallow;
+    }
+    if mat.deep != want_deep {
+        mat.deep = want_deep;
     }
     if mat.params0 != want_params0 {
         mat.params0 = want_params0;

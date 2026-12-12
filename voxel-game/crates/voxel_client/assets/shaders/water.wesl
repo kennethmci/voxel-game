@@ -18,6 +18,9 @@
 import bevy_pbr::render::mesh_functions::{get_world_from_local, mesh_position_local_to_clip};
 import bevy_pbr::render::mesh_view_bindings as view_bindings;
 
+@if(DEPTH_PREPASS)
+import bevy_pbr::prepass::utils::prepass_depth;
+
 @if(DISTANCE_FOG)
 import bevy_pbr::render::pbr_functions::apply_fog;
 
@@ -71,10 +74,10 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     return out;
 }
 
-/// Reconstruct a positive linear view distance from a raw depth-buffer value.
+/// Reconstruct a positive linear view distance from a raw NDC depth value.
 fn linear_depth(raw_depth: f32) -> f32 {
-    let clip = view_bindings::view.clip_from_view * vec4<f32>(0.0, 0.0, raw_depth, 1.0);
-    return abs(clip.z / clip.w);
+    let view_pos = view_bindings::view.view_from_clip * vec4<f32>(0.0, 0.0, raw_depth, 1.0);
+    return abs(view_pos.z / view_pos.w);
 }
 
 /// Scrolling wave-normal perturbation: finite differences of the tileable flow
@@ -93,13 +96,14 @@ fn wave_slope(world_xz: vec2<f32>) -> vec2<f32> {
         // Alternate the flow bearing per octave so crests cross each other.
         let dir = select(flow, flow.yx * vec2<f32>(-1.0, 1.0), i % 2 == 1);
         let p = world_xz * scale + dir * (t * (1.0 + f32(i) * 0.45));
-        let e = 0.35;
+        // ~4 texels on the 256x256 tile: coherent rolling crests instead of static.
+        let e = 0.015;
         let h0 = textureSampleLevel(flow_noise, flow_sampler, p, 0.0).r;
         let hx = textureSampleLevel(flow_noise, flow_sampler, p + vec2<f32>(e, 0.0), 0.0).r;
         let hy = textureSampleLevel(flow_noise, flow_sampler, p + vec2<f32>(0.0, e), 0.0).r;
         slope += vec2<f32>(hx - h0, hy - h0) * amp;
         amp = amp * 0.5 + rain * 0.25;
-        scale = scale * 2.3;
+        scale = scale * 2.1;
     }
     return slope;
 }
@@ -112,14 +116,15 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let n0 = normalize(input.normal);
     let under = material.params2.x;
 
-    // Waves tilt only horizontal faces; vertical basin walls stay flat so the
-    // waterline against rock never shimmers.
-    let slope = wave_slope(input.world_position.xz);
-    let tilt = material.params0.y * n0.y * n0.y;
-    let n = normalize(vec3<f32>(-slope.x * 6.0 * tilt, max(n0.y, 0.15), -slope.y * 6.0 * tilt));
-    // Side faces keep their geometric normal (tilt collapses to ~0 above, but
-    // normalize would still drift it — snap back explicitly).
-    let n_eff = select(n0, n, n0.y > 0.5);
+    // Waves tilt only horizontal faces and fade out smoothly over distance so
+    // distant ocean rings skip the multi-octave noise taps and never shimmer.
+    let wave_fade = 1.0 - smoothstep(60.0, 240.0, dist);
+    var n_eff = n0;
+    if (n0.y > 0.5 && wave_fade > 0.005) {
+        let slope = wave_slope(input.world_position.xz);
+        let tilt = material.params0.y * n0.y * n0.y * wave_fade;
+        n_eff = normalize(vec3<f32>(-slope.x * 8.0 * tilt, 1.0, -slope.y * 8.0 * tilt));
+    }
 
     // Schlick Fresnel (water F0 = 0.02).
     let nv = max(dot(n_eff, v), 0.0);
@@ -138,15 +143,16 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     reflection += material.sun_color.rgb * pow(sun_dot, 18.0) * material.params3.x * material.sun_dir.w * 0.35;
 
     // Beer-Lambert body color: thickness of the water column between this
-    // surface and whatever opaque geometry sits behind it.
+    // surface and whatever opaque geometry sits behind it (prepass depth works
+    // for both MSAA and single-sampled cameras via `prepass_depth`).
     var thickness = 3.0;
-    @if(DEPTH_PREPASS && !MULTISAMPLED)
+    @if(DEPTH_PREPASS)
     {
-        let px = vec2<i32>(input.frag_coord.xy);
-        let dims = textureDimensions(view_bindings::depth_prepass_texture);
-        if (px.x >= 0 && px.y >= 0 && px.x < i32(dims.x) && px.y < i32(dims.y)) {
-            let scene = linear_depth(textureLoad(view_bindings::depth_prepass_texture, px, 0).r);
-            thickness = max(scene - linear_depth(input.frag_coord.z), 0.0);
+        let raw_scene = prepass_depth(input.frag_coord, 0u);
+        if (raw_scene > 1e-6) {
+            thickness = max(linear_depth(raw_scene) - linear_depth(input.frag_coord.z), 0.0);
+        } else {
+            thickness = 24.0;
         }
     }
     let depth_t = 1.0 - exp(-material.params1.z * thickness);
@@ -157,19 +163,21 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     // Sunlit translucency: thin water over a bright bed glows turquoise.
     body += material.shallow.rgb * exp(-thickness * 0.9) * 0.25 * material.sun_dir.w;
 
-    // Shoreline foam: a thin band where the column is shallow, broken up by
-    // the flow noise so it reads as bubbles, not a stripe.
+    // Shoreline foam: only sampled in the shallow near-shore band (skipped for
+    // open ocean and distant rings), lit by the sky/sun so it dims at night.
     var foam = 0.0;
-    if (material.params3.y > 0.0) {
-        let edge = smoothstep(0.9, 0.05, thickness);
+    if (material.params3.y > 0.0 && thickness < 1.2 && dist < 240.0) {
+        let edge = smoothstep(1.1, 0.05, thickness);
         let chop = textureSampleLevel(flow_noise, flow_sampler, input.world_position.xz * 0.35 + material.params3.zw * material.params0.x * 0.4, 0.0).g;
         foam = edge * (0.35 + 0.65 * chop) * material.params3.y;
     }
 
     // Compose: refracted body under a Fresnel-weighted sky reflection.
+    let foam_color = vec3<f32>(0.92, 0.97, 0.98)
+        * clamp(material.sun_color.rgb + material.sky_horizon.rgb * 0.35, vec3<f32>(0.015), vec3<f32>(1.05));
     var color = mix(body, reflection, fresnel);
-    color = mix(color, vec3<f32>(0.92, 0.97, 0.98), clamp(foam, 0.0, 1.0));
-    var alpha = mix(0.62, 0.92, depth_t);
+    color = mix(color, foam_color, clamp(foam, 0.0, 1.0));
+    var alpha = mix(0.58, 0.92, depth_t);
     alpha = clamp(alpha + foam * 0.5, 0.0, 1.0);
 
     // From below, the surface reads as a dark, glassy ceiling: heavier tint,
@@ -182,6 +190,7 @@ fn fragment(input: VertexOutput) -> @location(0) vec4<f32> {
     let fog_span = max(material.params1.y - material.params1.x, 0.0001);
     let fog_t = clamp((dist - material.params1.x) / fog_span, 0.0, 1.0);
     color = mix(color, material.fog_color.rgb, fog_t);
+    alpha = mix(alpha, 1.0, fog_t);
 
     var out = vec4<f32>(color, alpha);
 

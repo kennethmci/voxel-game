@@ -25,8 +25,9 @@ use crate::world_sync::BlockAssets;
 
 /// Shadow-caster LOD cutoff: chunk rings at or above this `LodLevel` skip the
 /// shadow map entirely (they still *receive* shadows and aerial perspective).
-/// Keeps the shadow pass cheap while Lod0/Lod1 carry all caster detail.
-pub const SHADOW_CASTER_MAX_LOD: u8 = 1;
+/// Including Lod2 (very low-poly 4x4 macro-cells) lets distant mountains cast
+/// long sunrise/sunset shadows into the valley without cutting off at Lod1.
+pub const SHADOW_CASTER_MAX_LOD: u8 = 2;
 
 /// Lighting quality presets — the settings-screen seam.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +56,16 @@ impl LightingQuality {
         match self {
             Self::Low => 0,
             Self::Medium | Self::High => 2048,
+        }
+    }
+
+    /// Far distance (world units) of the outermost shadow cascade. Extended so
+    /// tall mountains cast long shadows across valleys without abrupt cutoffs.
+    pub fn shadow_max_distance(self) -> f32 {
+        match self {
+            Self::Low => 0.0,
+            Self::Medium => 450.0,
+            Self::High => 750.0,
         }
     }
 
@@ -115,14 +126,15 @@ impl Default for LightingConfig {
 }
 
 impl LightingConfig {
-    /// Direct-sun gain: calibrated so a fully sky-lit unoccluded top face at
-    /// noon lands near the legacy `sun_color * skylight` brightness (~0.95
-    /// linear with the hemisphere bounce below).
-    pub const SUN_DIRECT_GAIN: f32 = 1.0;
+    /// Direct-sun gain: calibrated with `HEMI_GAIN` and noon `min_ambient` so a
+    /// fully sky-lit unoccluded top face at noon lands around ~0.75-0.85 linear
+    /// (crisp daylight without blowing out bright grass or triggering bloom on
+    /// matte terrain).
+    pub const SUN_DIRECT_GAIN: f32 = 0.78;
     /// Hemisphere bounce scale applied to `sky_zenith` / `ground_bounce`.
-    /// Sized so backlit faces (ndotl = 0) keep the legacy `sun * face_shade`
-    /// brightness instead of collapsing to black.
-    pub const HEMI_GAIN: f32 = 0.55;
+    /// Keeps shadowed and backlit faces readable with strong sun-vs-shadow
+    /// contrast (~3.5:1 at noon) instead of washing them out.
+    pub const HEMI_GAIN: f32 = 0.34;
     /// Height-exponential mist falloff (1/world-unit above `MIST_BASE_Y`).
     pub const FOG_HEIGHT_FALLOFF: f32 = 0.006;
     /// World Y the valley mist is densest at; above it haze thins exponentially.
@@ -179,15 +191,15 @@ fn sync_shadow_setup(
     let cascade = CascadeShadowConfigBuilder {
         num_cascades: q.shadow_cascades().max(1),
         minimum_distance: 0.2,
-        first_cascade_far_bound: 24.0,
-        maximum_distance: 280.0,
+        first_cascade_far_bound: 28.0,
+        maximum_distance: q.shadow_max_distance().max(100.0),
         overlap_proportion: 0.2,
     }
     .build();
     for (mut light, mut light_cascades) in &mut lights {
         light.shadow_maps_enabled = q.shadow_cascades() > 0;
-        light.shadow_depth_bias = 0.03;
-        light.shadow_normal_bias = 0.6;
+        light.shadow_depth_bias = 0.025;
+        light.shadow_normal_bias = 0.55;
         *light_cascades = cascade.clone();
     }
 }
@@ -219,13 +231,13 @@ fn sync_bloom(
 
 /// Writes the quality gains into the block material's `params1` vector
 /// (x = mist base Y, y = specular gain, z = micro-detail gain, w = sun gain).
+/// Checks with `.get()` first so steady frames never trigger `AssetEvent::Modified`.
 fn sync_material_gains(
     config: Res<LightingConfig>,
     assets: Option<Res<BlockAssets>>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
 ) {
     let Some(assets) = assets else { return };
-    let Some(mut mat) = materials.get_mut(&assets.material) else { return };
     let q = config.quality;
     let want = Vec4::new(
         LightingConfig::MIST_BASE_Y,
@@ -233,7 +245,10 @@ fn sync_material_gains(
         q.micro_detail(),
         LightingConfig::SUN_DIRECT_GAIN,
     );
-    if mat.params1 != want {
+    if materials.get(&assets.material).is_none_or(|m| m.params1 == want) {
+        return;
+    }
+    if let Some(mut mat) = materials.get_mut(&assets.material) {
         mat.params1 = want;
     }
 }

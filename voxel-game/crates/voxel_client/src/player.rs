@@ -122,6 +122,10 @@ pub fn spawn(commands: &mut Commands, config: &TerrainConfig) {
             impact_speed: 0.0,
         },
         Camera3d::default(),
+        // Depth prepass populates the opaque depth buffer before the main pass:
+        // gives Early-Z rejection for the voxel fragment shader AND supplies
+        // exact water-column thickness for Beer-Lambert tint + shoreline foam.
+        bevy::core_pipeline::prepass::DepthPrepass,
         // HDR pipeline: emissive voxels and specular glints exceed 1.0 and
         // bloom in the post chain; AgX gives filmic highlight rolloff.
         bevy::camera::Hdr,

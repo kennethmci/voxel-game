@@ -18,8 +18,11 @@ struct Vertex {
 @vertex
 fn vertex(vertex: Vertex) -> @builtin(position) vec4<f32> {
     let world_from_local = get_world_from_local(vertex.instance_index);
-    return mesh_position_local_to_clip(
+    var pos = mesh_position_local_to_clip(
         world_from_local,
         vec4<f32>(vertex.position, 1.0),
     );
+@if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
+    pos.z = min(pos.z, 1.0);
+    return pos;
 }

@@ -165,7 +165,7 @@ pub fn block_props(id: u16) -> BlockMaterialProps {
     let (base_color, roughness, bump_strength, emissive) = match id {
         1 => ([0.55, 0.55, 0.58], 0.78, 1.00, 0.0), // stone
         2 => ([0.55, 0.38, 0.24], 0.92, 0.80, 0.0), // dirt
-        3 => ([0.36, 0.62, 0.28], 0.85, 0.90, 0.0), // grass
+        3 => ([0.30, 0.52, 0.22], 0.88, 0.70, 0.0), // grass
         4 => ([0.72, 0.55, 0.34], 0.72, 1.20, 0.0), // wood
         5 => ([1.00, 0.80, 0.40], 0.35, 0.40, 1.0), // lantern (emissive)
         6 => ([1.00, 0.91, 0.58], 0.35, 0.40, 1.0), // glowstone (emissive)
@@ -214,9 +214,9 @@ pub fn block_pbr_texture_array() -> Image {
         for y in 0..TEXTURE_SIZE {
             for x in 0..TEXTURE_SIZE {
                 let (gx, gy) = speckle_sobel(x, y);
-                // Scale so the border/speckle relief reads as crisp bevels.
-                let nx = (-(gx * 4.0) * props.bump_strength).clamp(-1.0, 1.0);
-                let ny = (-(gy * 4.0) * props.bump_strength).clamp(-1.0, 1.0);
+                // Subtle bevel/speckle relief without harsh grazing glare.
+                let nx = (-(gx * 1.5) * props.bump_strength).clamp(-1.0, 1.0);
+                let ny = (-(gy * 1.5) * props.bump_strength).clamp(-1.0, 1.0);
                 let px = [
                     ((0.5 + 0.5 * nx) * 255.0) as u8,
                     ((0.5 + 0.5 * ny) * 255.0) as u8,

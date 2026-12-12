@@ -52,8 +52,8 @@ pub struct ChunkEntities {
 /// chunk's water pass (`None` when the chunk holds no water).
 #[derive(Resource)]
 pub struct MeshChannel {
-    tx: mpsc::Sender<(IVec3, Mesh, Option<Mesh>)>,
-    rx: Mutex<mpsc::Receiver<(IVec3, Mesh, Option<Mesh>)>>,
+    tx: mpsc::Sender<(IVec3, Option<Mesh>, Option<Mesh>)>,
+    rx: Mutex<mpsc::Receiver<(IVec3, Option<Mesh>, Option<Mesh>)>>,
 }
 
 impl Default for MeshChannel {
@@ -369,9 +369,11 @@ fn queue_dirty_chunks(
         AsyncComputeTaskPool::get()
             .spawn(async move {
                 let meshes = mesher::mesh_padded_split(&padded);
+                let opaque = (!meshes.opaque.vertices.is_empty())
+                    .then(|| to_bevy_mesh(&meshes.opaque));
                 let water = (!meshes.water.vertices.is_empty())
                     .then(|| to_bevy_mesh(&meshes.water));
-                let _ = tx.send((coord, to_bevy_mesh(&meshes.opaque), water));
+                let _ = tx.send((coord, opaque, water));
             })
             .detach();
     }
@@ -394,7 +396,7 @@ pub fn receive_meshes(
     let rx = channel.rx.lock().unwrap();
     for _ in 0..budget {
         let Ok((coord, mesh, water_mesh)) = rx.try_recv() else { break };
-        let handle = meshes.add(mesh);
+        let handle = mesh.map(|m| meshes.add(m));
         let origin = IVec3::new(
             coord.x * voxel_core::types::CHUNK_SIZE as i32,
             coord.y * voxel_core::types::CHUNK_SIZE as i32,
@@ -403,17 +405,23 @@ pub fn receive_meshes(
         .as_vec3();
         let parent = match entities.map.get(&coord).copied() {
             Some(entity) => {
-                commands.entity(entity).insert(Mesh3d(handle));
+                let mut e = commands.entity(entity);
+                if let Some(h) = handle {
+                    e.insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
+                } else {
+                    e.remove::<(Mesh3d, MeshMaterial3d<material::VoxelLightMaterial>)>();
+                }
                 entity
             }
             None => {
-                let entity = commands
-                    .spawn((
-                        Mesh3d(handle),
-                        MeshMaterial3d(assets.material.clone()),
-                        Transform::from_translation(origin),
-                    ))
-                    .id();
+                let mut spawn = commands.spawn((
+                    Transform::from_translation(origin),
+                    Visibility::default(),
+                ));
+                if let Some(h) = handle {
+                    spawn.insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
+                }
+                let entity = spawn.id();
                 entities.map.insert(coord, entity);
                 entity
             }

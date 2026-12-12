@@ -49,6 +49,10 @@ pub struct PaddedChunk {
     cells: Vec<CellData>,
     /// Packed light parallel to `cells`, so lighting stays lock-free too.
     light: Vec<u8>,
+    /// Whether the neighbor chunk exists in the world along each `FaceDir`
+    /// (`+X, -X, +Y, -Y, +Z, -Z`). Used by the water pass to avoid emitting
+    /// translucent vertical curtains against unloaded ring-boundary halos.
+    neighbor_loaded: [bool; 6],
 }
 
 impl PaddedChunk {
@@ -74,6 +78,20 @@ impl PaddedChunk {
     #[inline]
     pub fn get_light(&self, p: IVec3) -> LightLevel {
         LightLevel(self.light[Self::index(p)])
+    }
+
+    /// `true` when the neighbor chunk along `dir` was loaded at snapshot time.
+    #[inline]
+    fn has_neighbor(&self, dir: FaceDir) -> bool {
+        let i = match dir {
+            FaceDir::Px => 0,
+            FaceDir::Nx => 1,
+            FaceDir::Py => 2,
+            FaceDir::Ny => 3,
+            FaceDir::Pz => 4,
+            FaceDir::Nz => 5,
+        };
+        self.neighbor_loaded[i]
     }
 
     /// Copies the chunk at `coord` plus its 1-cell halo from `world`.
@@ -123,7 +141,15 @@ impl PaddedChunk {
                 }
             }
         }
-        Self { cells, light }
+        let neighbor_loaded = [
+            world.chunk(coord + IVec3::X).is_some(),
+            world.chunk(coord + IVec3::NEG_X).is_some(),
+            world.chunk(coord + IVec3::Y).is_some(),
+            world.chunk(coord + IVec3::NEG_Y).is_some(),
+            world.chunk(coord + IVec3::Z).is_some(),
+            world.chunk(coord + IVec3::NEG_Z).is_some(),
+        ];
+        Self { cells, light, neighbor_loaded }
     }
 }
 
@@ -165,6 +191,9 @@ pub struct PaddedLodGrid {
     dim: usize,
     stride: usize,
     cells: Vec<LodCell>,
+    /// Whether each same-level neighbor (`+X, -X, +Z, -Z, +Y, -Y`) was supplied.
+    /// Used by the water pass to suppress vertical curtains on ring transitions.
+    neighbor_present: [bool; 6],
 }
 
 /// Horizontal side order for [`LodMeshOptions::skirts`] and the first four
@@ -292,7 +321,21 @@ impl PaddedLodGrid {
                 }
             }
         }
-        Self { dim, stride, cells }
+        let neighbor_present = std::array::from_fn(|i| neighbors[i].is_some());
+        Self { dim, stride, cells, neighbor_present }
+    }
+
+    #[inline]
+    fn has_neighbor(&self, dir: FaceDir) -> bool {
+        let i = match dir {
+            FaceDir::Px => 0,
+            FaceDir::Nx => 1,
+            FaceDir::Pz => 2,
+            FaceDir::Nz => 3,
+            FaceDir::Py => 4,
+            FaceDir::Ny => 5,
+        };
+        self.neighbor_present[i]
     }
 }
 
@@ -731,6 +774,17 @@ fn mesh_padded_pass(padded: &PaddedChunk, pass: Pass) -> ChunkMesh {
         // The face's three axes are a permutation of {x, y, z}.
         let n_axis = 3 - face.u_axis - face.v_axis;
         for k in 0..CHUNK_SIZE as i32 {
+            // Water must not emit translucent vertical/bottom curtains against
+            // unloaded chunk halos (e.g. the outer rim of Lod0 facing Lod1);
+            // the `+Y` surface is always kept even when the sky chunk above is
+            // absent.
+            if pass == Pass::Water && face.dir != FaceDir::Py && !padded.has_neighbor(face.dir) {
+                let on_boundary = (n[n_axis] < 0 && k == 0)
+                    || (n[n_axis] > 0 && k == CHUNK_SIZE as i32 - 1);
+                if on_boundary {
+                    continue;
+                }
+            }
             // block_id grid of exposed cells on this plane; 0 = not exposed.
             let mut ids = [0u16; CHUNK_SIZE * CHUNK_SIZE];
             let mut exposed = false;
@@ -911,6 +965,15 @@ fn mesh_lod_pass(grid: &PaddedLodGrid, opts: &LodMeshOptions, pass: Pass) -> Chu
         let n = face.dir.normal();
         let n_axis = 3 - face.u_axis - face.v_axis;
         for k in 0..dim as i32 {
+            // Suppress translucent vertical water curtains along ring-transition
+            // boundaries where the neighbor at this LOD level is absent.
+            if pass == Pass::Water && face.dir != FaceDir::Py && !grid.has_neighbor(face.dir) {
+                let on_boundary =
+                    (n[n_axis] < 0 && k == 0) || (n[n_axis] > 0 && k == dim as i32 - 1);
+                if on_boundary {
+                    continue;
+                }
+            }
             let mut ids = vec![0u16; plane];
             let mut exposed = false;
             for v in 0..dim as i32 {
@@ -1683,6 +1746,11 @@ mod tests {
             "flat ocean surface = one quad"
         );
         assert_eq!(covered_area(&water, IVec3::Y, 1, 5.0 - WATER_TOP_RECESS), 32 * 32);
+        assert_eq!(
+            water.indices.len(),
+            6,
+            "unloaded neighbor halos must not emit vertical water boundary curtains"
+        );
     }
 
     #[test]
@@ -1743,6 +1811,11 @@ mod tests {
             quads_at(&meshes.water, [0.0, 1.0, 0.0], 1, 12.0 - WATER_TOP_RECESS).len(),
             1,
             "coarse ocean surface = one quad"
+        );
+        assert_eq!(
+            meshes.water.indices.len(),
+            6,
+            "missing LOD neighbors must not emit vertical water boundary curtains"
         );
     }
 

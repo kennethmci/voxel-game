@@ -156,11 +156,14 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
 
     let n0 = normalize(input.normal);
     let bump_gain = (1.0 - detail_t) * material.params1.z;
-    let nt = normalize(vec3<f32>(mix(vec2<f32>(0.0), pbr.rg * 2.0 - 1.0, bump_gain), 1.0));
-    let n = tangent_to_world(n0, nt);
+    var n = n0;
+    if (bump_gain > 0.001) {
+        let nt = normalize(vec3<f32>((pbr.rg * 2.0 - 1.0) * bump_gain, 1.0));
+        n = tangent_to_world(n0, nt);
+    }
 
     let cam_to_world = view_bindings::view.world_position.xyz - input.world_position;
-    let v = normalize(cam_to_world);
+    let v = cam_to_world / max(dist, 1e-4);
 
     // Weather wetness hook: sky-exposed faces get slick (low roughness) and
     // slightly darker albedo so rain-soaked stone and grass gleam.
@@ -168,17 +171,37 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let roughness = clamp(mix(pbr.b, 0.12, wet), 0.05, 1.0);
     let albedo_rgb = albedo.rgb * mix(1.0, 0.85, wet);
 
-    // Drifting cloud shadows mute the skylight channel (strength 0 or a low
-    // sun disables the sample entirely, keeping the diorama byte-stable).
+    // Linear distance fog factor computed early so fully fogged horizon
+    // fragments can skip cloud shadows and shadow-map lookups.
+    let fog_span = max(material.fog_end - material.fog_start, 0.0001);
+    let fog_t0 = clamp((dist - material.fog_start) / fog_span, 0.0, 1.0);
+
+    // Drifting cloud shadows mute the skylight channel (strength 0, low sun,
+    // or fully fogged horizon disables the 4-tap noise sample entirely).
     var cloud_shade = 1.0;
-    if (material.cloud_sun.w > 0.0 && material.cloud_sun.y > 0.05) {
+    if (material.cloud_sun.w > 0.0 && material.cloud_sun.y > 0.05 && fog_t0 < 0.999) {
         cloud_shade = cloud_shadow(input.world_position.xz, material.cloud_sun.y);
     }
 
+    // The baked skylight gates the direct term so deep caves and interiors
+    // never catch shadow-map edge light beyond the cascade range.
+    let sky_gate = smoothstep(0.0, 0.25, input.light.r);
+
+    let l = material.sun_dir.xyz;
+    let ndotl = dot(n0, l);
+
     // Real-time cascaded sun/moon shadow (Bevy's directional shadow map,
-    // light 0 — the scene's single tracked directional light).
+    // light 0). Skipped completely on back-faces, caves, and fragments beyond
+    // the active cascade range, and smoothly faded over the outer 20% of the
+    // cascade so mountain shadows never terminate in a hard cutoff line.
     var shadow = 1.0;
-    if (material.sun_dir.w > 0.0) {
+    let shadow_max = material.ground_bounce.w;
+    let shadow_fade = select(
+        0.0,
+        1.0 - smoothstep(shadow_max * 0.80, shadow_max, dist),
+        shadow_max > 0.0,
+    );
+    if (material.sun_dir.w > 0.0 && ndotl > 0.0 && sky_gate > 0.001 && shadow_fade > 0.001) {
         let view_z = dot(vec4<f32>(
             view_bindings::view.view_from_world[0].z,
             view_bindings::view.view_from_world[1].z,
@@ -192,34 +215,37 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
             view_z,
             input.frag_coord.xy,
         );
-        shadow = mix(1.0, s, material.sun_dir.w);
+        shadow = mix(1.0, s, material.sun_dir.w * shadow_fade);
     }
-    // The baked skylight gates the direct term so deep caves and interiors
-    // never catch shadow-map edge light beyond the cascade range.
-    let sky_gate = smoothstep(0.0, 0.25, input.light.r);
 
-    let l = material.sun_dir.xyz;
-    let ndotl = dot(n0, l);
-
-    // Direct sun/moon: lambert diffuse + lightweight GGX specular (F0 0.04,
-    // Smith-Schlick G approximated by its 0.25 midpoint), attenuated by the
-    // shadow map, cloud shade, and baked AO.
+    // Direct sun/moon: lambert diffuse + energy-conserving GGX specular
+    // (dielectric F0 = 0.04, Schlick-GGX geometry term with `ndotl` cancelled
+    // out of the denominator so grazing angles never blow out). Specular is
+    // kept separate from `albedo_rgb` so grass/wood don't get neon-tinted
+    // specular spikes.
     var lit = vec3<f32>(material.min_ambient);
-    if (ndotl > 0.0) {
+    var spec_light = vec3<f32>(0.0);
+    if (ndotl > 0.0 && sky_gate > 0.001) {
         let sun = material.sun_color.rgb * material.params1.w;
-        lit += sun * ndotl * shadow * sky_gate * cloud_shade * ao_eff;
-        let spec_gain = material.params1.y * shadow * sky_gate * cloud_shade;
-        if (spec_gain > 0.0) {
+        // Micro-relief subtly modulates diffuse so bump detail reads cleanly
+        // without relying on glare.
+        let ndotl_n = max(dot(n, l), 0.0);
+        lit += sun * mix(ndotl, ndotl_n, 0.5) * shadow * sky_gate * cloud_shade * ao_eff;
+        let spec_gain = material.params1.y * shadow * sky_gate * cloud_shade * (1.0 - detail_t * 0.85);
+        if (spec_gain > 0.001) {
             let hv = normalize(l + v);
             let ndoth = max(dot(n, hv), 0.0);
-            let ndotv = max(dot(n, v), 1e-4);
+            let ndotv = max(dot(n, v), 0.05);
             let a = roughness * roughness;
             let a2 = a * a;
             let dh = ndoth * ndoth * (a2 - 1.0) + 1.0;
-            let d = a2 / max(3.14159265 * dh * dh, 1e-7);
-            let f = 0.04 + 0.96 * pow(1.0 - ndotv, 5.0);
-            let spec = d * f * 0.25 / max(ndotl * ndotv, 1e-3);
-            lit += sun * min(spec, 8.0) * spec_gain * ao_eff;
+            let d = a2 / max(3.14159265 * dh * dh, 1e-6);
+            let f = 0.04 + 0.96 * pow(1.0 - max(dot(hv, v), 0.0), 5.0);
+            let k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+            let g_v = ndotv / (ndotv * (1.0 - k) + k);
+            let g_l = ndotl / (ndotl * (1.0 - k) + k);
+            let spec = (d * f * g_v * g_l) / max(4.0 * ndotv, 0.1);
+            spec_light = sun * min(spec, 1.5) * spec_gain * ao_eff;
         }
     }
 
@@ -235,15 +261,13 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let emissive = albedo_rgb * pbr.a * material.params0.w;
 
     var color = vec4<f32>(
-        albedo_rgb * (lit + indirect + block_term) + emissive,
+        albedo_rgb * (lit + indirect + block_term) + spec_light + emissive,
         albedo.a,
     );
 
     // Material-owned linear distance fog blended with a height-exponential
     // mist: valleys hold atmospheric haze while mountain peaks stay crisp.
     // `fog_start >= fog_end` (or absurdly large values) disables the blend.
-    let fog_span = max(material.fog_end - material.fog_start, 0.0001);
-    let fog_t0 = clamp((dist - material.fog_start) / fog_span, 0.0, 1.0);
     let mist = exp(-max(input.world_position.y - material.params1.x, 0.0) * material.params0.x);
     let fog_t = fog_t0 * mix(0.55, 1.0, mist);
     color = mix(color, material.fog_color, fog_t);

@@ -157,24 +157,30 @@ the WGSL struct order must match the Rust fields exactly); binding 1/2 reuse
 the shared cloud-noise texture as the wave flow noise.
 
 The fragment shader evaluates: scrolling multi-octave wave normals (finite
-differences of the flow noise, horizontal faces only), Schlick Fresnel
-(`F = 0.02 + 0.98·(1−N·V)⁵`) against a sky-gradient reflection plus a tight
-sun/moon glitter lobe, **Beer-Lambert depth absorption** (shallow turquoise →
-deep navy; water thickness = shadow-prepass scene depth − surface depth, with
-the baked skylight channel as a buried-face fallback), shoreline foam where
-the column is thin, a glassy dark underside when viewed from below, and the
-same linear distance fog as `voxel_light.wesl` so oceans merge into the sky.
+differences of the flow noise, horizontal faces only, distance-faded and
+skipped beyond 240 units so distant ocean rings never shimmer or waste noise
+taps), Schlick Fresnel (`F = 0.02 + 0.98·(1−N·V)⁵`) against a sky-gradient
+reflection plus a tight sun/moon glitter lobe, **Beer-Lambert depth absorption**
+(shallow turquoise → deep navy; water thickness = camera `DepthPrepass` scene
+depth − surface depth via `prepass_depth` + `view_from_clip`, working for both
+MSAA and single-sampled cameras, with the baked skylight channel as a buried-
+face cue), lit shoreline foam where the column is thin (skipped in open ocean),
+a glassy dark underside when viewed from below, and the same linear distance
+fog as `voxel_light.wesl` (ramping alpha to 1 into the horizon) so oceans merge
+into the sky.
 
 Quality: `WaterQuality::{Low, Medium, High}` presets on `WaterConfig`
 (wave octaves 1/2/3, wave amplitude, sparkle gain, foam gain) — all consumed
 as uniforms, so switching needs no recompile; `--water-quality low|medium|high`
-on the CLI. `water::sync_water_material` mirrors `AtmosphereState` colors and
-the block material's current fog band into the water material each frame
-(it never owns them); `sync_underwater_fog` overrides the block material's
-fog to a short blue-green murk while `UnderwaterState::eyes_submerged`
-(written by `player.rs`) and restores the owners' values the frame the camera
-breaches the surface. `underwater_overlay` fades a full-screen cyan UI tint in
-with eye depth.
+on the CLI. `water::sync_water_material` mirrors `AtmosphereState` colors
+(modulating shallow/deep body tints by current sun + sky illumination so
+midnight water stays dark) and the block material's current fog band into the
+water material each frame (it never owns them); `sync_underwater_fog` runs
+`.after(atmosphere::sync_voxel_material)`, keeps overriding the block
+material's fog to a day/night-scaled blue-green murk while
+`UnderwaterState::eyes_submerged` (written by `player.rs`), and restores the
+owners' values the frame the camera breaches the surface. `underwater_overlay`
+fades a full-screen cyan UI tint in with eye depth.
 
 ## Lighting quality (`lighting.rs`)
 
@@ -187,23 +193,32 @@ installed from `world_sync::build`:
 |---|---|---|---|
 | shadow cascades | 0 (off) | 3 | 4 |
 | shadow map size | — | 2048 | 2048 |
+| shadow max distance | — | 450 | 750 |
 | GGX specular gain (`params1.y`) | 0 | 1 | 1 |
 | micro-detail gain (`params1.z`) | 0 | 1 | 1 |
 | bloom on cameras | no | yes | yes |
 
 - `sync_shadow_setup` writes `shadow_maps_enabled`, `shadow_depth_bias =
-  0.03` / `shadow_normal_bias = 0.6` (voxel faces self-shadow cleanly), and a
-  `CascadeShadowConfig` (first far bound 24, max 280) onto every
-  `DirectionalLight`, plus `DirectionalLightShadowMap.size`.
+  0.025` / `shadow_normal_bias = 0.55` (voxel faces self-shadow cleanly), and a
+  `CascadeShadowConfig` (first far bound 28, max 450 on Medium / 750 on High)
+  onto every `DirectionalLight`, plus `DirectionalLightShadowMap.size`.
 - `sync_bloom` inserts/removes a soft physical `Bloom` (intensity 0.12,
   threshold 1.05, additive) on every `Camera3d`.
-- `sync_material_gains` writes `params1` (mist base Y 24, gains, sun gain 1.0).
+- `sync_material_gains` writes `params1` (mist base Y 24, gains, sun gain 0.78),
+  checking with `.get()` before `.get_mut()` so steady frames do not emit
+  spurious asset-modified events.
 - `atmosphere::sync_voxel_material` reads `LightingConfig::shadow_strength()`
-  into `sun_dir.w` (it owns the direction: flips to `moon_dir` at night, so
-  the block shader's direct term always matches the shadow-casting light).
-- `lod_manager` marks Lod2/Lod3 rings `NotShadowCaster`
-  (`SHADOW_CASTER_MAX_LOD = 1`): distant coarse rings still receive shadows
-  and fog but never bloat the shadow pass.
+  into `sun_dir.w` (faded smoothly to 0 near the horizon so sunrise/sunset
+  shadows never stretch or snap-flip) and packs `shadow_max_distance()` into
+  `ground_bounce.w` so `voxel_light.wesl` smoothly fades shadows over the outer
+  20% of the cascade range and skips `fetch_directional_shadow` entirely on
+  back-faces, caves, and fragments beyond the cascade range.
+- `lod_manager` marks Lod3 rings `NotShadowCaster` (`SHADOW_CASTER_MAX_LOD = 2`):
+  Lod0–Lod2 cast shadows so distant mountains cast long sunrise/sunset shadows
+  into valleys without cutting off at Lod1.
+- All 3D cameras carry `DepthPrepass`: the position-only `voxel_prepass.wesl`
+  populates scene depth for both Early-Z rejection on `voxel_light.wesl` and
+  exact Beer-Lambert water thickness in `water.wesl`.
 
 CLI: `--lighting-quality low|medium|high` (interactive and both smoke gates).
 
@@ -232,11 +247,12 @@ resources:
 
 The colors come from an 8-stop cyclic keyframe LUT (midnight / dawn / sunrise /
 morning / noon / afternoon / sunset / dusk) interpolated with uniform
-Catmull-Rom, so midnight wraps continuously. The **noon keyframe is calibrated
-to reproduce the legacy fixed values exactly** (sun light
-`[0.81, 0.792, 0.765]`, torch `[0.65, 0.403, 0.182]`, `min_ambient 0.13`,
-ambient 350/white, horizon = the old `SKY_COLOR` in linear), which is what
-keeps `smoke_test.png` byte-stable across the refactor.
+Catmull-Rom, so midnight wraps continuously. Noon is calibrated with
+`SUN_DIRECT_GAIN = 0.78`, `HEMI_GAIN = 0.34`, and `min_ambient = 0.05` so
+sunlit top faces land at ~0.75–0.85 linear without over-brightening grass or
+triggering bloom on matte blocks; midnight drops `min_ambient` to `0.005`
+linear (~6.5% sRGB) with dark sky/fog/ground-bounce so nighttime is genuinely
+dark and lanterns pop.
 
 System chain (`atmosphere::build`, interactive + LOD modes):
 `advance_day_night` → `evaluate_atmosphere` → `sync_voxel_material` /
