@@ -40,9 +40,10 @@ Two independent chains:
 
 ### Terrain streaming (only when `terrain` is Some)
 
-1. **`stream_terrain`** — for each unloaded, not-yet-requested chunk within
-   `radius` of `StreamingCenter`: mark requested, clone config+tx, generate
-   `generate_chunk_cells` on the compute pool, send back.
+1. **`stream_terrain`** — for each unloaded, not-yet-requested chunk inside the
+   circular `in_lod_disk(center, coord, radius)` disk around `StreamingCenter`:
+   mark requested, clone config+tx, generate `generate_chunk_cells` on the
+   compute pool, send back.
 2. **`receive_terrain`** — drain and `world.insert_chunk(Chunk::with_cells(..))`,
    then mark any already-loaded horizontal neighbors dirty so boundary faces
    emitted before the new chunk arrived are re-meshed and culled.

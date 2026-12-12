@@ -1582,6 +1582,23 @@ mod tests {
             4,
             "-X face untouched, no skirt there"
         );
+
+        // Circular ring staircase corner: two perpendicular skirted sides (+X
+        // and +Z) on the corner cell (15, 3, 15) must nudge both boundary
+        // planes together so the top face corner meets both walls watertight.
+        let mut corner_chunk = LodChunk::new(LodLevel::Lod1);
+        corner_chunk.set(IVec3::new(15, 3, 15), lod_cell(1));
+        let corner_grid = PaddedLodGrid::from_chunk(&corner_chunk, [None; 4]);
+        let dual = mesh_lod(
+            &corner_grid,
+            &LodMeshOptions { scale: 2.0, skirts: [true, false, true, false] },
+        );
+        let has_watertight_corner = dual.vertices.iter().any(|v| {
+            v.normal == [0.0, 1.0, 0.0]
+                && (v.position[0] - plane).abs() < 1e-4
+                && (v.position[2] - plane).abs() < 1e-4
+        });
+        assert!(has_watertight_corner, "dual-skirt staircase corner must meet at ({plane}, _, {plane})");
     }
 
     #[test]

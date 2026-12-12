@@ -117,8 +117,8 @@ fn setup_block_assets(
     commands.insert_resource(BlockAssets { material });
 }
 
-/// Requests terrain generation for every unloaded chunk within the stream
-/// radius of [`StreamingCenter`].
+/// Requests terrain generation for every unloaded chunk within the circular
+/// Lod0 stream disk around [`StreamingCenter`].
 fn stream_terrain(
     world: Res<SharedWorld>,
     center: Res<StreamingCenter>,
@@ -129,6 +129,9 @@ fn stream_terrain(
     for dz in -radius..=radius {
         for dx in -radius..=radius {
             let coord = center + IVec3::new(dx, 0, dz);
+            if !voxel_core::lod::in_lod_disk(center, coord, radius) {
+                continue;
+            }
             if stream.generated.contains(&coord) || world.is_loaded(coord) {
                 continue;
             }

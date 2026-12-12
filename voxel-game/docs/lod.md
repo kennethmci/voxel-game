@@ -7,6 +7,11 @@ tested); scheduling and swapping live in `voxel_client`.
 
 ## Core: `voxel_core::lod`
 
+- `column_distance_sq` / `in_lod_disk(center, coord, radius)` / `lod_disk_count`
+  — exact integer Euclidean XZ disk membership (`dx² + dz² <= r² + r`, i.e.
+  `sqrt(dx² + dz²) <= r + 0.5`) shared by terrain streaming, ring scheduling,
+  and the smoke-test convergence gate so ring boundaries are smooth circles
+  rather than sharp axis-aligned Chebyshev squares.
 - `LodLevel` — `Lod0..Lod3`; `step()` = macro-cell edge in base units
   (1/2/4/8), `grid_dim()` = `CHUNK_SIZE / step` (32/16/8/4). A `LodN` chunk
   covers the same 32³ world volume as a full-detail chunk.
@@ -91,10 +96,13 @@ terrain)`) converges the rendered set onto the ring plan around
 | `plan_lod_transitions` | retire coarse stand-ins whose Lod0 mesh just arrived; despawn chunks outside all rings; queue new chunks, level changes, and boundary-signature (`LodMeshSig`) changes closest-first, ≤ 16 concurrent tasks |
 | `receive_lod_meshes` | drain finished `(coord, sig, LodChunk, ChunkMesh)`, discard completions made stale in flight (outside all rings or already covered by Lod0), and swap `Mesh3d` in place on the coord's entity (never a hole between levels) |
 | `unload_far_lod0` | release Lod0 32³ memory once the chunk left the Lod0 radius AND its coarse replacement is on screen; re-dirty surviving horizontal Lod0 neighbors so they re-emit their outer boundary faces; player-modified chunks get a Lod1 override cached first; `TerrainStream::forget` lets the chunk stream back later |
-| `sync_lod_fog` | push `detail_fade_start = 0.22·lod0_edge`, `detail_fade_end = lod0_edge − 32`, `fog_start = 0.55·edge`, `fog_end = 0.98·edge` (`edge = lod3_radius·32`), `fog_color = SKY_COLOR` into the block material |
+| `sync_lod_fog` | push `detail_fade_start = 0.22·lod0_edge`, `detail_fade_end = lod0_edge − 32`, `fog_start = 0.42·edge`, `fog_end = max(edge − 80, 0.85·edge)` (`edge = lod3_radius·32`), `fog_color = SKY_COLOR` into the block material |
 
-`LodConfig` defaults: radii 6 / 14 / 30 / 48 chunks (Chebyshev distance);
-`level_at(d)` maps distance → target level, `None` beyond the outer ring.
+`LodConfig` defaults: circular disk radii 8 / 16 / 30 / 48 chunks
+(`in_lod_disk`); `level_at(center, coord)` maps column position → target level,
+`None` beyond the outer ring. Circular disks remove 90° Chebyshev corner
+chevrons and cut ~21% of total chunks (the fog-buried diagonal corners) while
+pushing Lod0 35% further out (`~272` world units).
 
 Each rendered coarse chunk records its `LodMeshSig` (level + 4-bit same-level
 halo mask + 4-bit finer-ring skirt mask). When `StreamingCenter` shifts, a

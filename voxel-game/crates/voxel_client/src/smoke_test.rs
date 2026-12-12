@@ -22,14 +22,15 @@ use crate::world_sync;
 const FLOOR_CHUNKS: i32 = 3;
 const EXPECTED_CHUNKS: usize = (FLOOR_CHUNKS * FLOOR_CHUNKS) as usize;
 
-/// Outer ring radius for the LOD smoke scene (kept smaller than the
+/// Outer circular ring radius for the LOD smoke scene (kept smaller than the
 /// interactive default so the screenshot converges quickly).
 const LOD_SMOKE_RING: i32 = 32;
-/// Lod0 streamed chunks: the (2*6+1)² square around the center.
-const EXPECTED_LOD0_CHUNKS: usize = (2 * 6 + 1) * (2 * 6 + 1);
-/// Coarse chunks: everything inside the outer ring that is not Lod0.
+/// Lod0 streamed chunks: the circular `DEFAULT_LOD0_RADIUS` disk around center.
+const EXPECTED_LOD0_CHUNKS: usize =
+    voxel_core::lod::lod_disk_count(lod_manager::DEFAULT_LOD0_RADIUS);
+/// Coarse chunks: everything inside the outer disk that is not Lod0.
 const EXPECTED_COARSE_CHUNKS: usize =
-    (2 * LOD_SMOKE_RING + 1) as usize * (2 * LOD_SMOKE_RING + 1) as usize - EXPECTED_LOD0_CHUNKS;
+    voxel_core::lod::lod_disk_count(LOD_SMOKE_RING) - EXPECTED_LOD0_CHUNKS;
 
 /// Set once the `ScreenshotCaptured` observer chain (incl. `save_to_disk`)
 /// has run; the app exits one frame later so the PNG is definitely flushed.

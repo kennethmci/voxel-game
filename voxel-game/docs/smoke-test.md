@@ -59,9 +59,10 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
 
 `build_lod(app, seed)` exercises the ring pipeline end to end (`lod.md`):
 
-- Terrain streams at Lod0 radius 6; `LodConfig { lod3_radius: 32, .. }`
-  fills Lod1–Lod3 out to 32 chunks (65² − 13² = 4056 coarse chunks converge
-  under the 16-task budget).
+- Terrain streams across the circular Lod0 disk (`radius = 8`, 225 chunks);
+  `LodConfig { lod3_radius: 32, .. }` fills circular Lod1–Lod3 rings out to 32
+  chunks (`lod_disk_count(32) − lod_disk_count(8)` coarse chunks converge under
+  the 16-task budget).
 - Fixed camera at `(-40, 150, -40)` looking at `(120, 75, 120)`: a high
   oblique view — the angle where LOD seams, cracks, and shading artifacts
   cannot hide — showing Lod0 detail near, the ring grid mid-frame, and the

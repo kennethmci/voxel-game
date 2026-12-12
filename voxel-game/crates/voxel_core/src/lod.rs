@@ -28,6 +28,46 @@ use glam::IVec3;
 use crate::chunk::{Chunk, LightLevel};
 use crate::types::{CellData, CHUNK_SIZE, CHUNK_VOLUME};
 
+/// Squared Euclidean XZ distance (in chunks²) between two chunk columns.
+#[inline]
+pub const fn column_distance_sq(center: IVec3, coord: IVec3) -> i32 {
+    let dx = coord.x - center.x;
+    let dz = coord.z - center.z;
+    dx * dx + dz * dz
+}
+
+/// True when `coord` lies inside the circular LOD disk of `radius` chunks
+/// around `center` (`sqrt(dx² + dz²) <= radius + 0.5`, equivalent in integer
+/// arithmetic to `dx² + dz² <= radius² + radius` so rasterized circles stay
+/// round without single-chunk axial spikes).
+#[inline]
+pub const fn in_lod_disk(center: IVec3, coord: IVec3, radius: i32) -> bool {
+    if radius < 0 {
+        return false;
+    }
+    column_distance_sq(center, coord) <= radius * radius + radius
+}
+
+/// Exact number of chunk columns inside [`in_lod_disk`] for `radius`.
+pub const fn lod_disk_count(radius: i32) -> usize {
+    if radius < 0 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut dz = -radius;
+    while dz <= radius {
+        let mut dx = -radius;
+        while dx <= radius {
+            if dx * dx + dz * dz <= radius * radius + radius {
+                count += 1;
+            }
+            dx += 1;
+        }
+        dz += 1;
+    }
+    count
+}
+
 /// One level of the concentric LOD rings. `Lod0` is the full-detail 32³ grid;
 /// each step down halves the grid resolution.
 #[repr(u8)]
@@ -465,5 +505,28 @@ mod tests {
             assert_eq!(LodLevel::from_u8(l as u8), Some(l));
         }
         assert_eq!(LodLevel::from_u8(4), None);
+    }
+
+    #[test]
+    fn circular_lod_disk_is_symmetric_and_matches_count() {
+        let center = IVec3::new(-3, 0, 5);
+        for r in [0, 1, 6, 8, 16] {
+            let mut actual = 0usize;
+            for dz in -(r + 2)..=(r + 2) {
+                for dx in -(r + 2)..=(r + 2) {
+                    let c = center + IVec3::new(dx, 0, dz);
+                    if in_lod_disk(center, c, r) {
+                        actual += 1;
+                        // 8-way rotational/mirror symmetry around `center`.
+                        assert!(in_lod_disk(center, center + IVec3::new(-dx, 0, dz), r));
+                        assert!(in_lod_disk(center, center + IVec3::new(dz, 0, dx), r));
+                    }
+                }
+            }
+            assert_eq!(actual, lod_disk_count(r), "disk count mismatch at r={r}");
+        }
+        // Diagonal square corners lie outside the disk (`8² + 8² = 128 > 72`).
+        assert!(in_lod_disk(IVec3::ZERO, IVec3::new(8, 0, 0), 8));
+        assert!(!in_lod_disk(IVec3::ZERO, IVec3::new(8, 0, 8), 8));
     }
 }

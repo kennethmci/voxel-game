@@ -1,9 +1,10 @@
-//! Concentric LOD ring streaming.
+//! Concentric circular LOD ring streaming.
 //!
 //! [`LodWorldManager`] assigns every chunk column within `lod3_radius` of the
-//! [`StreamingCenter`] a target [`LodLevel`] by Chebyshev distance
-//! (`0..=6` Lod0, `7..=14` Lod1, `15..=30` Lod2, `31..=48` Lod3) and keeps the
-//! rendered set converged onto that plan:
+//! [`StreamingCenter`] a target [`LodLevel`] by circular Euclidean disk radius
+//! (`0..=8` Lod0, `9..=16` Lod1, `17..=30` Lod2, `31..=48` Lod3; see
+//! [`voxel_core::lod::in_lod_disk`]) and keeps the rendered set converged onto
+//! that plan:
 //!
 //! * Coarse (Lod1–Lod3) grids are generated and meshed on the
 //!   `AsyncComputeTaskPool` under a per-frame task budget, prioritized by
@@ -27,7 +28,7 @@ use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 
 use voxel_core::chunk::Chunk;
-use voxel_core::lod::{ChunkOverrideMap, LodChunk, LodLevel};
+use voxel_core::lod::{column_distance_sq, in_lod_disk, ChunkOverrideMap, LodChunk, LodLevel};
 use voxel_core::mesher::{self, ChunkMesh, LodMeshOptions, PaddedLodGrid};
 use voxel_core::terrain::TerrainConfig;
 use voxel_core::types::CHUNK_SIZE;
@@ -36,7 +37,11 @@ use crate::material::VoxelLightMaterial;
 use crate::player::SKY_COLOR;
 use crate::world_sync::{BlockAssets, ChunkEntities, SharedWorld, StreamingCenter, TerrainStream};
 
-/// Ring radii in chunks (Chebyshev distance from the streaming center).
+/// Default full-detail (`Lod0`) disk radius in chunks.
+pub const DEFAULT_LOD0_RADIUS: i32 = 8;
+
+/// Circular ring radii in chunks (Euclidean XZ disk around the streaming
+/// center; see [`in_lod_disk`]).
 #[derive(Resource, Clone, Debug)]
 pub struct LodConfig {
     pub lod0_radius: i32,
@@ -47,21 +52,26 @@ pub struct LodConfig {
 
 impl Default for LodConfig {
     fn default() -> Self {
-        Self { lod0_radius: 6, lod1_radius: 14, lod2_radius: 30, lod3_radius: 48 }
+        Self {
+            lod0_radius: DEFAULT_LOD0_RADIUS,
+            lod1_radius: 16,
+            lod2_radius: 30,
+            lod3_radius: 48,
+        }
     }
 }
 
 impl LodConfig {
-    /// Target level for a chunk column at Chebyshev distance `d`; `None`
-    /// beyond the outer ring (everything there is unloaded).
-    pub fn level_at(&self, d: i32) -> Option<LodLevel> {
-        if d <= self.lod0_radius {
+    /// Target level for `coord` relative to `center`; `None` beyond the outer
+    /// circular ring (everything there is unloaded).
+    pub fn level_at(&self, center: IVec3, coord: IVec3) -> Option<LodLevel> {
+        if in_lod_disk(center, coord, self.lod0_radius) {
             Some(LodLevel::Lod0)
-        } else if d <= self.lod1_radius {
+        } else if in_lod_disk(center, coord, self.lod1_radius) {
             Some(LodLevel::Lod1)
-        } else if d <= self.lod2_radius {
+        } else if in_lod_disk(center, coord, self.lod2_radius) {
             Some(LodLevel::Lod2)
-        } else if d <= self.lod3_radius {
+        } else if in_lod_disk(center, coord, self.lod3_radius) {
             Some(LodLevel::Lod3)
         } else {
             None
@@ -98,7 +108,7 @@ impl LodMeshSig {
         let mut same_mask = 0u8;
         let mut skirt_mask = 0u8;
         for (i, &delta) in SIDE_DELTAS.iter().enumerate() {
-            if let Some(nlevel) = cfg.level_at(ring_distance(center, coord + delta)) {
+            if let Some(nlevel) = cfg.level_at(center, coord + delta) {
                 if nlevel == level {
                     same_mask |= 1 << i;
                 } else if (nlevel as u8) < (level as u8) {
@@ -171,11 +181,6 @@ pub fn build(app: &mut App, config: LodConfig, terrain: TerrainConfig) {
     );
 }
 
-/// Chebyshev distance of `coord` from `center` in the chunk XZ plane.
-fn ring_distance(center: IVec3, coord: IVec3) -> i32 {
-    (coord.x - center.x).abs().max((coord.z - center.z).abs())
-}
-
 /// Recomputes the ring plan around [`StreamingCenter`] and converges onto it:
 /// retire coarse chunks whose Lod0 mesh just arrived, drop chunks outside all
 /// rings, and queue level changes / new chunks within the task budget.
@@ -196,7 +201,7 @@ fn plan_lod_transitions(
         .keys()
         .copied()
         .filter(|&coord| {
-            cfg.level_at(ring_distance(center, coord)) == Some(LodLevel::Lod0)
+            cfg.level_at(center, coord) == Some(LodLevel::Lod0)
                 && chunk_entities.map.contains_key(&coord)
         })
         .collect();
@@ -214,7 +219,7 @@ fn plan_lod_transitions(
         .rendered
         .keys()
         .copied()
-        .filter(|&c| cfg.level_at(ring_distance(center, c)).is_none())
+        .filter(|&c| cfg.level_at(center, c).is_none())
         .collect();
     for coord in outside {
         if let Some(entity) = mgr.entities.remove(&coord) {
@@ -228,13 +233,12 @@ fn plan_lod_transitions(
     // 3. Coarse ring: queue builds for new coords, level changes, AND boundary
     //    signature changes (a chunk staying at the same level whose neighbor
     //    ring shifted needs its halos/skirts rebuilt or it will leave missing
-    //    side walls along the new seam), closest first, within the task budget.
+    //    side walls along the new seam), radially closest first, within budget.
     let mut queue: Vec<(i32, IVec3, LodMeshSig)> = Vec::new();
     for dz in -cfg.lod3_radius..=cfg.lod3_radius {
         for dx in -cfg.lod3_radius..=cfg.lod3_radius {
             let coord = center + IVec3::new(dx, 0, dz);
-            let d = dx.abs().max(dz.abs());
-            let Some(level) = cfg.level_at(d) else { continue };
+            let Some(level) = cfg.level_at(center, coord) else { continue };
             if level == LodLevel::Lod0 {
                 continue; // Lod0 is terrain-streamed; step 1 retires its stand-in
             }
@@ -245,10 +249,10 @@ fn plan_lod_transitions(
             if mgr.rendered_sig.get(&coord) == Some(&sig) {
                 continue;
             }
-            queue.push((d, coord, sig));
+            queue.push((column_distance_sq(center, coord), coord, sig));
         }
     }
-    queue.sort_by_key(|(d, _, _)| *d);
+    queue.sort_by_key(|(d2, _, _)| *d2);
     let budget = COARSE_TASK_BUDGET.saturating_sub(mgr.inflight.load(Ordering::Relaxed));
     for (_, coord, sig) in queue.into_iter().take(budget) {
         queue_coarse_build(&mut mgr, &world, coord, sig);
@@ -381,7 +385,7 @@ fn receive_lod_meshes(
         mgr.pending.remove(&coord);
         // Discard completions that became irrelevant while in flight (moved
         // outside all rings, or already covered by a live Lod0 mesh).
-        match mgr.config.level_at(ring_distance(center, coord)) {
+        match mgr.config.level_at(center, coord) {
             None => continue,
             Some(LodLevel::Lod0) if chunk_entities.map.contains_key(&coord) => continue,
             _ => {}
@@ -425,12 +429,11 @@ fn unload_far_lod0(
     let r = mgr.config.lod0_radius;
     let mut world = world.0.lock().unwrap();
     for coord in world.chunk_coords() {
-        let d = ring_distance(center, coord);
-        if d <= r {
+        if in_lod_disk(center, coord, r) {
             continue;
         }
         let coarse_ready = mgr.rendered.contains_key(&coord);
-        let outside_all = mgr.config.level_at(d).is_none();
+        let outside_all = mgr.config.level_at(center, coord).is_none();
         if !coarse_ready && !outside_all {
             continue; // keep Lod0 until plan_lod_transitions puts coarse up
         }
@@ -472,7 +475,7 @@ fn sync_lod_fog(
     let detail_start = lod0_edge * 0.22;
     let detail_end = (lod0_edge - chunk).max(detail_start + 1.0);
     let edge = mgr.config.lod3_radius as f32 * chunk;
-    let (start, end) = (edge * 0.55, edge * 0.98);
+    let (start, end) = (edge * 0.42, (edge - 2.5 * chunk).max(edge * 0.85));
     let color = SKY_COLOR.to_linear();
     if mat.fog_start != start
         || mat.fog_end != end
@@ -495,18 +498,19 @@ mod tests {
     #[test]
     fn mesh_sig_changes_when_streaming_center_shifts_boundary() {
         let cfg = LodConfig::default();
-        // At center (0, 0), (-16, 0) is interior Lod2 (d=16, +X neighbor (-15, 0) is d=15 Lod2).
-        let coord = IVec3::new(-16, 0, 0);
+        // At center (0, 0), (-18, 0) is interior Lod2 (d=18 > lod1_radius=16,
+        // +X neighbor (-17, 0) is d=17 Lod2).
+        let coord = IVec3::new(-18, 0, 0);
         let before = LodMeshSig::for_coord(&cfg, IVec3::ZERO, coord, LodLevel::Lod2);
-        assert!(before.same_level(0), "+X neighbor (-15,0) is same-level Lod2 at center (0,0)");
+        assert!(before.same_level(0), "+X neighbor (-17,0) is same-level Lod2 at center (0,0)");
         assert!(!before.skirts()[0], "no +X skirt while interior");
 
-        // Moving center to (-1, 0) promotes (-15, 0) to Lod1 (d=14) while (-16, 0)
-        // stays Lod2 (d=15): signature MUST change so (-16, 0) rebuilds with an
+        // Moving center to (-1, 0) promotes (-17, 0) to Lod1 (d=16) while (-18, 0)
+        // stays Lod2 (d=17): signature MUST change so (-18, 0) rebuilds with an
         // exposed, skirted +X wall instead of keeping its culled interior mesh.
         let after = LodMeshSig::for_coord(&cfg, IVec3::new(-1, 0, 0), coord, LodLevel::Lod2);
         assert_ne!(before, after);
-        assert!(!after.same_level(0), "+X neighbor (-15,0) is no longer Lod2");
+        assert!(!after.same_level(0), "+X neighbor (-17,0) is no longer Lod2");
         assert!(after.skirts()[0], "+X side now faces finer Lod1 ring and needs skirt");
     }
 
@@ -514,10 +518,11 @@ mod tests {
     fn mesh_sig_same_level_and_skirt_masks_are_disjoint() {
         let cfg = LodConfig::default();
         let center = IVec3::new(-2, 0, 3);
+        let mut saw_dual_skirt_corner = false;
         for dz in -cfg.lod3_radius..=cfg.lod3_radius {
             for dx in -cfg.lod3_radius..=cfg.lod3_radius {
                 let coord = center + IVec3::new(dx, 0, dz);
-                let Some(level) = cfg.level_at(ring_distance(center, coord)) else { continue };
+                let Some(level) = cfg.level_at(center, coord) else { continue };
                 if level == LodLevel::Lod0 {
                     continue;
                 }
@@ -527,7 +532,14 @@ mod tests {
                     0,
                     "side cannot simultaneously cull as same-level and emit a skirt at {coord:?}"
                 );
+                if sig.skirt_mask.count_ones() == 2 {
+                    saw_dual_skirt_corner = true;
+                }
             }
         }
+        assert!(
+            saw_dual_skirt_corner,
+            "circular ring staircase steps must flag both inward faces for skirts"
+        );
     }
 }
