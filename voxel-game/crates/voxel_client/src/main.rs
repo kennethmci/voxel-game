@@ -27,6 +27,10 @@ fn main() {
     let cli_day_length = arg_val(&args, "--day-length").and_then(|s| s.parse::<f32>().ok());
     let cli_cloud_quality =
         arg_val(&args, "--cloud-quality").and_then(sky::CloudQuality::parse);
+    let cli_lod_quality =
+        arg_val(&args, "--lod-quality").and_then(lod_manager::LodQuality::parse);
+    let cli_stream_quality =
+        arg_val(&args, "--stream-quality").and_then(world_sync::StreamQuality::parse);
 
     let mut app = App::new();
     app.add_plugins(
@@ -55,7 +59,15 @@ fn main() {
     } else if smoke_lod {
         smoke_test::build_lod(&mut app, seed);
     } else {
-        build_interactive(&mut app, seed, cli_time, cli_day_length, cli_cloud_quality);
+        build_interactive(
+            &mut app,
+            seed,
+            cli_time,
+            cli_day_length,
+            cli_cloud_quality,
+            cli_lod_quality,
+            cli_stream_quality,
+        );
     }
     app.run();
 }
@@ -77,16 +89,25 @@ fn build_interactive(
     cli_time: Option<f32>,
     cli_day_length: Option<f32>,
     cli_cloud_quality: Option<sky::CloudQuality>,
+    cli_lod_quality: Option<lod_manager::LodQuality>,
+    cli_stream_quality: Option<world_sync::StreamQuality>,
 ) {
     let config = TerrainConfig { seed, ..default() };
     let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
-    let lod = lod_manager::LodConfig::default();
+    let lod = match cli_lod_quality {
+        Some(q) => lod_manager::LodConfig::from_quality(q),
+        None => lod_manager::LodConfig::default(),
+    };
     world_sync::build(
         app,
         voxel_core::world::VoxelWorld::new(),
         Some(generator.clone()),
         lod.lod0_radius,
     );
+    // `--stream-quality low|medium|high` — the settings-screen seam, CLI form.
+    if let Some(q) = cli_stream_quality {
+        app.world_mut().resource_mut::<world_sync::StreamConfig>().quality = q;
+    }
     if std::env::var("VOXEL_NO_LOD").is_err() {
         lod_manager::build(app, lod, generator);
     }

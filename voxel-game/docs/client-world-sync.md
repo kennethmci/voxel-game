@@ -17,6 +17,7 @@ material and the day-night cycle are registered by whoever owns the world.
 | `ChunkEntities` | `HashMap<IVec3, Entity>` — one mesh entity per chunk, updated in place |
 | `BlockAssets` | the shared `Handle<VoxelLightMaterial>` (see rendering-and-assets.md) |
 | `StreamingCenter` | chunk coord terrain streaming orbits (player system writes it) |
+| `StreamConfig` | `quality: StreamQuality` (`Low`/`Medium`/`High` = ×0.5/×1/×2 on every per-frame pipeline budget; `Medium` = the shipped values) — the settings-screen seam for streaming smoothness vs load speed |
 | `TerrainStream` | `Arc<TerrainGenerator>` + `radius` (= Lod0 radius) + `y_chunks` (vertical chunk range `0..=y_chunk_max`) + `generated: HashSet` + cached per-column `col_bounds` + inflight counter + `mpsc` of `(IVec3, Option<Vec<CellData>>)`; `forget(coord)` drops a coord from `generated` so the LOD manager can re-stream a chunk after releasing its Lod0 memory; `is_quiet()` = no generation task in flight (smoke gate) |
 
 ## System order (Update)
@@ -99,8 +100,12 @@ on the mesh would just cost memory. Indices via
   owns its `Arc<Mutex<VoxelWorld>>` clone and holds the lock for a single
   bounded insert). Main-thread phases never block on more than one such insert.
 - Per-frame budgets (`STREAM_SPAWN_BUDGET`, `SNAPSHOT_BUDGET`,
-  `MESH_APPLY_BUDGET`, `COARSE_APPLY_BUDGET`) cap every receive path so bursts
-  of arrivals spread across frames instead of spiking one.
+  `MESH_APPLY_BUDGET`, `COARSE_TASK_BUDGET`, `COARSE_APPLY_BUDGET`) cap every
+  receive path so bursts of arrivals spread across frames instead of spiking
+  one. The constants are Medium-reference values scaled by
+  `StreamConfig::quality` (`StreamQuality::scaled`): Low halves them
+  (smoother frames, slower load), High doubles them (faster load, chunkier
+  frames). CLI form: `--stream-quality low|medium|high`.
 - `std::sync::mpsc::Receiver` isn't Sync → `Mutex` wrapper in the resources.
 - `cargo run --release -p voxel_core --example bench_stream` prints per-stage
   streaming costs (generate / relight / snapshot / mesh) for a Lod0 disk.

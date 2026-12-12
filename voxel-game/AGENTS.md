@@ -107,7 +107,10 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
 - Cloud raymarch quality: `CloudQuality::{Low,Medium,High}` presets (march /
   self-shadow step counts, Medium default) ride a uniform into
   `clouds.wesl` — the settings-screen seam is `CloudConfig::quality`;
-  `--cloud-quality low|medium|high` on the CLI.
+  `--cloud-quality low|medium|high` on the CLI. Same pattern for draw
+  distance (`lod_manager::LodQuality` → `LodConfig` radii, `--lod-quality`)
+  and streaming budgets (`world_sync::StreamQuality` → `StreamConfig` scales
+  all five per-frame budgets ×0.5/×1/×2, `--stream-quality`).
 - `AssetPlugin::file_path` is baked from `env!("CARGO_MANIFEST_DIR")` in
   `main.rs` — do NOT remove it. Without it, launching `./target/debug/
   voxel_client` directly can't find `assets/shaders/voxel_light.wesl`, and

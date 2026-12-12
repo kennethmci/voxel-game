@@ -34,15 +34,55 @@ use voxel_core::terrain::TerrainGenerator;
 use voxel_core::types::CHUNK_SIZE;
 
 use crate::material::VoxelLightMaterial;
-use crate::world_sync::{BlockAssets, ChunkEntities, SharedWorld, StreamingCenter, TerrainStream};
+use crate::world_sync::{BlockAssets, ChunkEntities, SharedWorld, StreamingCenter, StreamConfig, TerrainStream};
 
 /// Default full-detail (`Lod0`) disk radius in chunks.
 pub const DEFAULT_LOD0_RADIUS: i32 = 8;
+
+/// LOD draw-distance presets — the settings-screen seam. `apply_quality`
+/// overwrites the ring radii from the preset; everything downstream (Lod0
+/// stream radius, fog band, detail fade) derives from the radii, so writing
+/// this one knob retunes the whole draw distance with no recompile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LodQuality {
+    /// 6/12/22/34 — fewer chunks drawn and streamed, for weak GPUs.
+    Low,
+    /// 8/16/30/48 — the shipped default.
+    Medium,
+    /// 10/20/40/64 — deepest view, most chunks.
+    High,
+}
+
+impl LodQuality {
+    /// Ring radii in chunks: `[lod0, lod1, lod2, lod3]`.
+    pub fn radii(self) -> [i32; 4] {
+        match self {
+            Self::Low => [6, 12, 22, 34],
+            Self::Medium => [8, 16, 30, 48],
+            Self::High => [10, 20, 40, 64],
+        }
+    }
+
+    /// Parse the `--lod-quality low|medium|high` CLI value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
 
 /// Circular ring radii in chunks (Euclidean XZ disk around the streaming
 /// center; see [`in_lod_disk`]).
 #[derive(Resource, Clone, Debug)]
 pub struct LodConfig {
+    /// The preset these radii came from (settings-screen display; write via
+    /// [`LodConfig::apply_quality`] so radii and label stay in sync). Not
+    /// read by the runtime (radii are the source of truth) — settings seam.
+    #[allow(dead_code)]
+    pub quality: LodQuality,
     pub lod0_radius: i32,
     pub lod1_radius: i32,
     pub lod2_radius: i32,
@@ -51,16 +91,24 @@ pub struct LodConfig {
 
 impl Default for LodConfig {
     fn default() -> Self {
-        Self {
-            lod0_radius: DEFAULT_LOD0_RADIUS,
-            lod1_radius: 16,
-            lod2_radius: 30,
-            lod3_radius: 48,
-        }
+        Self::from_quality(LodQuality::Medium)
     }
 }
 
 impl LodConfig {
+    /// Build the ring radii from a quality preset.
+    pub fn from_quality(q: LodQuality) -> Self {
+        let [r0, r1, r2, r3] = q.radii();
+        Self { quality: q, lod0_radius: r0, lod1_radius: r1, lod2_radius: r2, lod3_radius: r3 }
+    }
+
+    /// Retune the radii from `q` in place (the settings-screen write path;
+    /// unused until the settings screen exists).
+    #[allow(dead_code)]
+    pub fn apply_quality(&mut self, q: LodQuality) {
+        *self = Self::from_quality(q);
+    }
+
     /// Target level for `coord` relative to `center`; `None` beyond the outer
     /// circular ring (everything there is unloaded).
     pub fn level_at(&self, center: IVec3, coord: IVec3) -> Option<LodLevel> {
@@ -78,6 +126,7 @@ impl LodConfig {
     }
 }
 
+/// Medium-reference coarse budgets (scaled by `StreamQuality::scaled`).
 /// Max concurrent background coarse (Lod1..Lod3) meshing tasks.
 const COARSE_TASK_BUDGET: usize = 16;
 
@@ -235,6 +284,7 @@ fn plan_lod_transitions(
     mut mgr: ResMut<LodWorldManager>,
     world: Res<SharedWorld>,
     chunk_entities: Res<ChunkEntities>,
+    streams: Res<StreamConfig>,
     mut commands: Commands,
 ) {
     let center = center.0;
@@ -321,7 +371,9 @@ fn plan_lod_transitions(
         }
     }
     queue.sort_by_key(|(d2, _, _)| *d2);
-    let budget = COARSE_TASK_BUDGET.saturating_sub(mgr.inflight.load(Ordering::Relaxed));
+    let budget = streams.quality
+        .scaled(COARSE_TASK_BUDGET)
+        .saturating_sub(mgr.inflight.load(Ordering::Relaxed));
     for (_, coord, sig) in queue.into_iter().take(budget) {
         queue_coarse_build(&mut mgr, &world, coord, sig);
     }
@@ -464,6 +516,7 @@ fn receive_lod_meshes(
     center: Res<StreamingCenter>,
     chunk_entities: Res<ChunkEntities>,
     mut mgr: ResMut<LodWorldManager>,
+    streams: Res<StreamConfig>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<BlockAssets>,
@@ -472,7 +525,7 @@ fn receive_lod_meshes(
     let drained: Vec<LodDone> = {
         let rx = mgr.rx.lock().unwrap();
         let mut drained = Vec::new();
-        for _ in 0..COARSE_APPLY_BUDGET {
+        for _ in 0..streams.quality.scaled(COARSE_APPLY_BUDGET) {
             let Ok(item) = rx.try_recv() else { break };
             drained.push(item);
         }

@@ -116,6 +116,14 @@ clipped at `cy = 0`:
 chevrons and cut ~21% of total chunks (the fog-buried diagonal corners) while
 pushing Lod0 35% further out (`~272` world units).
 
+**Draw-distance quality (settings-screen seam):** `LodQuality::{Low, Medium,
+High}` presets — radii `6/12/22/34`, `8/16/30/48` (default), `10/20/40/64` —
+applied via `LodConfig::from_quality` / `apply_quality`. Because the stream
+radius, fog band, and detail fade all derive from the radii, this one knob
+retunes the whole draw distance (Low ≈ 2× fps in the ground view). CLI form:
+`--lod-quality low|medium|high`. The coarse task/apply budgets scale with
+`world_sync::StreamQuality` (see `client-world-sync.md`).
+
 Each rendered coarse chunk records its `LodMeshSig` (level + 6-bit same-level
 mask: bits 0–3 horizontal neighbors, bit 4 = a `+Y` stack position exists,
 bit 5 = a `-Y` one does + 4-bit finer-ring skirt mask). When

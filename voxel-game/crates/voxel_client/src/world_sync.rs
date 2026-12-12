@@ -63,6 +63,56 @@ impl Default for MeshChannel {
 #[derive(Resource)]
 pub struct StreamingCenter(pub IVec3);
 
+/// Streaming-pipeline quality presets — the settings-screen seam. Scales the
+/// per-frame chunk pipeline budgets (generation spawns, dirty snapshots,
+/// mesh applications). Low = smoother frames but slower world load; High =
+/// faster load with chunkier frames. Medium reproduces the shipped values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamQuality {
+    Low,
+    Medium,
+    High,
+}
+
+impl StreamQuality {
+    fn scale(self) -> f32 {
+        match self {
+            Self::Low => 0.5,
+            Self::Medium => 1.0,
+            Self::High => 2.0,
+        }
+    }
+
+    /// Scale a Medium-reference budget (always at least 1).
+    pub fn scaled(self, medium: usize) -> usize {
+        ((medium as f32) * self.scale()).round().max(1.0) as usize
+    }
+
+    /// Parse the `--stream-quality low|medium|high` CLI value.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+/// Holds the streaming quality; inserted by [`build`], written by the CLI now
+/// and the settings screen later.
+#[derive(Resource, Clone, Debug)]
+pub struct StreamConfig {
+    pub quality: StreamQuality,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self { quality: StreamQuality::Medium }
+    }
+}
+
+/// Medium-reference budgets; every one is scaled by `StreamQuality::scaled`.
 /// Max terrain chunk-generation tasks spawned per frame (sorted closest
 /// first) so rapid flight over mountains never spikes frame time.
 const STREAM_SPAWN_BUDGET: usize = 24;
@@ -113,6 +163,7 @@ pub fn build(
     app.insert_resource(SharedWorld(Arc::new(Mutex::new(world))))
         .init_resource::<MeshChannel>()
         .init_resource::<ChunkEntities>()
+        .init_resource::<StreamConfig>()
         .add_systems(Startup, setup_block_assets)
         .add_systems(Update, (queue_dirty_chunks, receive_meshes).chain());
     if let Some(generator) = terrain {
@@ -167,6 +218,7 @@ pub(crate) fn setup_block_assets(
 fn stream_terrain(
     world: Res<SharedWorld>,
     center: Res<StreamingCenter>,
+    streams: Res<StreamConfig>,
     mut stream: ResMut<TerrainStream>,
 ) {
     let (radius, center) = (stream.radius, center.0);
@@ -199,7 +251,10 @@ fn stream_terrain(
     // Closest columns first so the ground under the player lands before the
     // distant ring, and cap per-frame spawns to keep frame time flat.
     candidates.sort_by_key(|(d2, _)| *d2);
-    for (_, coord) in candidates.into_iter().take(STREAM_SPAWN_BUDGET) {
+    for (_, coord) in candidates
+        .into_iter()
+        .take(streams.quality.scaled(STREAM_SPAWN_BUDGET))
+    {
         stream.generated.insert(coord);
         let generator = stream.generator.clone();
         let tx = stream.tx.clone();
@@ -273,9 +328,14 @@ impl TerrainStream {
 /// meshing task for each. Dirty flags clear at snapshot time; later edits
 /// re-dirty and re-mesh. The task also converts to a Bevy `Mesh` so the main
 /// thread never walks vertex attributes.
-fn queue_dirty_chunks(world: Res<SharedWorld>, channel: ResMut<MeshChannel>) {
+fn queue_dirty_chunks(
+    world: Res<SharedWorld>,
+    channel: ResMut<MeshChannel>,
+    streams: Res<StreamConfig>,
+) {
     let mut world = world.0.lock().unwrap();
-    for coord in world.dirty_chunk_coords().into_iter().take(SNAPSHOT_BUDGET) {
+    let budget = streams.quality.scaled(SNAPSHOT_BUDGET);
+    for coord in world.dirty_chunk_coords().into_iter().take(budget) {
         let padded = Arc::new(PaddedChunk::from_world(&world, coord));
         world.clear_dirty(coord);
         let tx = channel.tx.clone();
@@ -294,13 +354,15 @@ fn queue_dirty_chunks(world: Res<SharedWorld>, channel: ResMut<MeshChannel>) {
 /// arrivals.
 pub fn receive_meshes(
     channel: ResMut<MeshChannel>,
+    streams: Res<StreamConfig>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<BlockAssets>,
     mut entities: ResMut<ChunkEntities>,
 ) {
+    let budget = streams.quality.scaled(MESH_APPLY_BUDGET);
     let rx = channel.rx.lock().unwrap();
-    for _ in 0..MESH_APPLY_BUDGET {
+    for _ in 0..budget {
         let Ok((coord, mesh)) = rx.try_recv() else { break };
         let handle = meshes.add(mesh);
         let origin = IVec3::new(
