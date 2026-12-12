@@ -4,6 +4,7 @@
 //! `--smoke-test-lod` the LOD-ring distance-horizon harness; otherwise the
 //! interactive viewer starts (terrain + player arrive in Phase 4).
 
+mod ambient_fx;
 mod atmosphere;
 mod debris;
 mod hud;
@@ -188,6 +189,7 @@ fn build_interactive(
     atmosphere::add_time_controls(app);
     player::build(app);
     hud::build(app);
+    ambient_fx::build(app);
     add_shot_hook(app);
 
     // CLI time overrides (`--time 0.26`, `--day-length 60`). Under

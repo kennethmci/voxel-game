@@ -169,6 +169,20 @@ impl VegLodManager {
         }
         false
     }
+
+    /// Collects tree trunk colliders within `radius_chunks` of `center` (used
+    /// by `ambient_fx` to anchor canopy-edge rain drips and drifting leaves).
+    pub fn nearby_trees(&self, center: IVec3, radius_chunks: i32) -> Vec<TreeCollider> {
+        let mut out = Vec::new();
+        for dz in -radius_chunks..=radius_chunks {
+            for dx in -radius_chunks..=radius_chunks {
+                if let Some(cols) = self.tree_colliders.get(&(center.x + dx, center.z + dz)) {
+                    out.extend_from_slice(cols);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Recomputes the vegetation disk plan around [`StreamingCenter`]: retire
