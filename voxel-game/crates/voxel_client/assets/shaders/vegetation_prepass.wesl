@@ -24,16 +24,25 @@ struct VegetationMaterial {
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VegetationMaterial;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var veg_sprites: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var veg_sampler: sampler;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
     @location(2) light: vec4<f32>,
     @location(3) tint: vec4<f32>,
+    @location(4) uv: vec2<f32>,
+};
+
+struct PrepassOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) light_a: f32,
+    @location(1) uv: vec2<f32>,
 };
 
 @vertex
-fn vertex(vertex: Vertex) -> @builtin(position) vec4<f32> {
+fn vertex(vertex: Vertex) -> PrepassOutput {
     let world_from_local = get_world_from_local(vertex.instance_index);
     var wp = (world_from_local * vec4<f32>(vertex.position, 1.0)).xyz;
     let cam = view_bindings::view.world_position.xyz;
@@ -53,5 +62,20 @@ fn vertex(vertex: Vertex) -> @builtin(position) vec4<f32> {
     var pos = view_bindings::view.clip_from_world * vec4<f32>(wp, 1.0);
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
     pos.z = min(pos.z, 1.0);
-    return pos;
+    var out: PrepassOutput;
+    out.clip_position = pos;
+    out.light_a = vertex.light.a;
+    out.uv = vertex.uv;
+    return out;
+}
+
+@fragment
+fn fragment(input: PrepassOutput) {
+    if (input.light_a > 0.5) {
+        let layer = max(i32(input.light_a + 0.5) - 1, 0);
+        let tex = textureSampleLevel(veg_sprites, veg_sampler, input.uv, layer, 0.0);
+        if (tex.a < 0.5) {
+            discard;
+        }
+    }
 }

@@ -79,6 +79,11 @@ pub struct VegetationMaterial {
     /// Downward ground bounce (mirrored from `VoxelLightMaterial`).
     #[uniform(0)]
     pub ground_bounce: Vec4,
+    /// 7-layer 16x16 alpha-cutout sprite array for Minecraft-style crossed
+    /// grass and wildflower cards.
+    #[texture(1, dimension = "2d_array")]
+    #[sampler(2)]
+    pub sprites: Handle<Image>,
 }
 
 impl Material for VegetationMaterial {
@@ -90,9 +95,14 @@ impl Material for VegetationMaterial {
         VEGETATION_SHADER.into()
     }
 
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Mask(0.5)
+    }
+
     /// Close-range vegetation casts directional shadows and participates in the
-    /// camera `DepthPrepass` using a matching prepass vertex shader so swayed
-    /// leaves and blades agree bit-for-bit with the main opaque pass.
+    /// camera `DepthPrepass` using a matching prepass vertex + cutout fragment
+    /// shader so swayed leaves and crossed sprite blades agree bit-for-bit
+    /// with the main opaque pass.
     fn enable_prepass() -> bool {
         true
     }
@@ -105,9 +115,13 @@ impl Material for VegetationMaterial {
         VEGETATION_PREPASS_SHADER.into()
     }
 
-    /// Rebuild the vertex buffer layout from exactly the four attributes the
-    /// shader reads (position, normal, color, VegTint). Runs for the main
-    /// pass AND the shadow prepass pipeline.
+    fn prepass_fragment_shader() -> ShaderRef {
+        VEGETATION_PREPASS_SHADER.into()
+    }
+
+    /// Rebuild the vertex buffer layout from the five attributes the shader
+    /// reads (position, normal, color, VegTint, UV0) and disable back-face
+    /// culling so crossed 2D grass/flower quads render from both sides.
     fn specialize(
         _pipeline: &MaterialPipeline,
         descriptor: &mut RenderPipelineDescriptor,
@@ -119,8 +133,10 @@ impl Material for VegetationMaterial {
             Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
             Mesh::ATTRIBUTE_COLOR.at_shader_location(2),
             ATTRIBUTE_VEG_TINT.at_shader_location(3),
+            Mesh::ATTRIBUTE_UV_0.at_shader_location(4),
         ])?;
         descriptor.vertex.buffers = vec![vertex_layout];
+        descriptor.primitive.cull_mode = None;
         Ok(())
     }
 }
@@ -180,6 +196,7 @@ pub fn sync_vegetation_material(
         wind: Vec4::new(wind_dir.x, wind_dir.y, wind_strength, veg.grass_fade_end()),
         sky_zenith: block.map_or(Vec4::new(0.2, 0.2, 0.25, 1.0), |b| b.sky_zenith),
         ground_bounce: block.map_or(Vec4::new(0.05, 0.045, 0.04, 1.0), |b| b.ground_bounce),
+        sprites: mat.sprites.clone(),
     };
     if *mat != want {
         *mat = want;

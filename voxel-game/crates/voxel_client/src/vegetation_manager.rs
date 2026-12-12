@@ -116,7 +116,12 @@ pub fn build(
 
 /// Creates the shared vegetation material. Neutral defaults; every field is
 /// overwritten by `sync_vegetation_material` on the first frame.
-fn setup_veg_assets(mut commands: Commands, mut materials: ResMut<Assets<VegetationMaterial>>) {
+fn setup_veg_assets(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<VegetationMaterial>>,
+) {
+    let sprites = images.add(crate::textures::veg_sprite_texture_array());
     let material = materials.add(VegetationMaterial {
         sun_color: LinearRgba::WHITE,
         torch_color: LinearRgba::WHITE,
@@ -126,6 +131,7 @@ fn setup_veg_assets(mut commands: Commands, mut materials: ResMut<Assets<Vegetat
         wind: Vec4::new(1.0, 0.0, 0.15, 0.0),
         sky_zenith: Vec4::new(0.2, 0.2, 0.25, 1.0),
         ground_bounce: Vec4::new(0.05, 0.045, 0.04, 1.0),
+        sprites,
     });
     commands.insert_resource(VegAssets { material });
 }
@@ -454,6 +460,10 @@ pub fn to_bevy_veg_mesh(vm: &vegetation::VegMesh) -> Mesh {
     mesh.insert_attribute(
         ATTRIBUTE_VEG_TINT,
         vm.vertices.iter().map(|v| v.tint).collect::<Vec<[f32; 4]>>(),
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vm.vertices.iter().map(|v| v.uv).collect::<Vec<[f32; 2]>>(),
     );
     mesh.insert_indices(Indices::U32(vm.indices.clone()));
     mesh

@@ -1303,10 +1303,16 @@ fn stamp_instance(
 pub struct VegVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
-    /// `[sky * ao, blocklight * ao, sway_weight, grass_fade_flag]`.
+    /// `[sky * ao, blocklight * ao, sway_weight, sprite_id]` where `sprite_id`
+    /// is `0.0` for solid 3D micro-voxels (trees/shrubs) and `1.0..=7.0` for
+    /// Minecraft-style crossed 2D sprite quads (grass/flowers; also triggers
+    /// the VegLod0 grass distance shrink since `sprite_id > 0.5`).
     pub color: [f32; 4],
-    /// `[r, g, b]` baked albedo (palette × shade × tint) + height above base.
+    /// `[r, g, b]` baked albedo (or per-instance tint multiplier for sprites)
+    /// + height above base.
     pub tint: [f32; 4],
+    /// Texture coordinates for crossed 2D sprite quads (`[0, 0]` on 3D voxels).
+    pub uv: [f32; 2],
 }
 
 /// A chunk's batched vegetation mesh: ALL micro-voxel foliage in one
@@ -1344,26 +1350,89 @@ pub fn mesh_chunk_vegetation(
         if !lod.keeps(inst.kind) {
             continue;
         }
-        let tpl = lib.template(inst.kind, inst.variant, lod);
-        if tpl.is_empty() {
-            continue;
-        }
         let (sy, cy) = inst.yaw.sin_cos();
         let s = inst.scale;
         let ox = inst.x - origin.x as f32;
         let oz = inst.z - origin.z as f32;
         let oy = (inst.y - origin.y) as f32;
+        let wx = inst.x.floor() as i32;
+        let wz = inst.z.floor() as i32;
+
+        // Ground cover (grass tufts & wildflowers) renders as Minecraft-style
+        // crossed 2D sprite quads: 2 intersecting diagonal cards (8 verts,
+        // 4 tris total) instead of 80-200 micro-voxel triangles. Still sways
+        // in wind (top verts sway=1, base sway=0) and shrinks at VegLod0 edge.
+        if inst.kind.is_ground_cover() {
+            let (sky0, blk0) = light_of(IVec3::new(wx, inst.y, wz));
+            let sky = sky0 as f32 / 15.0;
+            let blk = blk0 as f32 / 15.0;
+            let sprite_id = match inst.kind {
+                VegKind::GrassTuft => 1.0 + (inst.variant % 4) as f32,
+                VegKind::Wildflower => 5.0 + (inst.variant % 3) as f32,
+                _ => 1.0,
+            };
+            let (half_w, h) = match inst.kind {
+                VegKind::GrassTuft => (0.44 * s, 0.80 * s),
+                _ => (0.36 * s, 0.72 * s),
+            };
+            let tint_rgb = [inst.tint[0], inst.tint[1], inst.tint[2]];
+            // Two quads rotated +/-45 deg around Y (then by instance yaw).
+            let angles = [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4];
+            for &a in &angles {
+                let (sa, ca) = (inst.yaw + a).sin_cos();
+                let dx = half_w * ca;
+                let dz = half_w * sa;
+                let base = out.vertices.len() as u32;
+                let n = [0.0, 1.0, 0.0];
+                // Bottom-left, bottom-right, top-right, top-left
+                out.vertices.push(VegVertex {
+                    position: [ox - dx, oy, oz - dz],
+                    normal: n,
+                    color: [sky * 0.82, blk * 0.82, 0.0, sprite_id],
+                    tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 0.0],
+                    uv: [0.0, 1.0],
+                });
+                out.vertices.push(VegVertex {
+                    position: [ox + dx, oy, oz + dz],
+                    normal: n,
+                    color: [sky * 0.82, blk * 0.82, 0.0, sprite_id],
+                    tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 0.0],
+                    uv: [1.0, 1.0],
+                });
+                out.vertices.push(VegVertex {
+                    position: [ox + dx, oy + h, oz + dz],
+                    normal: n,
+                    color: [sky, blk, 1.0, sprite_id],
+                    tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], h],
+                    uv: [1.0, 0.0],
+                });
+                out.vertices.push(VegVertex {
+                    position: [ox - dx, oy + h, oz - dz],
+                    normal: n,
+                    color: [sky, blk, 1.0, sprite_id],
+                    tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], h],
+                    uv: [0.0, 0.0],
+                });
+                out.indices.extend_from_slice(&[
+                    base, base + 1, base + 2,
+                    base, base + 2, base + 3,
+                ]);
+            }
+            continue;
+        }
+
+        let tpl = lib.template(inst.kind, inst.variant, lod);
+        if tpl.is_empty() {
+            continue;
+        }
         let arch_h = tpl.height.max(0.001);
         // Center the template on its base point so yaw rotation pivots the
-        // tree/tuft around its trunk, not a grid corner.
+        // tree/shrub around its trunk, not a grid corner.
         let half_x = tpl.extent[0] * 0.5;
         let half_z = tpl.extent[2] * 0.5;
         // Base light at the surface cell, crown light at the archetype top.
-        let wx = inst.x.floor() as i32;
-        let wz = inst.z.floor() as i32;
         let (sky0, blk0) = light_of(IVec3::new(wx, inst.y, wz));
         let (sky1, blk1) = light_of(IVec3::new(wx, inst.y + arch_h as i32, wz));
-        let grass_flag = if inst.kind.is_ground_cover() { 1.0 } else { 0.0 };
         let base = out.vertices.len() as u32;
         out.vertices.reserve(tpl.vertices.len());
         for v in &tpl.vertices {
@@ -1388,13 +1457,14 @@ pub fn mesh_chunk_vegetation(
             out.vertices.push(VegVertex {
                 position,
                 normal,
-                color: [sky, blk, v.sway, grass_flag],
+                color: [sky, blk, v.sway, 0.0],
                 tint: [
                     rgb[0] * shade * inst.tint[0],
                     rgb[1] * shade * inst.tint[1],
                     rgb[2] * shade * inst.tint[2],
                     v.height * s,
                 ],
+                uv: [0.0, 0.0],
             });
         }
         for &i in &tpl.indices {
@@ -1705,7 +1775,7 @@ mod tests {
         for v in &mesh.vertices {
             assert!((0.0..=1.0).contains(&v.color[0]) && (0.0..=1.0).contains(&v.color[1]));
             assert!((0.0..=1.0).contains(&v.color[2]));
-            assert!(v.color[3] == 0.0 || v.color[3] == 1.0);
+            assert!((0.0..=7.0).contains(&v.color[3]));
             saw_grass_flag |= v.color[3] > 0.5;
             saw_sway |= v.color[2] > 0.5;
             assert!(v.tint[0] >= 0.0 && v.tint[1] >= 0.0 && v.tint[2] >= 0.0);

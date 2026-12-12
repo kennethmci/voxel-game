@@ -581,3 +581,107 @@ pub fn moon_icon_image() -> Image {
     image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor::nearest());
     image
 }
+
+/// 7-layer 16x16 Minecraft-style alpha-cutout sprite texture array for crossed
+/// 2D grass & wildflower cards:
+///   0..=3: varied grass tufts (short, tall, lush fern, wild seed-head)
+///   4: yellow dandelion, 5: red poppy, 6: lavender bellflower.
+pub fn veg_sprite_texture_array() -> Image {
+    const S: u32 = 16;
+    const LAYERS: u32 = 7;
+    let mut data = vec![0u8; (S * S * 4 * LAYERS) as usize];
+
+    let set_px = |buf: &mut [u8], layer: u32, x: i32, y: i32, rgba: [u8; 4]| {
+        if x < 0 || y < 0 || x >= S as i32 || y >= S as i32 {
+            return;
+        }
+        let idx = ((layer * S * S + y as u32 * S + x as u32) * 4) as usize;
+        buf[idx..idx + 4].copy_from_slice(&rgba);
+    };
+
+    // Draw one curved pixel-art grass blade from base `(bx, 15)` upward `h` px
+    // leaning by `lean` pixels at the tip.
+    let draw_blade = |buf: &mut [u8], layer: u32, bx: f32, h: i32, lean: f32, dark: [u8; 4], tip: [u8; 4]| {
+        for step in 0..h {
+            let t = step as f32 / (h.max(1) as f32);
+            let x = (bx + lean * t * t).round() as i32;
+            let y = 15 - step;
+            let col = [
+                (dark[0] as f32 + (tip[0] as f32 - dark[0] as f32) * t) as u8,
+                (dark[1] as f32 + (tip[1] as f32 - dark[1] as f32) * t) as u8,
+                (dark[2] as f32 + (tip[2] as f32 - dark[2] as f32) * t) as u8,
+                255,
+            ];
+            set_px(buf, layer, x, y, col);
+        }
+    };
+
+    let g_dark = [36, 92, 30, 255];
+    let g_mid = [58, 134, 42, 255];
+    let g_tip = [96, 168, 56, 255];
+    let g_lush_dark = [28, 78, 28, 255];
+    let g_lush_tip = [82, 158, 52, 255];
+
+    // Layer 0: Short crisp grass tuft
+    for &(bx, h, lean) in &[(3.0, 7, -1.8), (5.0, 10, -1.2), (7.0, 9, 0.3), (9.0, 11, 1.4), (11.0, 8, 2.0), (13.0, 6, 1.5)] {
+        draw_blade(&mut data, 0, bx, h, lean, g_dark, g_tip);
+    }
+
+    // Layer 1: Tall swaying meadow grass
+    for &(bx, h, lean) in &[(2.0, 10, -1.8), (4.0, 13, -2.2), (6.0, 15, -0.8), (8.0, 14, 1.0), (10.0, 15, 2.0), (12.0, 11, 2.2), (14.0, 8, 1.5)] {
+        draw_blade(&mut data, 1, bx, h, lean, g_dark, g_tip);
+    }
+
+    // Layer 2: Lush fern-like clump
+    for &(bx, h, lean) in &[(3.0, 9, -2.5), (5.0, 12, -2.0), (7.0, 13, -0.5), (8.0, 14, 0.5), (10.0, 12, 2.0), (12.0, 9, 2.5)] {
+        draw_blade(&mut data, 2, bx, h, lean, g_lush_dark, g_lush_tip);
+        draw_blade(&mut data, 2, bx + 1.0, (h - 2).max(3), lean * 0.8, g_lush_dark, g_mid);
+    }
+
+    // Layer 3: Wild grass with warm golden seed tips
+    for &(bx, h, lean) in &[(3.0, 11, -1.6), (6.0, 14, -0.6), (8.0, 13, 0.9), (11.0, 12, 1.8), (13.0, 9, 2.0)] {
+        draw_blade(&mut data, 3, bx, h, lean, g_dark, g_mid);
+    }
+    for &(sx, sy) in &[(5, 2), (5, 3), (9, 3), (12, 4)] {
+        set_px(&mut data, 3, sx, sy, [175, 162, 82, 255]);
+    }
+
+    // Layers 4..=6: Wildflowers (stem + small leaves + pixel-art blossom)
+    let flower_specs: [(u32, [u8; 4], [u8; 4]); 3] = [
+        (4, [240, 200, 38, 255], [255, 232, 110, 255]),  // yellow dandelion
+        (5, [215, 38, 36, 255], [250, 95, 72, 255]),     // red poppy
+        (6, [152, 112, 224, 255], [198, 168, 250, 255]), // lavender bellflower
+    ];
+    for (layer, petal, center) in flower_specs {
+        draw_blade(&mut data, layer, 5.0, 6, -1.6, g_dark, g_mid);
+        draw_blade(&mut data, layer, 10.0, 6, 1.6, g_dark, g_mid);
+        draw_blade(&mut data, layer, 7.5, 11, 0.4, g_dark, g_mid);
+        set_px(&mut data, layer, 6, 10, g_mid);
+        set_px(&mut data, layer, 9, 9, g_mid);
+        for &(dx, dy) in &[(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1)] {
+            set_px(&mut data, layer, 8 + dx, 5 + dy, petal);
+        }
+        set_px(&mut data, layer, 8, 5, center);
+    }
+
+    let mut image = Image::new_fill(
+        Extent3d {
+            width: S,
+            height: S,
+            depth_or_array_layers: LAYERS,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 0],
+        TextureFormat::Rgba8UnormSrgb,
+        default(),
+    );
+    image.data = Some(data);
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Nearest,
+        min_filter: ImageFilterMode::Nearest,
+        ..ImageSamplerDescriptor::nearest()
+    });
+    image
+}

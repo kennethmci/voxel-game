@@ -46,6 +46,8 @@ struct VegetationMaterial {
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: VegetationMaterial;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var veg_sprites: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var veg_sampler: sampler;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
@@ -53,6 +55,7 @@ struct Vertex {
     @location(1) normal: vec3<f32>,
     @location(2) light: vec4<f32>,
     @location(3) tint: vec4<f32>,
+    @location(4) uv: vec2<f32>,
 };
 
 struct VertexOutput {
@@ -61,6 +64,7 @@ struct VertexOutput {
     @location(1) world_position: vec3<f32>,
     @location(2) normal: vec3<f32>,
     @location(3) tint: vec4<f32>,
+    @location(4) uv: vec2<f32>,
 };
 
 @vertex
@@ -92,6 +96,7 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     out.normal = normalize((world_from_local * vec4<f32>(vertex.normal, 0.0)).xyz);
     out.light = vertex.light;
     out.tint = vertex.tint;
+    out.uv = vertex.uv;
     return out;
 }
 
@@ -101,10 +106,24 @@ struct FragmentInput {
     @location(1) world_position: vec3<f32>,
     @location(2) normal: vec3<f32>,
     @location(3) tint: vec4<f32>,
+    @location(4) uv: vec2<f32>,
 };
 
 @fragment
 fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
+    // Minecraft-style crossed 2D sprite cards (grass & wildflowers): sample
+    // the 16x16 pixel-art sprite array and alpha-cutout transparent pixels.
+    // Trees & shrubs carry `light.a == 0` and use flat baked micro-voxel tint.
+    var albedo_rgb = input.tint.rgb;
+    if (input.light.a > 0.5) {
+        let layer = max(i32(input.light.a + 0.5) - 1, 0);
+        let tex = textureSampleLevel(veg_sprites, veg_sampler, input.uv, layer, 0.0);
+        if (tex.a < 0.5) {
+            discard;
+        }
+        albedo_rgb = tex.rgb * input.tint.rgb;
+    }
+
     let n = normalize(input.normal);
     let cam = view_bindings::view.world_position.xyz;
     let dist = distance(input.world_position, cam);
@@ -152,7 +171,7 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let indirect = hemi * sky;
     let block_term = material.torch_color.rgb * pow(input.light.g, 1.15);
 
-    var color = vec4<f32>(input.tint.rgb * (lit + indirect + block_term), 1.0);
+    var color = vec4<f32>(albedo_rgb * (lit + indirect + block_term), 1.0);
 
     // Linear distance fog matching the block material's band (pushed in by
     // `sync_vegetation_material` from the LOD ring fog) so trees dissolve into
