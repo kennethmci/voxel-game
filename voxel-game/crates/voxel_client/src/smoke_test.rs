@@ -276,13 +276,7 @@ fn place_lod_diorama(
     if *done {
         return;
     }
-    let mut world = world.0.write().unwrap();
-    if !world.is_loaded(IVec3::ZERO) {
-        return;
-    }
-    *done = true;
     let gen = &scene.generator;
-
     // Surface height under the S x S footprint of a block anchored at (x, z).
     let footprint_top = |x: i32, z: i32, s: i32| -> i32 {
         let mut h = i32::MIN;
@@ -293,11 +287,21 @@ fn place_lod_diorama(
         }
         h
     };
+    let h4 = footprint_top(8, 8, 4);
+    let h2 = footprint_top(13, 8, 2);
+    let max_y = (h4 + 4).max(h2 + 2);
+    let top_cy = max_y.div_euclid(voxel_core::types::CHUNK_SIZE as i32);
 
-    let h = footprint_top(8, 8, 4);
-    world.place_block(IVec3::new(8, h + 1, 8), 1, BlockSize::S4).unwrap();
-    let h = footprint_top(13, 8, 2);
-    world.place_block(IVec3::new(13, h + 1, 8), 4, BlockSize::S2).unwrap();
+    let mut world = world.0.write().unwrap();
+    for cy in 0..=top_cy {
+        if !world.is_loaded(IVec3::new(0, cy, 0)) {
+            return;
+        }
+    }
+    *done = true;
+
+    world.place_block(IVec3::new(8, h4 + 1, 8), 1, BlockSize::S4).unwrap();
+    world.place_block(IVec3::new(13, h2 + 1, 8), 4, BlockSize::S2).unwrap();
     for x in 16..20 {
         let h = footprint_top(x, 8, 1);
         world.place_block(IVec3::new(x, h + 1, 8), 3, BlockSize::S1).unwrap();
