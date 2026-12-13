@@ -259,11 +259,10 @@ fn spawn_ambient_fx(
         AmbientCameraFx,
     ));
 
-    let empty_world = meshes.add(build_mesh(Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     commands.spawn((
-        Mesh3d(empty_world),
         MeshMaterial3d(material.clone()),
         Transform::IDENTITY,
+        Visibility::Hidden,
         NoFrustumCulling,
         AmbientWorldFx,
     ));
@@ -325,7 +324,8 @@ fn refresh_world_fx(
     center: Option<Res<StreamingCenter>>,
     veg: Option<Res<VegLodManager>>,
     world: Option<Res<SharedWorld>>,
-    mut fx_q: Query<&mut Mesh3d, With<AmbientWorldFx>>,
+    mut commands: Commands,
+    mut fx_q: Query<(Entity, &mut Visibility), With<AmbientWorldFx>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut timer: Local<f32>,
     mut last_sig: Local<(IVec3, usize, usize)>,
@@ -338,11 +338,13 @@ fn refresh_world_fx(
     *timer = 0.6;
 
     let Some(center) = center else { return };
-    let Ok(mut mesh_handle) = fx_q.single_mut() else { return };
+    let Ok((fx_entity, mut fx_vis)) = fx_q.single_mut() else { return };
 
     let trees = veg.as_deref().map_or_else(Vec::new, |v| v.nearby_trees(center.0, 2));
 
-    // Scan nearby loaded chunks (radius 1 around center) for Lantern/Glowstone emitters.
+    // Scan nearby player-modified chunks (radius 1 around center) for Lantern/Glowstone
+    // emitters. Unmodified procedural terrain never generates emitters, so skipping them
+    // avoids scanning >1M cells on the main thread every 0.6s.
     let mut emitters: Vec<Vec3> = Vec::new();
     if let Some(world) = world {
         let w = world.read_timed();
@@ -351,7 +353,7 @@ fn refresh_world_fx(
             if (coord.x - center.0.x).abs() > 1 || (coord.z - center.0.z).abs() > 1 {
                 continue;
             }
-            let Some(chunk) = w.chunk(coord) else { continue };
+            let Some(chunk) = w.chunk(coord).filter(|c| c.modified) else { continue };
             let ox = coord.x * cs;
             let oy = coord.y * cs;
             let oz = coord.z * cs;
@@ -456,5 +458,13 @@ fn refresh_world_fx(
         }
     }
 
-    mesh_handle.0 = meshes.add(build_mesh(positions, corners, infos, indices));
+    if positions.is_empty() {
+        *fx_vis = Visibility::Hidden;
+        commands.entity(fx_entity).remove::<Mesh3d>();
+    } else {
+        *fx_vis = Visibility::Inherited;
+        commands
+            .entity(fx_entity)
+            .insert(Mesh3d(meshes.add(build_mesh(positions, corners, infos, indices))));
+    }
 }

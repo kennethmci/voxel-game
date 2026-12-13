@@ -309,15 +309,45 @@ fn queue_veg_build(mgr: &mut VegLodManager, key: (i32, i32), level: VegLodLevel,
                     .collect::<Vec<_>>()
             });
             let veg = if level == VegLodLevel::VegLod0 {
-                let world = world.read().unwrap();
+                // Pre-sample world light under a brief shared read lock, then
+                // release the lock BEFORE running `mesh_chunk_vegetation` so
+                // heavy vegetation stamping never blocks writers (which would
+                // in turn stall main-thread readers on write-preferring RwLocks).
+                let light_cache: HashMap<IVec3, (u8, u8)> = {
+                    let mut map = HashMap::with_capacity(instances.len() * 2);
+                    let world = world.read().unwrap();
+                    let sample = |cell: IVec3| match world.get_light(cell) {
+                        Some(l) => (l.skylight(), l.blocklight()),
+                        None => (voxel_core::chunk::MAX_LIGHT, 0),
+                    };
+                    for inst in &instances {
+                        if !level.keeps(inst.kind) {
+                            continue;
+                        }
+                        let wx = inst.x.floor() as i32;
+                        let wz = inst.z.floor() as i32;
+                        let base = IVec3::new(wx, inst.y, wz);
+                        map.entry(base).or_insert_with(|| sample(base));
+                        if !inst.kind.is_ground_cover() {
+                            let tpl = archetypes.template(inst.kind, inst.variant, level);
+                            if !tpl.is_empty() {
+                                let crown = IVec3::new(wx, inst.y + tpl.height.max(0.001) as i32, wz);
+                                map.entry(crown).or_insert_with(|| sample(crown));
+                            }
+                        }
+                    }
+                    map
+                };
                 vegetation::mesh_chunk_vegetation(
                     origin,
                     &instances,
                     level,
                     &archetypes,
-                    &|cell| match world.get_light(cell) {
-                        Some(l) => (l.skylight(), l.blocklight()),
-                        None => (voxel_core::chunk::MAX_LIGHT, 0),
+                    &|cell| {
+                        light_cache
+                            .get(&cell)
+                            .copied()
+                            .unwrap_or((voxel_core::chunk::MAX_LIGHT, 0))
                     },
                 )
             } else {
