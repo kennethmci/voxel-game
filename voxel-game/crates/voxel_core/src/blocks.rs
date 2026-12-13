@@ -57,6 +57,15 @@ pub const fn is_collidable(id: BlockId) -> bool {
     is_opaque(id)
 }
 
+/// `true` when `id` is a natural terrain material that contours smoothly via
+/// Surface Nets (`GRASS`, `DIRT`, `SAND`, `STONE`, `CLIFF_ROCK`, `SNOW`).
+/// Man-made/architectural blocks (`WOOD`, `LANTERN`, `GLOWSTONE`) and
+/// multi-scale (`2×2`, `4×4`) placements remain crisp in the greedy mesher.
+#[inline]
+pub const fn is_smooth_terrain(id: BlockId) -> bool {
+    matches!(id, STONE | DIRT | GRASS | SNOW | CLIFF_ROCK | SAND)
+}
+
 /// How much light a cell of `id` absorbs per cell of travel: `0` for air,
 /// `2` for water (sunlight dims `-2` per cell of depth), `15` for opaque
 /// solids (light never passes). Values `1..=14` are passable with that step

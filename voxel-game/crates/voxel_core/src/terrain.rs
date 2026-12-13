@@ -255,10 +255,8 @@ impl TerrainGenerator {
 
     /// The full height pipeline for one column: domain warp → continent /
     /// erosion / ridge fields → spline remap → erosion terracing → clamp.
-    fn raw(&self, x: i32, z: i32) -> RawColumn {
+    fn raw_f64(&self, fx: f64, fz: f64) -> RawColumn {
         let c = &self.config;
-        let fx = f64::from(x);
-        let fz = f64::from(z);
         // Domain warp: bend the sampling grid so mountain chains curve
         // organically instead of aligning to the grid axes.
         let wx = fx + self.warp.get([fx * WARP_FREQUENCY, fz * WARP_FREQUENCY]) * c.warp_amplitude;
@@ -291,6 +289,49 @@ impl TerrainGenerator {
             ridge,
             erosion,
         }
+    }
+
+    fn raw(&self, x: i32, z: i32) -> RawColumn {
+        self.raw_f64(f64::from(x), f64::from(z))
+    }
+
+    /// Continuous deterministic surface height at any floating-point world
+    /// coordinate `(x, z)` (used by Surface Nets for smooth slopes and by
+    /// slope-anchored 3D vegetation/detail scatter).
+    #[inline]
+    pub fn surface_height_f32(&self, x: f32, z: f32) -> f32 {
+        self.raw_f64(f64::from(x), f64::from(z)).height as f32
+    }
+
+    /// Continuous deterministic height + strata surface material ID at `(x, z)`.
+    /// Evaluates the slope via central differences at `radius` world units.
+    pub fn surface_height_and_material_f32(&self, x: f32, z: f32, radius: f32) -> (f32, u16) {
+        let fx = f64::from(x);
+        let fz = f64::from(z);
+        let r = f64::from(radius.max(0.5));
+        let raw = self.raw_f64(fx, fz);
+        let dx = (self.raw_f64(fx + r, fz).height - self.raw_f64(fx - r, fz).height) / (2.0 * r);
+        let dz = (self.raw_f64(fx, fz + r).height - self.raw_f64(fx, fz - r).height) / (2.0 * r);
+        let slope = (dx * dx + dz * dz).sqrt() as f32;
+        let h_i32 = raw.height.round() as i32;
+        let sample = ColumnSample {
+            height: h_i32,
+            slope,
+            continent: raw.continent,
+            ridge: raw.ridge,
+            erosion: raw.erosion,
+            biome: BiomeKind::default(),
+        };
+        let mat = self.surface_material(&sample);
+        (raw.height as f32, mat)
+    }
+
+    /// High-frequency deterministic 3D micro-detail noise in `[-1, 1]` for
+    /// 0.5 m near-field rock/soil micro-displacement.
+    #[inline]
+    pub fn micro_detail_3d(&self, x: f32, y: f32, z: f32) -> f32 {
+        self.overhang
+            .get([f64::from(x) * 0.22, f64::from(y) * 0.22, f64::from(z) * 0.22]) as f32
     }
 
     /// Deterministic surface height (y of the topmost solid cell) at the

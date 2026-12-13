@@ -82,7 +82,7 @@ impl PaddedChunk {
 
     /// `true` when the neighbor chunk along `dir` was loaded at snapshot time.
     #[inline]
-    fn has_neighbor(&self, dir: FaceDir) -> bool {
+    pub fn has_neighbor(&self, dir: FaceDir) -> bool {
         let i = match dir {
             FaceDir::Px => 0,
             FaceDir::Nx => 1,
@@ -764,7 +764,22 @@ pub fn mesh_padded(padded: &PaddedChunk) -> ChunkMesh {
     mesh_padded_pass(padded, Pass::Opaque)
 }
 
+/// Meshes only crisp (non-smooth-terrain or multi-scale `S2`/`S4`) blocks in
+/// `padded`. Natural 1×1 terrain cells are omitted so they can be rendered by
+/// [`crate::surface_nets`] without z-fighting; crisp blocks cull only against
+/// other crisp blocks so slopes meeting a building never expose holes.
+pub fn mesh_padded_crisp(padded: &PaddedChunk) -> ChunkMesh {
+    mesh_padded_pass_inner(padded, Pass::Opaque, true)
+}
+
 fn mesh_padded_pass(padded: &PaddedChunk, pass: Pass) -> ChunkMesh {
+    mesh_padded_pass_inner(padded, pass, false)
+}
+
+fn mesh_padded_pass_inner(padded: &PaddedChunk, pass: Pass, crisp_only: bool) -> ChunkMesh {
+    let is_crisp_cell = |c: CellData| -> bool {
+        blocks::is_opaque(c.block_id) && (!blocks::is_smooth_terrain(c.block_id) || c.size > 1)
+    };
     let recess = if pass == Pass::Water { WATER_TOP_RECESS } else { 0.0 };
     let mut mesh = ChunkMesh::default();
     // Reused per plane: corner light for every exposed cell of the plane.
@@ -795,9 +810,13 @@ fn mesh_padded_pass(padded: &PaddedChunk, pass: Pass) -> ChunkMesh {
                     p[face.u_axis] = u;
                     p[face.v_axis] = v;
                     let cell = padded.get(p + IVec3::ONE);
-                    if pass.owns(cell.block_id)
-                        && !pass.occludes(padded.get(p + IVec3::ONE + n).block_id)
-                    {
+                    let neighbor = padded.get(p + IVec3::ONE + n);
+                    let emit = if crisp_only {
+                        is_crisp_cell(cell) && !is_crisp_cell(neighbor)
+                    } else {
+                        pass.owns(cell.block_id) && !pass.occludes(neighbor.block_id)
+                    };
+                    if emit {
                         ids[v as usize * CHUNK_SIZE + u as usize] = cell.block_id;
                         exposed = true;
                     }
