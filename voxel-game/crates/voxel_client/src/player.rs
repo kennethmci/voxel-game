@@ -367,7 +367,7 @@ pub(crate) fn apply_movement(
     let Ok((mut player, mut transform)) = players.single_mut() else {
         return;
     };
-    let world = world.lock_timed();
+    let world = world.read_timed();
     let gamepad = gamepads.iter().next();
     let pad = |button: GamepadButton| {
         gamepad.is_some_and(|g| g.digital().pressed(button))
@@ -594,7 +594,7 @@ fn selection_gizmo(
         return;
     };
     let dir = t.forward().as_vec3();
-    let world = world.lock_timed();
+    let world = world.read_timed();
     if let Some(hit) = raycast::raycast(&world, t.translation, dir, 8.0) {
         let extent = hit.block_size.extent() as f32;
         // Center of the whole block, nudged out along the struck face so the
@@ -663,7 +663,7 @@ fn block_interaction(
         return;
     };
     let dir = t.forward().as_vec3();
-    let mut world = world.0.lock().unwrap();
+    let mut world = world.write_timed();
     if breaking {
         if let Some(hit) = raycast::raycast(&world, t.translation, dir, 8.0) {
             let total = hits_to_break(hit.block_size);

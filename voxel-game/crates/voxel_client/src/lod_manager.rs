@@ -418,7 +418,7 @@ fn queue_coarse_build(
     }
     .or_else(|| mgr.overrides.lock().unwrap().cached(coord, level));
     let live: Option<Chunk> = if cached.is_none() {
-        world.lock_timed().chunk(coord).filter(|c| c.modified).cloned()
+        world.read_timed().chunk(coord).filter(|c| c.modified).cloned()
     } else {
         None
     };
@@ -622,16 +622,27 @@ fn unload_far_lod0(
     let _p = crate::profiler::scope(crate::profiler::Feature::LodUnload);
     let center = center.0;
     let r = mgr.config.lod0_radius;
-    let mut world = world.lock_timed();
-    for coord in world.chunk_coords() {
-        if in_lod_disk(center, coord, r) {
-            continue;
-        }
-        let coarse_ready = mgr.rendered.contains_key(&coord);
-        let outside_all = mgr.config.level_at(center, coord).is_none();
-        if !coarse_ready && !outside_all {
-            continue; // keep Lod0 until plan_lod_transitions puts coarse up
-        }
+    // Scan under a cheap shared read lock first; only take the exclusive write
+    // lock when there are actually chunks ready to unload.
+    let to_unload: Vec<IVec3> = {
+        let w = world.read_timed();
+        w.chunk_coords()
+            .into_iter()
+            .filter(|&coord| {
+                if in_lod_disk(center, coord, r) {
+                    return false;
+                }
+                let coarse_ready = mgr.rendered.contains_key(&coord);
+                let outside_all = mgr.config.level_at(center, coord).is_none();
+                coarse_ready || outside_all
+            })
+            .collect()
+    };
+    if to_unload.is_empty() {
+        return;
+    }
+    let mut world = world.write_timed();
+    for coord in to_unload {
         if world.chunk(coord).is_some_and(|c| c.modified) {
             if let Some(chunk) = world.chunk(coord) {
                 let lod1 = LodChunk::from_chunk(chunk, LodLevel::Lod1);

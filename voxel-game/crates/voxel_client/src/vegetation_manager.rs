@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -57,7 +57,7 @@ pub struct VegLodManager {
     pub config: VegLodConfig,
     generator: Arc<TerrainGenerator>,
     archetypes: Arc<VegArchetypeLibrary>,
-    world: Arc<Mutex<VoxelWorld>>,
+    world: Arc<RwLock<VoxelWorld>>,
     /// Columns currently on screen: key -> rendered level.
     pub rendered: HashMap<(i32, i32), VegLodLevel>,
     /// One render entity per column; its `Mesh3d` is swapped on level changes
@@ -82,7 +82,7 @@ pub fn build(
     app: &mut App,
     config: VegLodConfig,
     generator: Arc<TerrainGenerator>,
-    world: Arc<Mutex<VoxelWorld>>,
+    world: Arc<RwLock<VoxelWorld>>,
 ) {
     crate::vegetation::build(app);
     let (tx, rx) = mpsc::channel();
@@ -220,7 +220,7 @@ fn plan_veg_lod(
     //    its column's vegetation (mined surface / buried tuft / chopped trunk).
     let mut edited_cols: HashSet<(i32, i32)> = HashSet::new();
     {
-        let world = world.lock_timed();
+        let world = world.read_timed();
         for coord in world.chunk_coords() {
             if !voxel_core::lod::in_lod_disk(center, coord, cfg.lod2_radius) {
                 continue;
@@ -296,7 +296,7 @@ fn queue_veg_build(mgr: &mut VegLodManager, key: (i32, i32), level: VegLodLevel,
             );
             let column = IVec3::new(key.0, 0, key.1);
             let cleared = if edited {
-                let world = world.lock().unwrap();
+                let world = world.read().unwrap();
                 compute_cleared(&world, &generator, key)
             } else {
                 HashSet::new()
@@ -309,7 +309,7 @@ fn queue_veg_build(mgr: &mut VegLodManager, key: (i32, i32), level: VegLodLevel,
                     .collect::<Vec<_>>()
             });
             let veg = if level == VegLodLevel::VegLod0 {
-                let world = world.lock().unwrap();
+                let world = world.read().unwrap();
                 vegetation::mesh_chunk_vegetation(
                     origin,
                     &instances,

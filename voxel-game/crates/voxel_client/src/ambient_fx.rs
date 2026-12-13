@@ -345,7 +345,7 @@ fn refresh_world_fx(
     // Scan nearby loaded chunks (radius 1 around center) for Lantern/Glowstone emitters.
     let mut emitters: Vec<Vec3> = Vec::new();
     if let Some(world) = world {
-        let w = world.lock_timed();
+        let w = world.read_timed();
         let cs = CHUNK_SIZE as i32;
         for coord in w.chunk_coords() {
             if (coord.x - center.0.x).abs() > 1 || (coord.z - center.0.z).abs() > 1 {

@@ -870,7 +870,7 @@ fn update_rain_heightmap(
     let cell = IVec2::new(pos.x.floor() as i32, pos.z.floor() as i32);
     let origin = cell - IVec2::splat(OCCLUSION_SIZE / 2);
     let heights = {
-        let world = world.lock_timed();
+        let world = world.read_timed();
         if occ.origin == origin && !window_chunks_dirty(&world, origin, OCCLUSION_SIZE) {
             return;
         }

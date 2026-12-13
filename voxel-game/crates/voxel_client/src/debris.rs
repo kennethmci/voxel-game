@@ -143,7 +143,7 @@ fn debris_physics(
     mut q: Query<(Entity, &mut Debris, &mut Transform, &MeshMaterial3d<StandardMaterial>)>,
 ) {
     let dt = time.delta_secs().min(0.05);
-    let world = world.0.lock().unwrap();
+    let world = world.read_timed();
     for (entity, mut d, mut t, material) in &mut q {
         d.life += dt;
         if d.life > MAX_LIFE {

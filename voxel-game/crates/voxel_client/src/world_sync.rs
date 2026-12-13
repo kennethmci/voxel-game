@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
@@ -23,24 +23,44 @@ use crate::material::{self, VoxelLightMaterial};
 use crate::textures;
 
 /// Shared world handle so mesh tasks never hold a Bevy resource lock.
+/// Uses `RwLock` so main-thread readers (`player`, `lod_plan`, `veg_plan`,
+/// `stream_terrain`) and background read tasks (`PaddedChunk` snapshots,
+/// `VegLod0` lighting queries) run concurrently without blocking each other.
 #[derive(Resource)]
-pub struct SharedWorld(pub Arc<Mutex<VoxelWorld>>);
+pub struct SharedWorld(pub Arc<RwLock<VoxelWorld>>);
 
 impl SharedWorld {
-    /// Acquires the world mutex and records wait time in `WorldLockWait` when
-    /// profiling is active.
+    /// Acquires a shared read lock and records wait time in `WorldLockWait`
+    /// when profiling is active.
     #[inline]
-    pub fn lock_timed(&self) -> std::sync::MutexGuard<'_, VoxelWorld> {
+    pub fn read_timed(&self) -> std::sync::RwLockReadGuard<'_, VoxelWorld> {
         if crate::profiler::is_enabled() {
             let t0 = std::time::Instant::now();
-            let guard = self.0.lock().unwrap();
+            let guard = self.0.read().unwrap();
             crate::profiler::record_ns(
                 crate::profiler::Feature::WorldLockWait,
                 t0.elapsed().as_nanos() as u64,
             );
             guard
         } else {
-            self.0.lock().unwrap()
+            self.0.read().unwrap()
+        }
+    }
+
+    /// Acquires an exclusive write lock and records wait time in
+    /// `WorldLockWait` when profiling is active.
+    #[inline]
+    pub fn write_timed(&self) -> std::sync::RwLockWriteGuard<'_, VoxelWorld> {
+        if crate::profiler::is_enabled() {
+            let t0 = std::time::Instant::now();
+            let guard = self.0.write().unwrap();
+            crate::profiler::record_ns(
+                crate::profiler::Feature::WorldLockWait,
+                t0.elapsed().as_nanos() as u64,
+            );
+            guard
+        } else {
+            self.0.write().unwrap()
         }
     }
 }
@@ -163,6 +183,9 @@ pub struct TerrainStream {
     col_bounds: HashMap<(i32, i32), i32>,
     /// Tasks spawned but not yet delivered (used by the LOD smoke gate).
     inflight: Arc<AtomicUsize>,
+    /// Active background `insert_chunk` writer tasks (capped at 1 so writers
+    /// never form a convoy that starves main-thread readers).
+    insert_inflight: Arc<AtomicUsize>,
     tx: mpsc::Sender<(IVec3, Option<Vec<CellData>>)>,
     rx: Mutex<mpsc::Receiver<(IVec3, Option<Vec<CellData>>)>>,
 }
@@ -181,7 +204,7 @@ pub fn build(
     crate::atmosphere::build(app);
     crate::lighting::build(app);
     crate::weather::build(app);
-    app.insert_resource(SharedWorld(Arc::new(Mutex::new(world))))
+    app.insert_resource(SharedWorld(Arc::new(RwLock::new(world))))
         .init_resource::<MeshChannel>()
         .init_resource::<ChunkEntities>()
         .init_resource::<StreamConfig>()
@@ -197,6 +220,7 @@ pub fn build(
             generated: HashSet::new(),
             col_bounds: HashMap::new(),
             inflight: Arc::new(AtomicUsize::new(0)),
+            insert_inflight: Arc::new(AtomicUsize::new(0)),
             tx,
             rx: Mutex::new(rx),
         });
@@ -270,7 +294,7 @@ fn stream_terrain(
     if !stream.is_changed() && *settled == Some((center, radius)) {
         return;
     }
-    let world = world.lock_timed();
+    let world = world.read_timed();
     let mut candidates: Vec<(i32, IVec3)> = Vec::new();
     for dz in -radius..=radius {
         for dx in -radius..=radius {
@@ -337,16 +361,33 @@ fn stream_terrain(
 /// lightless chunk.
 fn receive_terrain(world: Res<SharedWorld>, stream: Res<TerrainStream>) {
     let _p = crate::profiler::scope(crate::profiler::Feature::TerrainReceive);
+    // Keep at most one background writer task in flight so `insert_chunk`
+    // write locks never pile up into a convoy that stalls main-thread readers.
+    if stream.insert_inflight.load(Ordering::Relaxed) > 0 {
+        return;
+    }
+    let mut batch: Vec<(IVec3, Vec<CellData>)> = Vec::with_capacity(2);
+    {
+        let rx = stream.rx.lock().unwrap();
+        while batch.len() < 2 {
+            let Ok((coord, cells)) = rx.try_recv() else { break };
+            if let Some(cells) = cells {
+                batch.push((coord, cells));
+            }
+        }
+    }
+    if batch.is_empty() {
+        return;
+    }
     let shared = world.0.clone();
-    let rx = stream.rx.lock().unwrap();
-    while let Ok((coord, cells)) = rx.try_recv() {
-        let Some(cells) = cells else {
-            continue; // AllAir: never inserted, never meshed.
-        };
-        let world = shared.clone();
-        AsyncComputeTaskPool::get()
-            .spawn(async move {
-                let mut world = world.lock().unwrap();
+    let insert_inflight = stream.insert_inflight.clone();
+    insert_inflight.fetch_add(1, Ordering::Relaxed);
+    AsyncComputeTaskPool::get()
+        .spawn(async move {
+            for (coord, cells) in batch {
+                // Acquire and release per chunk so readers can interleave
+                // between inserts without waiting for the whole batch.
+                let mut world = shared.write().unwrap();
                 world.insert_chunk(Chunk::with_cells(coord, cells));
                 let neighbors: Vec<IVec3> = [
                     coord + IVec3::new(1, 0, 0),
@@ -360,9 +401,10 @@ fn receive_terrain(world: Res<SharedWorld>, stream: Res<TerrainStream>) {
                 .filter(|&n| world.is_loaded(n))
                 .collect();
                 world.mark_dirty(&neighbors);
-            })
-            .detach();
-    }
+            }
+            insert_inflight.fetch_sub(1, Ordering::Relaxed);
+        })
+        .detach();
 }
 
 impl TerrainStream {
@@ -372,30 +414,51 @@ impl TerrainStream {
         self.generated.remove(&coord);
     }
 
-    /// `true` when no generation task is in flight (LOD smoke gate).
+    /// `true` when no generation or insertion task is in flight (LOD smoke gate).
     pub fn is_quiet(&self) -> bool {
         self.inflight.load(Ordering::Relaxed) == 0
+            && self.insert_inflight.load(Ordering::Relaxed) == 0
     }
 }
 
-/// Snapshots up to `SNAPSHOT_BUDGET` dirty chunks and spawns a background
-/// meshing task for each. Dirty flags clear at snapshot time; later edits
-/// re-dirty and re-mesh. The task also converts to a Bevy `Mesh` so the main
-/// thread never walks vertex attributes.
+/// Claims up to `SNAPSHOT_BUDGET` dirty chunks and spawns a background
+/// snapshot + meshing task for each. Dirty flags clear immediately on the main
+/// thread; the expensive 34³ `PaddedChunk::from_world` copy runs on the compute
+/// pool under a shared `RwLock::read()` so it never stalls the main thread.
 fn queue_dirty_chunks(
     world: Res<SharedWorld>,
     channel: ResMut<MeshChannel>,
     streams: Res<StreamConfig>,
 ) {
     let _p = crate::profiler::scope(crate::profiler::Feature::MeshQueue);
-    let mut world = world.lock_timed();
     let budget = streams.quality.scaled(SNAPSHOT_BUDGET);
-    for coord in world.dirty_chunk_coords().into_iter().take(budget) {
-        let padded = Arc::new(PaddedChunk::from_world(&world, coord));
-        world.clear_dirty(coord);
+    let has_dirty = {
+        let w = world.read_timed();
+        !w.dirty_chunk_coords().is_empty()
+    };
+    if !has_dirty {
+        return;
+    }
+    let coords: Vec<IVec3> = {
+        let mut w = world.write_timed();
+        let coords: Vec<IVec3> = w.dirty_chunk_coords().into_iter().take(budget).collect();
+        for &coord in &coords {
+            w.clear_dirty(coord);
+        }
+        coords
+    };
+    for coord in coords {
+        let shared = world.0.clone();
         let tx = channel.tx.clone();
         AsyncComputeTaskPool::get()
             .spawn(async move {
+                let padded = {
+                    let w = shared.read().unwrap();
+                    if !w.is_loaded(coord) {
+                        return;
+                    }
+                    PaddedChunk::from_world(&w, coord)
+                };
                 let mesh = mesher::mesh_padded(&padded);
                 let opaque = (!mesh.vertices.is_empty()).then(|| to_bevy_mesh(&mesh));
                 let _ = tx.send((coord, opaque));

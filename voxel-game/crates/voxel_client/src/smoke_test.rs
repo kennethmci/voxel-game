@@ -276,7 +276,7 @@ fn place_lod_diorama(
     if *done {
         return;
     }
-    let mut world = world.0.lock().unwrap();
+    let mut world = world.0.write().unwrap();
     if !world.is_loaded(IVec3::ZERO) {
         return;
     }
