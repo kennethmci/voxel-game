@@ -21,7 +21,6 @@ use voxel_core::world::VoxelWorld;
 
 use crate::material::{self, VoxelLightMaterial};
 use crate::textures;
-use crate::water::WaterAssets;
 
 /// Shared world handle so mesh tasks never hold a Bevy resource lock.
 #[derive(Resource)]
@@ -37,23 +36,19 @@ pub struct BlockAssets {
 }
 
 /// Entity per chunk coordinate, updated in place when fresh meshes arrive.
-/// `water` tracks the optional blended water child spawned only for chunks
-/// whose water pass is non-empty (despawn cascades with the parent).
 #[derive(Resource, Default)]
 pub struct ChunkEntities {
     pub map: HashMap<IVec3, Entity>,
-    pub water: HashMap<IVec3, Entity>,
 }
 
 /// Channel carrying finished meshes from the compute pool back to the main
 /// world. The tasks build the Bevy `Mesh` themselves (`to_bevy_mesh` is pure),
 /// so the main thread only inserts into `Assets<Mesh>`. The receiver is
-/// mutex-wrapped because `Resource` requires `Sync`. The second mesh is the
-/// chunk's water pass (`None` when the chunk holds no water).
+/// mutex-wrapped because `Resource` requires `Sync`.
 #[derive(Resource)]
 pub struct MeshChannel {
-    tx: mpsc::Sender<(IVec3, Option<Mesh>, Option<Mesh>)>,
-    rx: Mutex<mpsc::Receiver<(IVec3, Option<Mesh>, Option<Mesh>)>>,
+    tx: mpsc::Sender<(IVec3, Option<Mesh>)>,
+    rx: Mutex<mpsc::Receiver<(IVec3, Option<Mesh>)>>,
 }
 
 impl Default for MeshChannel {
@@ -379,12 +374,9 @@ fn queue_dirty_chunks(
         let tx = channel.tx.clone();
         AsyncComputeTaskPool::get()
             .spawn(async move {
-                let meshes = mesher::mesh_padded_split(&padded);
-                let opaque = (!meshes.opaque.vertices.is_empty())
-                    .then(|| to_bevy_mesh(&meshes.opaque));
-                let water = (!meshes.water.vertices.is_empty())
-                    .then(|| to_bevy_mesh(&meshes.water));
-                let _ = tx.send((coord, opaque, water));
+                let mesh = mesher::mesh_padded(&padded);
+                let opaque = (!mesh.vertices.is_empty()).then(|| to_bevy_mesh(&mesh));
+                let _ = tx.send((coord, opaque));
             })
             .detach();
     }
@@ -400,13 +392,12 @@ pub fn receive_meshes(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<BlockAssets>,
-    water: Option<Res<WaterAssets>>,
     mut entities: ResMut<ChunkEntities>,
 ) {
     let budget = streams.quality.scaled(MESH_APPLY_BUDGET);
     let rx = channel.rx.lock().unwrap();
     for _ in 0..budget {
-        let Ok((coord, mesh, water_mesh)) = rx.try_recv() else { break };
+        let Ok((coord, mesh)) = rx.try_recv() else { break };
         let handle = mesh.map(|m| meshes.add(m));
         let origin = IVec3::new(
             coord.x * voxel_core::types::CHUNK_SIZE as i32,
@@ -414,7 +405,7 @@ pub fn receive_meshes(
             coord.z * voxel_core::types::CHUNK_SIZE as i32,
         )
         .as_vec3();
-        let parent = match entities.map.get(&coord).copied() {
+        match entities.map.get(&coord).copied() {
             Some(entity) => {
                 let mut e = commands.entity(entity);
                 if let Some(h) = handle {
@@ -422,7 +413,6 @@ pub fn receive_meshes(
                 } else {
                     e.remove::<(Mesh3d, MeshMaterial3d<material::VoxelLightMaterial>)>();
                 }
-                entity
             }
             None => {
                 let mut spawn = commands.spawn((
@@ -434,35 +424,7 @@ pub fn receive_meshes(
                 }
                 let entity = spawn.id();
                 entities.map.insert(coord, entity);
-                entity
             }
-        };
-        // Water child: spawned only when the chunk's water pass is non-empty,
-        // swapped in place on re-meshes, despawned when a re-mesh drains the
-        // water (e.g. the player fills the pond in). A child entity rides the
-        // chunk entity's despawn, so LOD unloads never leak it.
-        match (water_mesh, entities.water.get(&coord).copied()) {
-            (Some(wmesh), Some(child)) => {
-                let h = meshes.add(wmesh);
-                commands.entity(child).insert(Mesh3d(h));
-            }
-            (Some(wmesh), None) => {
-                let Some(water) = water.as_ref() else { continue };
-                let h = meshes.add(wmesh);
-                let child = commands
-                    .spawn((
-                        ChildOf(parent),
-                        Mesh3d(h),
-                        MeshMaterial3d(water.material.clone()),
-                    ))
-                    .id();
-                entities.water.insert(coord, child);
-            }
-            (None, Some(child)) => {
-                commands.entity(child).despawn();
-                entities.water.remove(&coord);
-            }
-            (None, None) => {}
         }
     }
 }

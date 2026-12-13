@@ -144,6 +144,15 @@ pub struct UnderwaterState {
     pub depth: f32,
 }
 
+/// Marker for the single world-spanning flat water plane entity (replaces
+/// per-chunk water meshes across Lod0–Lod3 for 1 draw call total).
+#[derive(Component)]
+pub struct WaterPlane;
+
+/// Default half-extent (world units) of the flat water plane when no LOD
+/// manager is present; otherwise synced to the outer LOD disk radius.
+const DEFAULT_WATER_HALF_EXTENT: f32 = 2200.0;
+
 /// Water material + texture handles created once at startup.
 #[derive(Resource)]
 pub struct WaterAssets {
@@ -272,7 +281,12 @@ pub fn build(app: &mut App, sea_level: f32) {
         .add_systems(Startup, setup_water_assets.after(crate::world_sync::setup_block_assets))
         .add_systems(
             Update,
-            (sync_underwater_fog, sync_water_material, underwater_overlay)
+            (
+                sync_underwater_fog,
+                sync_water_material,
+                sync_water_plane,
+                underwater_overlay,
+            )
                 .chain()
                 // Must run after `sync_voxel_material` so underwater fog
                 // overrides stick and above-water colors/fog are final before
@@ -281,12 +295,15 @@ pub fn build(app: &mut App, sea_level: f32) {
         );
 }
 
-/// Creates the shared water material. The flow-noise texture is the same
-/// tileable cloud noise the block material samples (no second texture).
+/// Creates the shared water material and spawns the single flat water plane.
+/// The flow-noise texture is the same tileable cloud noise the block material
+/// samples (no second texture).
 fn setup_water_assets(
     mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WaterMaterial>>,
     assets: Res<BlockAssets>,
+    config: Res<WaterConfig>,
 ) {
     let material = materials.add(WaterMaterial {
         sun_dir: Vec4::Y,
@@ -303,7 +320,66 @@ fn setup_water_assets(
         params4: Vec4::new(2.0, 0.014, 24.0, 0.85),
         flow_noise: assets.cloud_noise.clone(),
     });
+    let plane_mesh = meshes.add(build_flat_water_plane());
+    let sea_y = config.sea_level + 1.0 - voxel_core::mesher::WATER_TOP_RECESS;
+    commands.spawn((
+        WaterPlane,
+        Mesh3d(plane_mesh),
+        MeshMaterial3d(material.clone()),
+        Transform::from_xyz(0.0, sea_y, 0.0)
+            .with_scale(Vec3::new(DEFAULT_WATER_HALF_EXTENT, 1.0, DEFAULT_WATER_HALF_EXTENT)),
+        bevy::camera::visibility::NoFrustumCulling,
+        bevy::light::NotShadowCaster,
+    ));
     commands.insert_resource(WaterAssets { material });
+}
+
+/// Builds a single 2-triangle horizontal quad `[-1, 1]` on XZ carrying the
+/// five vertex attributes expected by [`WaterMaterial::specialize`].
+fn build_flat_water_plane() -> Mesh {
+    let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, 1.0],
+        ],
+    );
+    // Full skylight (1.0), zero blocklight, neutral face shade & AO.
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_COLOR,
+        vec![[1.0, 0.0, 1.0, 1.0]; 4],
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+    );
+    mesh.insert_attribute(crate::material::ATTRIBUTE_BLOCK, vec![0.0f32; 4]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 4]);
+    mesh.insert_indices(bevy::mesh::Indices::U32(vec![0, 2, 1, 0, 3, 2]));
+    mesh
+}
+
+/// Keeps the flat water plane centered on the active 3D camera's XZ and sized
+/// to cover the outer LOD horizon disk.
+fn sync_water_plane(
+    config: Res<WaterConfig>,
+    lod: Option<Res<crate::lod_manager::LodWorldManager>>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    mut planes: Query<&mut Transform, With<WaterPlane>>,
+) {
+    let Ok(mut plane) = planes.single_mut() else { return };
+    let Ok(cam) = cameras.single() else { return };
+    let pos = cam.translation();
+    let sea_y = config.sea_level + 1.0 - voxel_core::mesher::WATER_TOP_RECESS;
+    let half_extent = lod
+        .as_deref()
+        .map(|m| (m.config.lod3_radius as f32 + 2.0) * voxel_core::types::CHUNK_SIZE as f32)
+        .unwrap_or(DEFAULT_WATER_HALF_EXTENT);
+    plane.translation = Vec3::new(pos.x, sea_y, pos.z);
+    plane.scale = Vec3::new(half_extent, 1.0, half_extent);
 }
 
 /// Base shallow/deep water body tints at full daylight; modulated by the
