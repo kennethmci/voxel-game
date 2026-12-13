@@ -205,17 +205,41 @@ fn scan_column(
     scan
 }
 
-/// Keeps the spec's seeding rule: a full-sky cell only needs to enter the BFS
-/// if a side neighbor is still dark enough to benefit.
+#[inline]
+fn split_coord(pos: IVec3) -> (IVec3, IVec3) {
+    let cs = CHUNK_SIZE as i32;
+    (
+        IVec3::new(pos.x.div_euclid(cs), pos.y.div_euclid(cs), pos.z.div_euclid(cs)),
+        IVec3::new(pos.x.rem_euclid(cs), pos.y.rem_euclid(cs), pos.z.rem_euclid(cs)),
+    )
+}
+
+/// Keeps the spec's seeding rule: a lit cell only needs to enter the BFS if at
+/// least one cardinal neighbor is loaded, light-passable, and dark enough to
+/// brighten from it.
 fn needs_spread(world: &VoxelWorld, pos: IVec3, ch: Channel, val: u8) -> bool {
-    if val < MAX_LIGHT {
-        return true;
+    if val <= 1 {
+        return false;
     }
     match ch {
         Channel::Blocklight => true,
-        Channel::Skylight => HORIZONTAL
-            .iter()
-            .any(|&d| world.skylight_at(pos + d) < MAX_LIGHT - 1),
+        Channel::Skylight => {
+            let dirs: &[IVec3] = if val == MAX_LIGHT { &HORIZONTAL } else { &NEIGHBORS };
+            for &d in dirs {
+                let npos = pos + d;
+                let (ncoord, nlocal) = split_coord(npos);
+                let Some(nchunk) = world.chunk(ncoord) else { continue };
+                let id = nchunk.get(nlocal).block_id;
+                if !blocks::light_passable(id) {
+                    continue;
+                }
+                let next = val.saturating_sub(blocks::light_step_cost(id));
+                if next > 0 && nchunk.get_light(nlocal).skylight() < next {
+                    return true;
+                }
+            }
+            false
+        }
     }
 }
 
@@ -228,20 +252,35 @@ fn needs_spread(world: &VoxelWorld, pos: IVec3, ch: Channel, val: u8) -> bool {
 /// FIFO queue suffices.
 fn flood(world: &mut VoxelWorld, ch: Channel, queue: &mut VecDeque<(IVec3, u8)>, touched: &mut Touched) {
     while let Some((pos, level)) = queue.pop_front() {
+        if level <= 1 {
+            continue;
+        }
         for d in NEIGHBORS {
             let npos = pos + d;
-            let Some(cell) = world.get_cell(npos) else { continue };
-            if !blocks::light_passable(cell.block_id) {
+            let (ncoord, nlocal) = split_coord(npos);
+            let Some(nchunk) = world.chunk_mut(ncoord) else { continue };
+            let id = nchunk.get(nlocal).block_id;
+            if !blocks::light_passable(id) {
                 continue;
             }
-            let next = level.saturating_sub(blocks::light_step_cost(cell.block_id));
+            let next = level.saturating_sub(blocks::light_step_cost(id));
             if next == 0 {
                 continue;
             }
-            if level_of(world, npos, ch) >= next {
+            let cur = match ch {
+                Channel::Skylight => nchunk.get_light(nlocal).skylight(),
+                Channel::Blocklight => nchunk.get_light(nlocal).blocklight(),
+            };
+            if cur >= next {
                 continue;
             }
-            set_level_of(world, npos, ch, next, touched);
+            let changed = match ch {
+                Channel::Skylight => nchunk.set_skylight(nlocal, next),
+                Channel::Blocklight => nchunk.set_blocklight(nlocal, next),
+            };
+            if changed {
+                touched.insert(ncoord);
+            }
             queue.push_back((npos, next));
         }
     }
@@ -337,24 +376,59 @@ fn emission_seeds(world: &mut VoxelWorld, coords: &[IVec3], touched: &mut Touche
     queue
 }
 
-/// Seeds around the outside of a chunk so light already present in loaded
-/// neighbors flows into freshly inserted (and therefore freshly dark) cells.
+/// Seeds around the 6 face-adjacent neighbor planes of `coord` so light already
+/// present in loaded neighbors flows into freshly inserted cells. Uses one
+/// chunk lookup per face (6 lookups instead of 13k) and only seeds cells that
+/// can actually brighten their immediate neighbor inside `coord`.
 fn shell_seeds(world: &VoxelWorld, coord: IVec3, ch: Channel, queue: &mut VecDeque<(IVec3, u8)>) {
-    let origin = coord * CHUNK_SIZE as i32 - IVec3::ONE;
-    let hi = CHUNK_SIZE as i32 + 1;
-    for dz in 0..=hi {
-        for dy in 0..=hi {
-            for dx in 0..=hi {
-                // Keep the 1-cell shell: drop anything with every axis strictly
-                // inside the chunk's own span.
-                let inside = (0 < dx && dx < hi) && (0 < dy && dy < hi) && (0 < dz && dz < hi);
-                if inside {
+    let Some(center) = world.chunk(coord) else { return };
+    let cs = CHUNK_SIZE as i32;
+    let origin = coord * cs;
+    let last = cs - 1;
+
+    // 6 face-adjacent neighbors: (delta, fixed_axis, neighbor_coord_on_axis, center_coord_on_axis)
+    let faces = [
+        (IVec3::X, 0usize, 0i32, last),
+        (IVec3::NEG_X, 0usize, last, 0i32),
+        (IVec3::Y, 1usize, 0i32, last),
+        (IVec3::NEG_Y, 1usize, last, 0i32),
+        (IVec3::Z, 2usize, 0i32, last),
+        (IVec3::NEG_Z, 2usize, last, 0i32),
+    ];
+
+    for (delta, axis, n_fixed, c_fixed) in faces {
+        let ncoord = coord + delta;
+        let Some(nchunk) = world.chunk(ncoord) else { continue };
+        let norigin = ncoord * cs;
+        for u in 0..cs {
+            for v in 0..cs {
+                let (nlocal, clocal) = match axis {
+                    0 => (IVec3::new(n_fixed, u, v), IVec3::new(c_fixed, u, v)),
+                    1 => (IVec3::new(u, n_fixed, v), IVec3::new(u, c_fixed, v)),
+                    _ => (IVec3::new(u, v, n_fixed), IVec3::new(u, v, c_fixed)),
+                };
+                let nval = match ch {
+                    Channel::Skylight => nchunk.get_light(nlocal).skylight(),
+                    Channel::Blocklight => nchunk.get_light(nlocal).blocklight(),
+                };
+                if nval <= 1 {
                     continue;
                 }
-                let pos = origin + IVec3::new(dx, dy, dz);
-                let val = level_of(world, pos, ch);
-                if val > 0 {
-                    queue.push_back((pos, val));
+                let cid = center.get(clocal).block_id;
+                if !blocks::light_passable(cid) {
+                    continue;
+                }
+                let next = nval.saturating_sub(blocks::light_step_cost(cid));
+                if next == 0 {
+                    continue;
+                }
+                let cval = match ch {
+                    Channel::Skylight => center.get_light(clocal).skylight(),
+                    Channel::Blocklight => center.get_light(clocal).blocklight(),
+                };
+                if cval < next {
+                    let _ = origin;
+                    queue.push_back((norigin + nlocal, nval));
                 }
             }
         }
@@ -410,13 +484,22 @@ pub fn relight_chunk(world: &mut VoxelWorld, coord: IVec3) -> Vec<IVec3> {
         .expect("relight_chunk requires a loaded chunk")
         .zero_light();
 
-    let tops = sky_tops(world);
-    let origin = coord * CHUNK_SIZE as i32;
+    // Highest loaded y+1 in this single chunk column (no full-world HashMap).
+    let cs = CHUNK_SIZE as i32;
+    let col_top = world
+        .chunk_coords()
+        .into_iter()
+        .filter(|c| c.x == coord.x && c.z == coord.z)
+        .map(|c| ((c.y + 1) * cs).min(world.max_y))
+        .max()
+        .unwrap_or(world.min_y)
+        .min(world.max_y);
+    let origin = coord * cs;
     let mut sky_lit: Vec<IVec3> = Vec::new();
-    for lz in 0..CHUNK_SIZE as i32 {
-        for lx in 0..CHUNK_SIZE as i32 {
+    for lz in 0..cs {
+        for lx in 0..cs {
             let (x, z) = (origin.x + lx, origin.z + lz);
-            sky_lit.extend(scan_column(world, x, z, column_top(world, &tops, x, z), &mut touched).lit);
+            sky_lit.extend(scan_column(world, x, z, col_top, &mut touched).lit);
         }
     }
 
