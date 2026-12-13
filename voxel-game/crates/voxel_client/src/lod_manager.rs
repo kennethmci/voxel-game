@@ -19,7 +19,7 @@
 //! * Boundary sides facing a finer ring mesh with crack-sealing skirts
 //!   ([`voxel_core::mesher::mesh_lod`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -235,6 +235,11 @@ pub struct LodWorldManager {
     col_tops: HashMap<(i32, i32), i32>,
     /// Coords with a task in flight.
     pending: HashSet<IVec3>,
+    /// Cached closest-first build queue for `plan_key`, rebuilt only when
+    /// `StreamingCenter` or `LodConfig` changes instead of rescanning the full
+    /// `lod3_radius` disk (~35k coords) on every frame until settled.
+    plan_queue: VecDeque<(IVec3, LodMeshSig)>,
+    plan_key: Option<(IVec3, LodConfig)>,
     inflight: Arc<AtomicUsize>,
     tx: mpsc::Sender<LodDone>,
     rx: Mutex<mpsc::Receiver<LodDone>>,
@@ -256,6 +261,8 @@ pub fn build(app: &mut App, config: LodConfig, generator: Arc<TerrainGenerator>)
         air: HashSet::new(),
         col_tops: HashMap::new(),
         pending: HashSet::new(),
+        plan_queue: VecDeque::new(),
+        plan_key: None,
         inflight: Arc::new(AtomicUsize::new(0)),
         tx,
         rx: Mutex::new(rx),
@@ -296,6 +303,8 @@ fn plan_lod_transitions(
         return;
     }
 
+    let center_or_cfg_changed = mgr.plan_key.as_ref() != Some(&(center, cfg.clone()));
+
     // 1. Coarse -> Lod0 promotion: the full-detail mesh entity is on screen,
     //    so retire the coarse stand-in on this exact frame.
     let promote: Vec<IVec3> = mgr
@@ -316,20 +325,68 @@ fn plan_lod_transitions(
         mgr.cache.remove(&coord);
     }
 
-    // 2. Outside every ring: drop the coarse representation entirely.
-    let outside: Vec<IVec3> = mgr
-        .rendered
-        .keys()
-        .copied()
-        .filter(|&c| cfg.level_at(center, c).is_none())
-        .collect();
-    for coord in outside {
-        if let Some(entity) = mgr.entities.remove(&coord) {
-            commands.entity(entity).despawn();
+    // 2. Outside every ring: drop the coarse representation entirely (only
+    //    possible when `center` or `cfg` changed).
+    if center_or_cfg_changed {
+        let outside: Vec<IVec3> = mgr
+            .rendered
+            .keys()
+            .copied()
+            .filter(|&c| cfg.level_at(center, c).is_none())
+            .collect();
+        for coord in outside {
+            if let Some(entity) = mgr.entities.remove(&coord) {
+                commands.entity(entity).despawn();
+            }
+            mgr.rendered.remove(&coord);
+            mgr.rendered_sig.remove(&coord);
+            mgr.cache.remove(&coord);
         }
-        mgr.rendered.remove(&coord);
-        mgr.rendered_sig.remove(&coord);
-        mgr.cache.remove(&coord);
+    }
+
+    // 3. Coarse ring plan: rebuild the sorted build queue ONLY when `center`
+    //    or `cfg` changed; on intermediate frames, pop directly from the
+    //    cached queue in O(budget) instead of rescanning all ~35k coords.
+    if center_or_cfg_changed {
+        let y_max = mgr.generator.y_chunk_max();
+        let mut queue: Vec<(i32, IVec3, LodMeshSig)> = Vec::new();
+        {
+            let overrides_arc = mgr.overrides.clone();
+            let overrides = overrides_arc.lock().unwrap();
+            for dz in -cfg.lod3_radius..=cfg.lod3_radius {
+                for dx in -cfg.lod3_radius..=cfg.lod3_radius {
+                    let column = center + IVec3::new(dx, 0, dz);
+                    let Some(level) = cfg.level_at(center, column) else { continue };
+                    if level == LodLevel::Lod0 {
+                        continue; // Lod0 is terrain-streamed; step 1 retires its stand-in
+                    }
+                    let top = match mgr.col_tops.get(&(column.x, column.z)) {
+                        Some(t) => *t,
+                        None => {
+                            let t = mgr.generator.column_max_bound(column.x, column.z)
+                                / CHUNK_SIZE as i32;
+                            mgr.col_tops.insert((column.x, column.z), t);
+                            t
+                        }
+                    };
+                    let top_cy = top.min(y_max);
+                    for cy in 0..=top_cy {
+                        let coord = IVec3::new(column.x, cy, column.z);
+                        if mgr.air.contains(&coord) && !overrides.is_modified(coord) {
+                            continue; // known sky stack (static terrain)
+                        }
+                        let sig = LodMeshSig::for_coord(&cfg, center, coord, level, y_max);
+                        if mgr.rendered_sig.get(&coord) == Some(&sig) {
+                            continue;
+                        }
+                        queue.push((column_distance_sq(center, column), coord, sig));
+                    }
+                }
+            }
+        }
+        queue.sort_by_key(|(d2, _, _)| *d2);
+        mgr.plan_queue = queue.into_iter().map(|(_, coord, sig)| (coord, sig)).collect();
+        mgr.plan_key = Some((center, cfg.clone()));
     }
 
     let budget = streams
@@ -341,58 +398,34 @@ fn plan_lod_transitions(
         return;
     }
 
-    // 3. Coarse ring: queue builds for new coords, level changes, AND boundary
-    //    signature changes (a chunk staying at the same level whose neighbor
-    //    ring shifted needs its halos/skirts rebuilt or it will leave missing
-    //    side walls along the new seam), radially closest first, within budget.
-    //    Each column plans its whole vertical stack `cy = 0..=col_top` (the
-    //    cached terrain bound), so mountains render as multi-chunk towers.
-    let y_max = mgr.generator.y_chunk_max();
-    let mut queue: Vec<(i32, IVec3, LodMeshSig)> = Vec::new();
-    {
-        let overrides_arc = mgr.overrides.clone();
-        let overrides = overrides_arc.lock().unwrap();
-        for dz in -cfg.lod3_radius..=cfg.lod3_radius {
-            for dx in -cfg.lod3_radius..=cfg.lod3_radius {
-                let column = center + IVec3::new(dx, 0, dz);
-                let Some(level) = cfg.level_at(center, column) else { continue };
-                if level == LodLevel::Lod0 {
-                    continue; // Lod0 is terrain-streamed; step 1 retires its stand-in
-                }
-                let top = match mgr.col_tops.get(&(column.x, column.z)) {
-                    Some(t) => *t,
-                    None => {
-                        let t = mgr.generator.column_max_bound(column.x, column.z) / CHUNK_SIZE as i32;
-                        mgr.col_tops.insert((column.x, column.z), t);
-                        t
-                    }
-                };
-                let top_cy = top.min(y_max);
-                for cy in 0..=top_cy {
-                    let coord = IVec3::new(column.x, cy, column.z);
-                    if mgr.pending.contains(&coord) {
-                        continue;
-                    }
-                    if mgr.air.contains(&coord) && !overrides.is_modified(coord) {
-                        continue; // known sky stack (static terrain)
-                    }
-                    let sig = LodMeshSig::for_coord(&cfg, center, coord, level, y_max);
-                    if mgr.rendered_sig.get(&coord) == Some(&sig) {
-                        continue;
-                    }
-                    queue.push((column_distance_sq(center, column), coord, sig));
-                }
-            }
+    let mut queued = 0usize;
+    let mut deferred: Vec<(IVec3, LodMeshSig)> = Vec::new();
+    while queued < budget {
+        let Some((coord, sig)) = mgr.plan_queue.pop_front() else {
+            break;
+        };
+        if mgr.rendered_sig.get(&coord) == Some(&sig) {
+            continue;
         }
+        if mgr.air.contains(&coord) && !mgr.overrides.lock().unwrap().is_modified(coord) {
+            continue;
+        }
+        if mgr.pending.contains(&coord) {
+            deferred.push((coord, sig));
+            continue;
+        }
+        let in_lod0 = chunk_entities.map.contains_key(&coord);
+        queue_coarse_build(&mut mgr, &world, coord, sig, in_lod0);
+        queued += 1;
     }
-    if queue.is_empty() && mgr.is_quiet() {
+    for item in deferred {
+        mgr.plan_queue.push_back(item);
+    }
+
+    if mgr.plan_queue.is_empty() && mgr.is_quiet() {
         *settled = Some((center, cfg, entity_count));
-        return;
-    }
-    *settled = None;
-    queue.sort_by_key(|(d2, _, _)| *d2);
-    for (_, coord, sig) in queue.into_iter().take(budget) {
-        queue_coarse_build(&mut mgr, &world, coord, sig);
+    } else {
+        *settled = None;
     }
 }
 
@@ -403,6 +436,7 @@ fn queue_coarse_build(
     world: &Res<SharedWorld>,
     coord: IVec3,
     sig: LodMeshSig,
+    in_lod0: bool,
 ) {
     let level = sig.level;
     mgr.pending.insert(coord);
@@ -417,7 +451,9 @@ fn queue_coarse_build(
         None
     }
     .or_else(|| mgr.overrides.lock().unwrap().cached(coord, level));
-    let live: Option<Chunk> = if cached.is_none() {
+    // Only touch `SharedWorld` when this coord is currently a live Lod0 chunk
+    // transitioning out of Lod0 (99% of coarse builds are far outside Lod0).
+    let live: Option<Chunk> = if cached.is_none() && in_lod0 {
         world.read_timed().chunk(coord).filter(|c| c.modified).cloned()
     } else {
         None
