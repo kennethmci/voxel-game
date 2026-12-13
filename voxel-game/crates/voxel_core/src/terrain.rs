@@ -462,10 +462,11 @@ impl TerrainGenerator {
                 samples[lx as usize + lz as usize * CHUNK_SIZE] = s;
             }
         }
-        // A chunk is empty only when no column reaches it *and* it sits above
-        // the waterline: below sea level, sub-sea columns carry water all the
-        // way up to `sea_level` even where the terrain floor is deeper down.
-        if max_h < bottom && bottom > sea {
+        // A chunk is empty only when no column reaches within 2 cells of its
+        // bottom (the +2 margin ensures the smooth Surface Nets surface at
+        // `h + 1.0` never gets clipped at a vertical chunk boundary like y=64)
+        // *and* it sits above the waterline.
+        if max_h + 2 < bottom && bottom > sea {
             return None;
         }
         let mut cells = vec![CellData::AIR; CHUNK_VOLUME];

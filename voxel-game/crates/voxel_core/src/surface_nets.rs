@@ -288,7 +288,7 @@ pub fn mesh_smooth_lod(
 
     let y_lo = origin.y - step;
     let y_hi = origin.y + (n as f32 + 2.0) * step;
-    if max_h + 1.0 < y_lo || min_h - 1.0 > y_hi {
+    if max_h + 2.5 < y_lo || min_h - 1.5 > y_hi {
         return SmoothMesh::default();
     }
 
