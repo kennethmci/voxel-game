@@ -548,6 +548,7 @@ pub(crate) fn evaluate_atmosphere(
     weather: Res<WeatherAtmosphereModifiers>,
     mut state: ResMut<AtmosphereState>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Atmosphere);
     *state = evaluate(cycle.time, cycle.day_count, &weather);
 }
 
@@ -560,6 +561,7 @@ pub(crate) fn sync_voxel_material(
     assets: Option<Res<world_sync::BlockAssets>>,
     mut materials: ResMut<Assets<crate::material::VoxelLightMaterial>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Atmosphere);
     let Some(assets) = assets else { return };
     // The block material's direct term must follow the same body the
     // `DirectionalLight` (and therefore its shadow map) tracks.

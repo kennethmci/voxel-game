@@ -197,6 +197,7 @@ fn plan_veg_lod(
     mut commands: Commands,
     mut settled: Local<Option<(IVec3, VegLodConfig)>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::VegPlan);
     let center = center.0;
     let cfg = mgr.config;
 
@@ -219,7 +220,7 @@ fn plan_veg_lod(
     //    its column's vegetation (mined surface / buried tuft / chopped trunk).
     let mut edited_cols: HashSet<(i32, i32)> = HashSet::new();
     {
-        let world = world.0.lock().unwrap();
+        let world = world.lock_timed();
         for coord in world.chunk_coords() {
             if !voxel_core::lod::in_lod_disk(center, coord, cfg.lod2_radius) {
                 continue;
@@ -386,6 +387,7 @@ fn receive_veg_meshes(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::VegApply);
     let drained: Vec<VegDone> = {
         let rx = mgr.rx.lock().unwrap();
         let mut drained = Vec::new();

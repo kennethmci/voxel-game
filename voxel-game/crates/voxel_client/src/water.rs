@@ -370,6 +370,7 @@ fn sync_water_plane(
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut planes: Query<&mut Transform, With<WaterPlane>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Water);
     let Ok(mut plane) = planes.single_mut() else { return };
     let Ok(cam) = cameras.single() else { return };
     let pos = cam.translation();
@@ -453,6 +454,7 @@ fn sync_water_material(
     mut materials: ResMut<Assets<WaterMaterial>>,
     block_mats: Res<Assets<VoxelLightMaterial>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Water);
     let (Some(assets), Some(block)) = (assets, block) else { return };
     let Some(mut mat) = materials.get_mut(&assets.material) else { return };
     let quality = config.quality;

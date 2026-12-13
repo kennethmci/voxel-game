@@ -12,6 +12,7 @@ mod lighting;
 mod lod_manager;
 mod material;
 mod player;
+mod profiler;
 mod sky;
 mod smoke_test;
 mod textures;
@@ -28,6 +29,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke-test");
     let smoke_lod = args.iter().any(|a| a == "--smoke-test-lod");
+    let perf_test = args.iter().any(|a| a == "--perf-test");
     let seed = arg_val(&args, "--seed").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     // Interactive time controls for instant dawn/noon/sunset/midnight testing.
     let cli_time = arg_val(&args, "--time").and_then(|s| s.parse::<f32>().ok());
@@ -88,6 +90,7 @@ fn main() {
             cli_weather,
             cli_weather_quality,
             cli_veg_quality,
+            perf_test,
         );
     }
     // The smoke gates honor `--lighting-quality` too, so the Low (no shadow
@@ -123,6 +126,7 @@ fn build_interactive(
     cli_weather: Option<weather::WeatherKind>,
     cli_weather_quality: Option<weather::WeatherQuality>,
     cli_veg_quality: Option<voxel_core::vegetation::VegQuality>,
+    perf_test: bool,
 ) {
     let config = TerrainConfig { seed, ..default() };
     let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
@@ -190,6 +194,9 @@ fn build_interactive(
     player::build(app);
     hud::build(app);
     ambient_fx::build(app);
+    if perf_test {
+        profiler::build_perf_test(app, config.sea_level as f32);
+    }
     add_shot_hook(app);
 
     // CLI time overrides (`--time 0.26`, `--day-length 60`). Under

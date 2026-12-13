@@ -26,6 +26,25 @@ use crate::textures;
 #[derive(Resource)]
 pub struct SharedWorld(pub Arc<Mutex<VoxelWorld>>);
 
+impl SharedWorld {
+    /// Acquires the world mutex and records wait time in `WorldLockWait` when
+    /// profiling is active.
+    #[inline]
+    pub fn lock_timed(&self) -> std::sync::MutexGuard<'_, VoxelWorld> {
+        if crate::profiler::is_enabled() {
+            let t0 = std::time::Instant::now();
+            let guard = self.0.lock().unwrap();
+            crate::profiler::record_ns(
+                crate::profiler::Feature::WorldLockWait,
+                t0.elapsed().as_nanos() as u64,
+            );
+            guard
+        } else {
+            self.0.lock().unwrap()
+        }
+    }
+}
+
 /// Material + texture handles created once at startup.
 #[derive(Resource)]
 pub struct BlockAssets {
@@ -246,11 +265,12 @@ fn stream_terrain(
     mut stream: ResMut<TerrainStream>,
     mut settled: Local<Option<(IVec3, i32)>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::TerrainStream);
     let (radius, center) = (stream.radius, center.0);
     if !stream.is_changed() && *settled == Some((center, radius)) {
         return;
     }
-    let world = world.0.lock().unwrap();
+    let world = world.lock_timed();
     let mut candidates: Vec<(i32, IVec3)> = Vec::new();
     for dz in -radius..=radius {
         for dx in -radius..=radius {
@@ -316,6 +336,7 @@ fn stream_terrain(
 /// (unmeshable) until their task runs, so the mesh pipeline can never bake a
 /// lightless chunk.
 fn receive_terrain(world: Res<SharedWorld>, stream: Res<TerrainStream>) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::TerrainReceive);
     let shared = world.0.clone();
     let rx = stream.rx.lock().unwrap();
     while let Ok((coord, cells)) = rx.try_recv() {
@@ -366,7 +387,8 @@ fn queue_dirty_chunks(
     channel: ResMut<MeshChannel>,
     streams: Res<StreamConfig>,
 ) {
-    let mut world = world.0.lock().unwrap();
+    let _p = crate::profiler::scope(crate::profiler::Feature::MeshQueue);
+    let mut world = world.lock_timed();
     let budget = streams.quality.scaled(SNAPSHOT_BUDGET);
     for coord in world.dirty_chunk_coords().into_iter().take(budget) {
         let padded = Arc::new(PaddedChunk::from_world(&world, coord));
@@ -394,6 +416,7 @@ pub fn receive_meshes(
     assets: Res<BlockAssets>,
     mut entities: ResMut<ChunkEntities>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::MeshApply);
     let budget = streams.quality.scaled(MESH_APPLY_BUDGET);
     let rx = channel.rx.lock().unwrap();
     for _ in 0..budget {

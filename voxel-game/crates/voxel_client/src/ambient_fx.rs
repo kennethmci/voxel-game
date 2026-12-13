@@ -282,6 +282,7 @@ fn sync_ambient_uniforms(
     assets: Option<Res<AmbientFxAssets>>,
     mut materials: ResMut<Assets<AmbientFxMaterial>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::AmbientFx);
     let Some(assets) = assets else { return };
     let Some(mut mat) = materials.get_mut(&assets.material) else { return };
     let cam_pos = cams.iter().next().map_or(Vec3::ZERO, |t| t.translation());
@@ -329,6 +330,7 @@ fn refresh_world_fx(
     mut timer: Local<f32>,
     mut last_sig: Local<(IVec3, usize, usize)>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::AmbientFx);
     *timer -= time.delta_secs();
     if *timer > 0.0 {
         return;
@@ -343,7 +345,7 @@ fn refresh_world_fx(
     // Scan nearby loaded chunks (radius 1 around center) for Lantern/Glowstone emitters.
     let mut emitters: Vec<Vec3> = Vec::new();
     if let Some(world) = world {
-        let w = world.0.lock().unwrap();
+        let w = world.lock_timed();
         let cs = CHUNK_SIZE as i32;
         for coord in w.chunk_coords() {
             if (coord.x - center.0.x).abs() > 1 || (coord.z - center.0.z).abs() > 1 {

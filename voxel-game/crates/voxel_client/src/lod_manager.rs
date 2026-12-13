@@ -288,6 +288,7 @@ fn plan_lod_transitions(
     mut commands: Commands,
     mut settled: Local<Option<(IVec3, LodConfig, usize)>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::LodPlan);
     let center = center.0;
     let cfg = mgr.config.clone();
     let entity_count = chunk_entities.map.len();
@@ -417,7 +418,7 @@ fn queue_coarse_build(
     }
     .or_else(|| mgr.overrides.lock().unwrap().cached(coord, level));
     let live: Option<Chunk> = if cached.is_none() {
-        world.0.lock().unwrap().chunk(coord).filter(|c| c.modified).cloned()
+        world.lock_timed().chunk(coord).filter(|c| c.modified).cloned()
     } else {
         None
     };
@@ -539,6 +540,7 @@ fn receive_lod_meshes(
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<BlockAssets>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::LodApply);
     // Drain under the lock, then apply with `mgr` free for mutation.
     let drained: Vec<LodDone> = {
         let rx = mgr.rx.lock().unwrap();
@@ -617,9 +619,10 @@ fn unload_far_lod0(
     mut chunk_entities: ResMut<ChunkEntities>,
     mut commands: Commands,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::LodUnload);
     let center = center.0;
     let r = mgr.config.lod0_radius;
-    let mut world = world.0.lock().unwrap();
+    let mut world = world.lock_timed();
     for coord in world.chunk_coords() {
         if in_lod_disk(center, coord, r) {
             continue;
@@ -681,6 +684,7 @@ pub(crate) fn sync_lod_fog(
     weather: Option<Res<crate::weather::WeatherState>>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::LodFog);
     let Some(mut mat) = materials.get_mut(&assets.material) else { return };
     let chunk = CHUNK_SIZE as f32;
     let lod0_edge = mgr.config.lod0_radius as f32 * chunk;

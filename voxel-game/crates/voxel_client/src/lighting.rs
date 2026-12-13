@@ -199,6 +199,7 @@ fn sync_shadow_setup(
     mut shadow_map: ResMut<DirectionalLightShadowMap>,
     mut applied: Local<Option<LightingQuality>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Lighting);
     let q = config.quality;
     if *applied == Some(q) {
         return;
@@ -259,6 +260,7 @@ fn sync_material_gains(
     assets: Option<Res<BlockAssets>>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Lighting);
     let Some(assets) = assets else { return };
     let q = config.quality;
     let want1 = Vec4::new(

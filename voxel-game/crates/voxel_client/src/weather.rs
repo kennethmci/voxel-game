@@ -861,6 +861,7 @@ fn update_rain_heightmap(
     mut occ: ResMut<RainOcclusion>,
     mut images: ResMut<Assets<Image>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Weather);
     if weather.rain_intensity <= 0.0 {
         return;
     }
@@ -869,7 +870,7 @@ fn update_rain_heightmap(
     let cell = IVec2::new(pos.x.floor() as i32, pos.z.floor() as i32);
     let origin = cell - IVec2::splat(OCCLUSION_SIZE / 2);
     let heights = {
-        let world = world.0.lock().unwrap();
+        let world = world.lock_timed();
         if occ.origin == origin && !window_chunks_dirty(&world, origin, OCCLUSION_SIZE) {
             return;
         }
@@ -902,6 +903,7 @@ fn sync_rain_fx(
     mut splash_meshes: Query<&mut Mesh3d, (With<SplashFx>, Without<RainFx>)>,
     mut applied_quality: Local<Option<WeatherQuality>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Weather);
     let Ok(cam) = cams.single() else { return };
     let pos = cam.translation();
 

@@ -360,6 +360,7 @@ fn sync_sky_uniforms(
     handles: Res<SkyHandles>,
     mut materials: ResMut<Assets<SkyMaterial>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Sky);
     let Some(mut mat) = materials.get_mut(&handles.sky) else { return };
     let moon_amount = state.star_visibility * (0.3 + 0.7 * state.moon_fullness);
     let god_ray_strength = lighting.as_deref().map_or(0.0, |l| l.quality.god_ray_strength());
@@ -391,6 +392,7 @@ fn sync_cloud_uniforms(
     mut cloud_mats: ResMut<Assets<CloudMaterial>>,
     mut block_mats: ResMut<Assets<VoxelLightMaterial>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Sky);
     let elapsed = time.elapsed_secs().min(100_000.0);
     let wind = config.wind_dir * state.cloud_speed * elapsed;
     let sun_amount = smoothstep(-0.05, 0.10, state.sun_elevation);

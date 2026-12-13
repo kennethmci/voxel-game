@@ -348,7 +348,7 @@ fn box_collides(
 /// `Space`/A jumps or flies up, `Shift`/B flies down, `1`/`2`/`3` select block
 /// size (Y cycles). Walk mode uses gravity with axis-separated AABB collision
 /// against the grid.
-fn apply_movement(
+pub(crate) fn apply_movement(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     gamepads: Query<&Gamepad>,
@@ -359,6 +359,7 @@ fn apply_movement(
     underwater: Option<ResMut<crate::water::UnderwaterState>>,
     veg: Option<Res<crate::vegetation_manager::VegLodManager>>,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Player);
     if ui.as_deref().is_some_and(|u| u.settings_open) {
         return;
     }
@@ -366,7 +367,7 @@ fn apply_movement(
     let Ok((mut player, mut transform)) = players.single_mut() else {
         return;
     };
-    let world = world.0.lock().unwrap();
+    let world = world.lock_timed();
     let gamepad = gamepads.iter().next();
     let pad = |button: GamepadButton| {
         gamepad.is_some_and(|g| g.digital().pressed(button))
@@ -588,11 +589,12 @@ fn selection_gizmo(
     damage: Res<BlockDamage>,
     mut gizmos: Gizmos,
 ) {
+    let _p = crate::profiler::scope(crate::profiler::Feature::Player);
     let Ok(t) = players.single() else {
         return;
     };
     let dir = t.forward().as_vec3();
-    let world = world.0.lock().unwrap();
+    let world = world.lock_timed();
     if let Some(hit) = raycast::raycast(&world, t.translation, dir, 8.0) {
         let extent = hit.block_size.extent() as f32;
         // Center of the whole block, nudged out along the struck face so the
