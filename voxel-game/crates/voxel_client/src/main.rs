@@ -30,6 +30,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let smoke = args.iter().any(|a| a == "--smoke-test");
     let smoke_lod = args.iter().any(|a| a == "--smoke-test-lod");
+    let smoke_edit = args.iter().any(|a| a == "--smoke-test-edit");
     let perf_test = args.iter().any(|a| a == "--perf-test");
     let seed = arg_val(&args, "--seed").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     // Interactive time controls for instant dawn/noon/sunset/midnight testing.
@@ -79,6 +80,8 @@ fn main() {
         smoke_test::build(&mut app);
     } else if smoke_lod {
         smoke_test::build_lod(&mut app, seed);
+    } else if smoke_edit {
+        smoke_test::build_edit(&mut app, seed);
     } else {
         build_interactive(
             &mut app,

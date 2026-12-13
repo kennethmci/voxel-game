@@ -297,7 +297,8 @@ impl VoxelWorld {
                     let data = CellData {
                         block_id,
                         size: extent as u8,
-                        anchor_offset: CellData::pack_offset(dx as u8, dy as u8, dz as u8),
+                        anchor_offset: CellData::pack_offset(dx as u8, dy as u8, dz as u8)
+                            | CellData::FLAG_PLAYER_PLACED,
                     };
                     let chunk = self
                         .chunks
@@ -404,9 +405,10 @@ mod tests {
         assert!(dirty.contains(&IVec3::X), "chunk 1 dirty: {dirty:?}");
         assert_eq!(dirty.len(), dirty.iter().collect::<std::collections::HashSet<_>>().len());
 
-        // Anchor cell stores zero offset.
+        // Anchor cell stores zero offset and carries the player-placed flag.
         let c = world.get_cell(anchor).unwrap();
-        assert_eq!((c.block_id, c.size, c.anchor_offset), (1, 4, 0));
+        assert_eq!((c.block_id, c.size, c.unpack_offset()), (1, 4, IVec3::ZERO));
+        assert!(c.is_player_placed());
 
         // Far corner lives in the neighbor chunk and resolves back to anchor.
         let far = IVec3::new(33, 7, 3);

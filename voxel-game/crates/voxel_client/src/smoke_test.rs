@@ -341,3 +341,186 @@ fn capture_lod_when_ready(
         .observe(save_to_disk("smoke_test_lod.png"))
         .observe(mark_saved);
 }
+
+// -- Build & remove edit verification test (`--smoke-test-edit`) ---------------
+
+#[derive(Resource)]
+struct EditSmokeScene {
+    generator: std::sync::Arc<voxel_core::terrain::TerrainGenerator>,
+    site: IVec3,
+    edited: bool,
+    edited_at: f32,
+}
+
+/// Picks a dry grassy hillside spot near the origin for `--smoke-test-edit`.
+fn find_edit_site(gen: &voxel_core::terrain::TerrainGenerator) -> IVec3 {
+    let sea = gen.config.sea_level;
+    for r in 0..=48i32 {
+        for dz in -r..=r {
+            for dx in -r..=r {
+                let h = gen.surface_height(dx, dz);
+                if h >= sea + 4 && h <= sea + 24 {
+                    // Check a flat-ish 10x10 patch around (dx, dz).
+                    let h2 = gen.surface_height(dx + 8, dz + 8);
+                    if (h2 - h).abs() <= 4 {
+                        return IVec3::new(dx, h, dz);
+                    }
+                }
+            }
+        }
+    }
+    let h = gen.surface_height(8, 8);
+    IVec3::new(8, h, 8)
+}
+
+/// `--smoke-test-edit`: close-up verification of placing crisp 1x1/2x2/4x4
+/// blocks (stone, dirt, wood, lantern) AND digging 1x1, 2x2x2, and trench
+/// craters into smooth terrain → `smoke_test_edit.png`.
+pub fn build_edit(app: &mut App, seed: u32) {
+    let config = TerrainConfig { seed, ..default() };
+    let generator = std::sync::Arc::new(voxel_core::terrain::TerrainGenerator::new(config));
+    let site = find_edit_site(&generator);
+    world_sync::build(app, VoxelWorld::new(), Some(generator.clone()), 3);
+    crate::water::build(app, generator.config.sea_level as f32);
+    crate::sky::build(app);
+    let cs = voxel_core::types::CHUNK_SIZE as i32;
+    let center_chunk = IVec3::new(site.x.div_euclid(cs), 0, site.z.div_euclid(cs));
+    app.insert_resource(world_sync::StreamingCenter(center_chunk))
+        .insert_resource(crate::atmosphere::DayNight::frozen(0.42))
+        .insert_resource(bevy::light::GlobalAmbientLight {
+            color: Color::WHITE,
+            brightness: 350.0,
+            ..default()
+        })
+        .init_resource::<ScreenshotState>()
+        .insert_resource(EditSmokeScene {
+            generator,
+            site,
+            edited: false,
+            edited_at: 0.0,
+        })
+        .add_systems(Startup, setup_edit_scene)
+        .add_systems(
+            Update,
+            (apply_edit_showcase, capture_edit_when_ready, exit_after_save).chain(),
+        );
+}
+
+fn setup_edit_scene(mut commands: Commands, scene: Res<EditSmokeScene>) {
+    let s = scene.site.as_vec3();
+    commands.spawn((
+        Camera3d::default(),
+        bevy::core_pipeline::prepass::DepthPrepass,
+        bevy::pbr::ScreenSpaceTransmission::default(),
+        bevy::camera::Hdr,
+        bevy::core_pipeline::tonemapping::Tonemapping::AgX,
+        bevy::core_pipeline::tonemapping::DebandDither::Enabled,
+        Transform::from_xyz(s.x - 8.5, s.y + 10.5, s.z - 9.5)
+            .looking_at(Vec3::new(s.x + 4.0, s.y + 1.5, s.z + 3.5), Vec3::Y),
+    ));
+    commands.spawn((
+        DirectionalLight { illuminance: 10_000.0, ..default() },
+        Transform::from_rotation(Quat::from_euler(
+            EulerRot::XYZ,
+            -std::f32::consts::FRAC_PI_3,
+            -0.7,
+            0.0,
+        )),
+    ));
+}
+
+fn apply_edit_showcase(
+    time: Res<Time>,
+    world: Res<world_sync::SharedWorld>,
+    stream: Res<world_sync::TerrainStream>,
+    mut scene: ResMut<EditSmokeScene>,
+) {
+    if scene.edited || time.elapsed_secs() < 2.0 || !stream.is_quiet() {
+        return;
+    }
+    let gen = &scene.generator;
+    let s = scene.site;
+    let cs = voxel_core::types::CHUNK_SIZE as i32;
+    let footprint_top = |x: i32, z: i32, sz: i32| -> i32 {
+        let mut h = i32::MIN;
+        for dz in 0..sz {
+            for dx in 0..sz {
+                h = h.max(gen.surface_height(x + dx, z + dz));
+            }
+        }
+        h
+    };
+
+    let mut world = world.0.write().unwrap();
+    // Ensure any sky chunk directly above the build footprint exists so tall
+    // S4 placements never fail if the surface sits near a y=32/64 chunk boundary.
+    let h4 = footprint_top(s.x + 2, s.z + 2, 4);
+    let h2 = footprint_top(s.x + 6, s.z + 2, 2);
+    for dz in 0..=1 {
+        for dx in 0..=1 {
+            let cx = (s.x + dx * 8).div_euclid(cs);
+            let cz = (s.z + dz * 8).div_euclid(cs);
+            let top_cy = ((h4 + 5).max(h2 + 4)).div_euclid(cs);
+            for cy in 0..=top_cy {
+                world.ensure_chunk(IVec3::new(cx, cy, cz));
+            }
+        }
+    }
+
+    // 1. Place crisp multi-scale + natural-material blocks right on the smooth slope:
+    let _ = world.place_block(IVec3::new(s.x + 2, h4 + 1, s.z + 2), voxel_core::blocks::STONE, BlockSize::S4);
+    let _ = world.place_block(IVec3::new(s.x + 6, h2 + 1, s.z + 2), voxel_core::blocks::WOOD, BlockSize::S2);
+    let _ = world.place_block(
+        IVec3::new(s.x + 6, h2 + 3, s.z + 2),
+        voxel_core::chunk::LANTERN,
+        BlockSize::S1,
+    );
+    // Player-placed 1x1 stone & dirt blocks right on the smooth grass:
+    for i in 0..3 {
+        let hx = gen.surface_height(s.x + 2 + i, s.z + 7);
+        let id = if i % 2 == 0 { voxel_core::blocks::STONE } else { voxel_core::blocks::DIRT };
+        let _ = world.place_block(IVec3::new(s.x + 2 + i, hx + 1, s.z + 7), id, BlockSize::S1);
+    }
+
+    // 2. Remove (dig) into the smooth terrain right in front of the builds:
+    // (a) Single 1x1 block dig
+    let h1 = gen.surface_height(s.x - 1, s.z + 1);
+    world.remove_block_at(IVec3::new(s.x - 1, h1, s.z + 1));
+    // (b) 2x2x2 pit
+    for dz in 0..2 {
+        for dx in 0..2 {
+            let hx = gen.surface_height(s.x + 1 + dx, s.z - 2 + dz);
+            world.remove_block_at(IVec3::new(s.x + 1 + dx, hx, s.z - 2 + dz));
+            world.remove_block_at(IVec3::new(s.x + 1 + dx, hx - 1, s.z - 2 + dz));
+        }
+    }
+    // (c) 3x1x2 trench
+    for dx in 0..3 {
+        let hx = gen.surface_height(s.x + 5 + dx, s.z - 2);
+        world.remove_block_at(IVec3::new(s.x + 5 + dx, hx, s.z - 2));
+        world.remove_block_at(IVec3::new(s.x + 5 + dx, hx - 1, s.z - 2));
+    }
+
+    scene.edited = true;
+    scene.edited_at = time.elapsed_secs();
+}
+
+fn capture_edit_when_ready(
+    time: Res<Time>,
+    scene: Res<EditSmokeScene>,
+    stream: Res<world_sync::TerrainStream>,
+    mut taken: Local<bool>,
+    mut commands: Commands,
+) {
+    if *taken || !scene.edited {
+        return;
+    }
+    if time.elapsed_secs() < scene.edited_at + 2.5 || !stream.is_quiet() {
+        return;
+    }
+    *taken = true;
+    commands
+        .spawn(Screenshot::primary_window())
+        .observe(save_to_disk("smoke_test_edit.png"))
+        .observe(mark_saved);
+}

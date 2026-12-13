@@ -344,11 +344,11 @@ fn box_collides(
     false
 }
 
-/// `true` when `p` is a crisp (non-smooth-terrain or multi-scale) solid block.
+/// `true` when `p` is a crisp (player-placed, non-smooth-terrain, or multi-scale) solid block.
 fn is_crisp_solid(world: &voxel_core::world::VoxelWorld, p: IVec3) -> bool {
     world.get_cell(p).is_some_and(|c| {
         voxel_core::blocks::is_collidable(c.block_id)
-            && (!voxel_core::blocks::is_smooth_terrain(c.block_id) || c.size > 1)
+            && (c.is_player_placed() || !voxel_core::blocks::is_smooth_terrain(c.block_id) || c.size > 1)
     })
 }
 
@@ -436,9 +436,9 @@ fn raycast_hybrid(
         return dda_hit;
     };
     if let Some(ref dda) = dda_hit {
-        let is_crisp = world
-            .get_cell(dda.hit_cell)
-            .is_some_and(|c| !voxel_core::blocks::is_smooth_terrain(c.block_id) || c.size > 1);
+        let is_crisp = world.get_cell(dda.hit_cell).is_some_and(|c| {
+            c.is_player_placed() || !voxel_core::blocks::is_smooth_terrain(c.block_id) || c.size > 1
+        });
         let dda_dist = (dda.hit_cell.as_vec3() + Vec3::splat(0.5)).distance(origin);
         if is_crisp && dda_dist <= t_smooth + 0.5 {
             return dda_hit;

@@ -778,7 +778,8 @@ fn mesh_padded_pass(padded: &PaddedChunk, pass: Pass) -> ChunkMesh {
 
 fn mesh_padded_pass_inner(padded: &PaddedChunk, pass: Pass, crisp_only: bool) -> ChunkMesh {
     let is_crisp_cell = |c: CellData| -> bool {
-        blocks::is_opaque(c.block_id) && (!blocks::is_smooth_terrain(c.block_id) || c.size > 1)
+        blocks::is_opaque(c.block_id)
+            && (c.is_player_placed() || !blocks::is_smooth_terrain(c.block_id) || c.size > 1)
     };
     let recess = if pass == Pass::Water { WATER_TOP_RECESS } else { 0.0 };
     let mut mesh = ChunkMesh::default();

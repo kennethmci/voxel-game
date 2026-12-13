@@ -1407,10 +1407,11 @@ pub fn sample_chunk_vegetation(
         }
     }
     // Snap every land instance to the exact continuous Surface Nets surface Y
-    // so nothing floats or sinks on smooth slopes (`LilyPad` rides sea level).
+    // (`height + 1.0`, matching the voxel top-face grid) so nothing floats or
+    // sinks on smooth slopes (`LilyPad` rides sea level).
     for inst in &mut out {
         if inst.kind != VegKind::LilyPad {
-            inst.surface_y = gen.surface_height_f32(inst.x, inst.z) + 0.5;
+            inst.surface_y = gen.surface_height_f32(inst.x, inst.z) + 1.0;
         }
     }
     out

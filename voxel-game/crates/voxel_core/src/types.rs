@@ -55,14 +55,25 @@ pub struct CellData {
 }
 
 impl CellData {
+    /// Bit 7 of `anchor_offset`: set on blocks placed by `VoxelWorld::place_block`
+    /// so player-built blocks (including natural materials like stone/dirt/grass)
+    /// always render crisp instead of blending into smooth natural terrain.
+    pub const FLAG_PLAYER_PLACED: u8 = 0x80;
+
     pub const AIR: Self = Self {
         block_id: 0,
         size: 0,
         anchor_offset: 0,
     };
 
+    #[inline]
     pub fn is_air(self) -> bool {
         self.block_id == 0
+    }
+
+    #[inline]
+    pub fn is_player_placed(self) -> bool {
+        (self.anchor_offset & Self::FLAG_PLAYER_PLACED) != 0
     }
 
     pub fn pack_offset(dx: u8, dy: u8, dz: u8) -> u8 {

@@ -111,15 +111,22 @@ pub fn mesh_smooth_chunk(
     let mut dens = vec![1.0f32; vol];
     let mut mats = vec![blocks::STONE as u8; vol];
 
-    // Pre-sample procedural 2D column height + material once per (gx, gz) column.
+    // Pre-sample procedural 2D column height + material at cell centers
+    // `local = (idx - 2) * step + 0.5 * step` so at `step = 1.0`, every corner
+    // of every dual cell `0..=32` maps 1-to-1 to a single voxel cell strictly
+    // inside `PaddedChunk` (`0..=33`). Dual cell `c = n` (`[31.5, 32.5]`) is
+    // bit-for-bit identical to the neighbor chunk's dual cell `c = 0`
+    // (`[-0.5, 0.5]`), eliminating seam cracks even when digging directly
+    // across chunk boundaries.
+    let half_step = 0.5 * step;
     let mut col_h = vec![0.0f32; s * s];
     let mut col_m = vec![blocks::GRASS as u8; s * s];
     if let Some(gen) = generator {
         let slope_r = step.max(1.0);
         for gz_i in 0..s {
-            let wz = origin.z + (gz_i as i32 - 1) as f32 * step;
+            let wz = origin.z + (gz_i as i32 - 2) as f32 * step + half_step;
             for gx_i in 0..s {
-                let wx = origin.x + (gx_i as i32 - 1) as f32 * step;
+                let wx = origin.x + (gx_i as i32 - 2) as f32 * step + half_step;
                 let (h, m) = gen.surface_height_and_material_f32(wx, wz, slope_r);
                 col_h[gx_i + gz_i * s] = h;
                 col_m[gx_i + gz_i * s] = m as u8;
@@ -127,38 +134,49 @@ pub fn mesh_smooth_chunk(
         }
     }
 
-    // Track whether any voxel cell disagrees with the procedural SDF (player
-    // edits or carved overhangs). Only when edits exist do we run a local
-    // smoothing pass over the edited region.
-    let mut edited_mask = vec![false; vol];
-    let mut any_edited = false;
+    let cs_i = CHUNK_SIZE as i32;
+    let in_loaded_cell = |lx: i32, ly: i32, lz: i32| -> bool {
+        (lx >= 0 || (lx == -1 && padded.has_neighbor(FaceDir::Nx)))
+            && (lx < cs_i || (lx == cs_i && padded.has_neighbor(FaceDir::Px)))
+            && (ly >= 0 || (ly == -1 && padded.has_neighbor(FaceDir::Ny)))
+            && (ly < cs_i || (ly == cs_i && padded.has_neighbor(FaceDir::Py)))
+            && (lz >= 0 || (lz == -1 && padded.has_neighbor(FaceDir::Nz)))
+            && (lz < cs_i || (lz == cs_i && padded.has_neighbor(FaceDir::Pz)))
+    };
+    let is_natural_smooth = |c: crate::types::CellData| -> bool {
+        blocks::is_smooth_terrain(c.block_id) && !c.is_player_placed() && c.size == 1
+    };
+
+    let mut proc_h_i32 = [0i32; PADDED_SIZE * PADDED_SIZE];
+    if let Some(gen) = generator {
+        let orig_i = coord * cs_i;
+        for pz in 0..PADDED_SIZE as i32 {
+            for px in 0..PADDED_SIZE as i32 {
+                proc_h_i32[px as usize + pz as usize * PADDED_SIZE] =
+                    gen.surface_height(orig_i.x + px - 1, orig_i.z + pz - 1);
+            }
+        }
+    }
 
     for gz_i in 0..s {
-        let local_z = (gz_i as i32 - 1) as f32 * step;
+        let local_z = (gz_i as i32 - 2) as f32 * step + half_step;
         let wz = origin.z + local_z;
+        let lz_cell = local_z.floor() as i32;
         for gy_i in 0..s {
-            let local_y = (gy_i as i32 - 1) as f32 * step;
+            let local_y = (gy_i as i32 - 2) as f32 * step + half_step;
             let wy = origin.y + local_y;
+            let ly_cell = local_y.floor() as i32;
             let base_idx = gy_i * stride_y + gz_i * stride_z;
             for gx_i in 0..s {
-                let local_x = (gx_i as i32 - 1) as f32 * step;
+                let local_x = (gx_i as i32 - 2) as f32 * step + half_step;
                 let wx = origin.x + local_x;
+                let lx_cell = local_x.floor() as i32;
                 let idx = base_idx + gx_i;
-
-                // Map local float position into PaddedChunk cell coordinates (+1 halo offset).
-                let px = (local_x.floor() as i32 + 1).clamp(0, PADDED_SIZE as i32 - 1);
-                let py = (local_y.floor() as i32 + 1).clamp(0, PADDED_SIZE as i32 - 1);
-                let pz = (local_z.floor() as i32 + 1).clamp(0, PADDED_SIZE as i32 - 1);
-                let cell = padded.get(IVec3::new(px, py, pz));
-                let voxel_smooth_solid =
-                    blocks::is_smooth_terrain(cell.block_id) && cell.size == 1;
 
                 if let Some(gen) = generator {
                     let h = col_h[gx_i + gz_i * s];
-                    let mut d = wy - (h + 0.5);
+                    let mut d = wy - (h + 1.0);
                     if micro_detail > 0.001 && d.abs() < 2.5 {
-                        // Deterministic high-frequency rock/soil micro-crags
-                        // (kept subtle on meadows, slightly richer on rock/cliffs).
                         let m_id = col_m[gx_i + gz_i * s] as u16;
                         let gain = if m_id == blocks::CLIFF_ROCK || m_id == blocks::STONE {
                             micro_detail * 1.35
@@ -167,37 +185,41 @@ pub fn mesh_smooth_chunk(
                         };
                         d += gen.micro_detail_3d(wx, wy, wz) * gain;
                     }
-                    // Only compare against the voxel grid when the sample lies
-                    // inside loaded chunk memory (never treat an unloaded
-                    // Lod0/Lod1 boundary halo as "mined air").
-                    let lx_i = local_x.floor() as i32;
-                    let ly_i = local_y.floor() as i32;
-                    let lz_i = local_z.floor() as i32;
-                    let cs = CHUNK_SIZE as i32;
-                    let in_loaded_halo = (lx_i >= 0 || (lx_i == -1 && padded.has_neighbor(FaceDir::Nx)))
-                        && (lx_i < cs || (lx_i == cs && padded.has_neighbor(FaceDir::Px)))
-                        && (ly_i >= 0 || (ly_i == -1 && padded.has_neighbor(FaceDir::Ny)))
-                        && (ly_i < cs || (ly_i == cs && padded.has_neighbor(FaceDir::Py)))
-                        && (lz_i >= 0 || (lz_i == -1 && padded.has_neighbor(FaceDir::Nz)))
-                        && (lz_i < cs || (lz_i == cs && padded.has_neighbor(FaceDir::Pz)));
-                    let proc_solid = d < 0.0;
-                    if in_loaded_halo && voxel_smooth_solid != proc_solid {
-                        let cell_center_d = (local_y.floor() + 0.5 + origin.y) - (h + 0.5);
-                        if (voxel_smooth_solid && cell_center_d > 0.65)
-                            || (!voxel_smooth_solid && cell_center_d < -0.65)
-                        {
-                            d = if voxel_smooth_solid { -1.0 } else { 1.0 };
-                            edited_mask[idx] = true;
-                            any_edited = true;
+
+                    let mut mat_pick = col_m[gx_i + gz_i * s];
+                    if in_loaded_cell(lx_cell, ly_cell, lz_cell) {
+                        let px = (lx_cell + 1) as usize;
+                        let py = (ly_cell + 1) as usize;
+                        let pz = (lz_cell + 1) as usize;
+                        let c = padded.get(IVec3::new(px as i32, py as i32, pz as i32));
+                        if is_natural_smooth(c) {
+                            // Keep the continuous strata surface material on
+                            // untouched slopes (prevents horizontal subsurface
+                            // dirt contour bands), and reveal true subsurface
+                            // dirt/stone wherever digging exposed the cell.
+                            let above_py = (py + 1).min(PADDED_SIZE - 1);
+                            let above_c = padded.get(IVec3::new(px as i32, above_py as i32, pz as i32));
+                            let wy_cell = coord.y * cs_i + ly_cell;
+                            let h_cell = proc_h_i32[px + pz * PADDED_SIZE];
+                            if wy_cell < h_cell && !is_natural_smooth(above_c) {
+                                mat_pick = c.block_id as u8;
+                            }
+                        } else {
+                            let wy_cell = coord.y * cs_i + ly_cell;
+                            let h_cell = proc_h_i32[px + pz * PADDED_SIZE];
+                            if wy_cell <= h_cell {
+                                d = 1.0;
+                            }
                         }
                     }
                     dens[idx] = d;
-                    mats[idx] = if voxel_smooth_solid {
-                        cell.block_id as u8
-                    } else {
-                        col_m[gx_i + gz_i * s]
-                    };
+                    mats[idx] = mat_pick;
                 } else {
+                    let px = (lx_cell + 1).clamp(0, PADDED_SIZE as i32 - 1);
+                    let py = (ly_cell + 1).clamp(0, PADDED_SIZE as i32 - 1);
+                    let pz = (lz_cell + 1).clamp(0, PADDED_SIZE as i32 - 1);
+                    let cell = padded.get(IVec3::new(px, py, pz));
+                    let voxel_smooth_solid = is_natural_smooth(cell);
                     dens[idx] = if voxel_smooth_solid { -1.0 } else { 1.0 };
                     mats[idx] = if voxel_smooth_solid {
                         cell.block_id as u8
@@ -209,19 +231,15 @@ pub fn mesh_smooth_chunk(
         }
     }
 
-    // Smooth binary occupancy transitions: full-grid blur when there is no
-    // procedural generator, or localized blur around edited/overhang regions
-    // when a generator is present.
     if generator.is_none() {
         blur_3d_inplace(&mut dens, s);
-    } else if any_edited {
-        blur_edited_regions(&mut dens, &edited_mask, s);
     }
 
     extract_surface_nets(
         n,
         s,
         step,
+        -0.5 * step,
         &dens,
         &mats,
         |local_pos, normal| sample_padded_light(padded, local_pos, normal),
@@ -282,7 +300,7 @@ pub fn mesh_smooth_lod(
             for gx_i in 0..s {
                 let h = col_h[gx_i + gz_i * s];
                 let idx = base_idx + gx_i;
-                dens[idx] = wy - (h + 0.5);
+                dens[idx] = wy - (h + 1.0);
                 mats[idx] = col_m[gx_i + gz_i * s];
             }
         }
@@ -292,6 +310,7 @@ pub fn mesh_smooth_lod(
         n,
         s,
         step,
+        0.0,
         &dens,
         &mats,
         |local_pos, normal| {
@@ -316,6 +335,7 @@ fn extract_surface_nets<F>(
     n: usize,
     s: usize,
     step: f32,
+    pos_offset: f32,
     dens: &[f32],
     mats: &[u8],
     light_at: F,
@@ -383,7 +403,8 @@ where
                 } else {
                     Vec3::splat(0.5)
                 };
-                let pos = (Vec3::new(cx as f32, cy as f32, cz as f32) + local_cell) * step;
+                let pos = (Vec3::new(cx as f32, cy as f32, cz as f32) + local_cell) * step
+                    + Vec3::splat(pos_offset);
 
                 // Trilinearly-interpolated central-difference gradient normal.
                 let normal = sample_gradient_normal(dens, s, cx + 1, cy + 1, cz + 1, local_cell);
@@ -744,42 +765,6 @@ fn blur_3d_inplace(dens: &mut [f32], s: usize) {
     dens.copy_from_slice(&tmp);
 }
 
-/// Blurs only samples within a 1-cell Chebyshev neighborhood of `edited_mask`
-/// so player digs/fills contour smoothly while leaving untouched terrain crisp
-/// and exact.
-fn blur_edited_regions(dens: &mut [f32], edited_mask: &[bool], s: usize) {
-    let src = dens.to_vec();
-    let stride_y = s;
-    let stride_z = s * s;
-    for z in 1..(s - 1) {
-        for y in 1..(s - 1) {
-            for x in 1..(s - 1) {
-                let idx = x + y * stride_y + z * stride_z;
-                // Check if self or any 6-neighbor was edited.
-                let near_edit = edited_mask[idx]
-                    || edited_mask[idx - 1]
-                    || edited_mask[idx + 1]
-                    || edited_mask[idx - stride_y]
-                    || edited_mask[idx + stride_y]
-                    || edited_mask[idx - stride_z]
-                    || edited_mask[idx + stride_z];
-                if !near_edit {
-                    continue;
-                }
-                let avg = (src[idx] * 2.0
-                    + src[idx - 1]
-                    + src[idx + 1]
-                    + src[idx - stride_y]
-                    + src[idx + stride_y]
-                    + src[idx - stride_z]
-                    + src[idx + stride_z])
-                    / 8.0;
-                dens[idx] = avg;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,7 +879,11 @@ mod tests {
         let min_y_near = |m: &SmoothMesh| -> f32 {
             m.vertices
                 .iter()
-                .filter(|v| (v.position[0] - 16.5).abs() < 1.5 && (v.position[2] - 16.5).abs() < 1.5)
+                .filter(|v| {
+                    v.position[1] > 5.0
+                        && (v.position[0] - 16.5).abs() < 1.5
+                        && (v.position[2] - 16.5).abs() < 1.5
+                })
                 .map(|v| v.position[1])
                 .fold(f32::INFINITY, f32::min)
         };

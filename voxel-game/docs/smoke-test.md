@@ -143,6 +143,14 @@ VOXEL_SHOT=1 VOXEL_SHOT_VIEW="-205.7,149.1,-143.2,-17,-24" \
     cargo run -p voxel_client
 ```
 
+## Build & remove edit harness (`--smoke-test-edit` → `smoke_test_edit.png`)
+
+`cargo run -p voxel_client -- --smoke-test-edit` places a close-up camera on a
+smooth grassy hillside, places crisp `4×4` stone, `2×2` wood, `1×1` lantern,
+and `1×1` stone/dirt blocks, and digs a `1×1` hole, `2×2×2` pit, and 3-block
+trench across a chunk boundary to verify flush block placement, crack-free
+digging across seams, and zero floating crusts.
+
 ## 20-second path performance benchmark (`--perf-test`)
 
 `cargo run -p voxel_client -- --perf-test` (in `voxel_client::profiler`) runs
