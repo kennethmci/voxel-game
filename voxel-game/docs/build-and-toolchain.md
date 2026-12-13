@@ -68,6 +68,7 @@ cargo run -p voxel_client -- --stream-quality high  # streaming budget preset (l
 cargo run -p voxel_client -- --lighting-quality low # shadows/bloom/specular preset (low|medium|high)
 cargo run -p voxel_client -- --weather storm        # pin weather (clear|overcast|rain|storm)
 cargo run -p voxel_client -- --weather-quality high # rain/snow particle budget (low|medium|high)
+cargo run -p voxel_client -- --terrain-quality high # smooth terrain POM & 0.5m near subdiv (low|medium|high)
 ```
 
 ## Verification commands (in order)
