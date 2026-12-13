@@ -13,7 +13,7 @@ use voxel_core::raycast;
 use voxel_core::terrain::TerrainConfig;
 use voxel_core::types::BlockSize;
 
-use crate::world_sync::{SharedWorld, StreamingCenter};
+use crate::world_sync::{ChunkColliders, SharedWorld, StreamingCenter};
 
 /// Block ID placed by the player (stone).
 const PLACE_BLOCK_ID: u16 = 1;
@@ -344,10 +344,143 @@ fn box_collides(
     false
 }
 
+/// `true` when `p` is a crisp (non-smooth-terrain or multi-scale) solid block.
+fn is_crisp_solid(world: &voxel_core::world::VoxelWorld, p: IVec3) -> bool {
+    world.get_cell(p).is_some_and(|c| {
+        voxel_core::blocks::is_collidable(c.block_id)
+            && (!voxel_core::blocks::is_smooth_terrain(c.block_id) || c.size > 1)
+    })
+}
+
+/// Checks crisp blocks + tree trunks (used alongside smooth triangle-mesh
+/// collision so the player glides up smooth slopes while still colliding
+/// squarely with buildings and trees).
+fn box_collides_crisp(
+    world: &voxel_core::world::VoxelWorld,
+    veg: Option<&crate::vegetation_manager::VegLodManager>,
+    feet: Vec3,
+) -> bool {
+    let min = Vec3::new(feet.x - HALF_WIDTH, feet.y, feet.z - HALF_WIDTH);
+    let max = Vec3::new(feet.x + HALF_WIDTH, feet.y + HEIGHT, feet.z + HALF_WIDTH);
+    let lo = min.floor().as_ivec3();
+    let hi = (max - Vec3::splat(1e-4)).floor().as_ivec3();
+    for z in lo.z..=hi.z {
+        for y in lo.y..=hi.y {
+            for x in lo.x..=hi.x {
+                if is_crisp_solid(world, IVec3::new(x, y, z)) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(veg) = veg {
+        if veg.collides_player(min, max) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collects references to smooth `ChunkCollider`s overlapping `[min, max]`.
+fn nearby_colliders<'a>(
+    colliders: &'a ChunkColliders,
+    min: Vec3,
+    max: Vec3,
+) -> Vec<&'a voxel_core::collision::ChunkCollider> {
+    let cs = voxel_core::types::CHUNK_SIZE as i32;
+    let c0 = IVec3::new(
+        (min.x.floor() as i32).div_euclid(cs),
+        (min.y.floor() as i32).div_euclid(cs),
+        (min.z.floor() as i32).div_euclid(cs),
+    );
+    let c1 = IVec3::new(
+        (max.x.floor() as i32).div_euclid(cs),
+        (max.y.floor() as i32).div_euclid(cs),
+        (max.z.floor() as i32).div_euclid(cs),
+    );
+    let mut out = Vec::new();
+    for cz in c0.z..=c1.z {
+        for cy in c0.y..=c1.y {
+            for cx in c0.x..=c1.x {
+                if let Some(col) = colliders.map.get(&IVec3::new(cx, cy, cz)) {
+                    out.push(col.as_ref());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Hybrid raycast: tests smooth terrain triangle colliders AND the voxel DDA
+/// grid so aiming at a smooth slope targets the exact underlying voxel cell
+/// while crisp buildings/multi-scale blocks hit squarely.
+fn raycast_hybrid(
+    world: &voxel_core::world::VoxelWorld,
+    colliders: Option<&ChunkColliders>,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+) -> Option<raycast::RaycastHit> {
+    let dda_hit = raycast::raycast(world, origin, dir, max_dist);
+    let Some(colliders) = colliders else {
+        return dda_hit;
+    };
+    let end = origin + dir * max_dist;
+    let cols = nearby_colliders(colliders, origin.min(end) - Vec3::ONE, origin.max(end) + Vec3::ONE);
+    if cols.is_empty() {
+        return dda_hit;
+    }
+    let Some((t_smooth, hit_pos, normal)) =
+        voxel_core::collision::raycast_colliders(origin, dir, max_dist, &cols)
+    else {
+        return dda_hit;
+    };
+    if let Some(ref dda) = dda_hit {
+        let is_crisp = world
+            .get_cell(dda.hit_cell)
+            .is_some_and(|c| !voxel_core::blocks::is_smooth_terrain(c.block_id) || c.size > 1);
+        let dda_dist = (dda.hit_cell.as_vec3() + Vec3::splat(0.5)).distance(origin);
+        if is_crisp && dda_dist <= t_smooth + 0.5 {
+            return dda_hit;
+        }
+    }
+    let inside = (hit_pos - normal * 0.35).floor().as_ivec3();
+    let hit_cell = if world.get_cell(inside).is_some_and(|c| voxel_core::blocks::is_opaque(c.block_id)) {
+        inside
+    } else if let Some(ref dda) = dda_hit {
+        dda.hit_cell
+    } else {
+        inside
+    };
+    let cell = world.get_cell(hit_cell)?;
+    if !voxel_core::blocks::is_opaque(cell.block_id) {
+        return dda_hit;
+    }
+    let block_size = BlockSize::from_u8(cell.size).unwrap_or(BlockSize::S1);
+    let block_anchor = hit_cell - cell.unpack_offset();
+    let an = normal.abs();
+    let face_normal = if an.y >= an.x && an.y >= an.z {
+        if normal.y >= 0.0 { IVec3::Y } else { IVec3::NEG_Y }
+    } else if an.x >= an.z {
+        if normal.x >= 0.0 { IVec3::X } else { IVec3::NEG_X }
+    } else if normal.z >= 0.0 {
+        IVec3::Z
+    } else {
+        IVec3::NEG_Z
+    };
+    Some(raycast::RaycastHit {
+        hit_cell,
+        block_anchor,
+        block_size,
+        block_id: cell.block_id,
+        face_normal,
+    })
+}
+
 /// WASD + gamepad-left-stick movement. `F`/X or double-tapping A toggles fly,
 /// `Space`/A jumps or flies up, `Shift`/B flies down, `1`/`2`/`3` select block
-/// size (Y cycles). Walk mode uses gravity with axis-separated AABB collision
-/// against the grid.
+/// size (Y cycles). Walk mode uses gravity with smooth slope capsule collision
+/// on natural terrain plus axis-separated AABB collision on crisp blocks/trees.
 pub(crate) fn apply_movement(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -358,6 +491,7 @@ pub(crate) fn apply_movement(
     mut last_a_tap: Local<f32>,
     underwater: Option<ResMut<crate::water::UnderwaterState>>,
     veg: Option<Res<crate::vegetation_manager::VegLodManager>>,
+    colliders: Option<Res<ChunkColliders>>,
 ) {
     let _p = crate::profiler::scope(crate::profiler::Feature::Player);
     if ui.as_deref().is_some_and(|u| u.settings_open) {
@@ -487,32 +621,78 @@ pub(crate) fn apply_movement(
         }
     }
 
-    // Integrate axis-by-axis so sliding along walls works.
+    // Integrate movement: when smooth terrain colliders are loaded around the
+    // player, collide crisp blocks/trees via AABB and resolve natural slopes
+    // via smooth capsule-vs-triangle slide so the player walks smoothly up hills.
     let mut feet = transform.translation - Vec3::Y * EYE_HEIGHT;
     player.grounded = false;
 
     let veg_ref = veg.as_deref();
-    let dx = player.velocity.x * dt;
-    if !box_collides(&world, veg_ref, feet + Vec3::X * dx) {
-        feet.x += dx;
-    } else {
-        player.velocity.x = 0.0;
-    }
-    let dz = player.velocity.z * dt;
-    if !box_collides(&world, veg_ref, feet + Vec3::Z * dz) {
-        feet.z += dz;
-    } else {
-        player.velocity.z = 0.0;
-    }
-    let dy = player.velocity.y * dt;
-    if box_collides(&world, veg_ref, feet + Vec3::Y * dy) {
-        if dy < 0.0 {
-            player.grounded = true;
-            player.impact_speed = player.velocity.y.abs();
+    let probe_min = feet - Vec3::new(HALF_WIDTH + 1.0, 1.5, HALF_WIDTH + 1.0);
+    let probe_max = feet + Vec3::new(HALF_WIDTH + 1.0, HEIGHT + 1.5, HALF_WIDTH + 1.0);
+    let cols = colliders
+        .as_deref()
+        .map(|c| nearby_colliders(c, probe_min, probe_max))
+        .unwrap_or_default();
+
+    if !cols.is_empty() && !player.flying {
+        let dx = player.velocity.x * dt;
+        if !box_collides_crisp(&world, veg_ref, feet + Vec3::X * dx) {
+            feet.x += dx;
+        } else {
+            player.velocity.x = 0.0;
         }
-        player.velocity.y = 0.0;
+        let dz = player.velocity.z * dt;
+        if !box_collides_crisp(&world, veg_ref, feet + Vec3::Z * dz) {
+            feet.z += dz;
+        } else {
+            player.velocity.z = 0.0;
+        }
+        let dy = player.velocity.y * dt;
+        if box_collides_crisp(&world, veg_ref, feet + Vec3::Y * dy) {
+            if dy < 0.0 {
+                player.grounded = true;
+                player.impact_speed = player.velocity.y.abs();
+            }
+            player.velocity.y = 0.0;
+        } else {
+            feet.y += dy;
+        }
+        let res = voxel_core::collision::resolve_capsule(feet, HALF_WIDTH, HEIGHT, &cols);
+        feet = res.feet;
+        if res.grounded {
+            if player.velocity.y < 0.0 {
+                player.impact_speed = player.velocity.y.abs();
+                player.velocity.y = 0.0;
+            }
+            player.grounded = true;
+        }
+        if res.hit_ceiling && player.velocity.y > 0.0 {
+            player.velocity.y = 0.0;
+        }
     } else {
-        feet.y += dy;
+        let dx = player.velocity.x * dt;
+        if !box_collides(&world, veg_ref, feet + Vec3::X * dx) {
+            feet.x += dx;
+        } else {
+            player.velocity.x = 0.0;
+        }
+        let dz = player.velocity.z * dt;
+        if !box_collides(&world, veg_ref, feet + Vec3::Z * dz) {
+            feet.z += dz;
+        } else {
+            player.velocity.z = 0.0;
+        }
+        let dy = player.velocity.y * dt;
+        if box_collides(&world, veg_ref, feet + Vec3::Y * dy) {
+            if dy < 0.0 {
+                player.grounded = true;
+                player.impact_speed = player.velocity.y.abs();
+            }
+            player.velocity.y = 0.0;
+        } else {
+            feet.y += dy;
+        }
     }
 
     transform.translation = feet + Vec3::Y * EYE_HEIGHT;
@@ -586,6 +766,7 @@ fn selection_gizmo(
     time: Res<Time>,
     players: Query<&Transform, With<Player>>,
     world: Res<SharedWorld>,
+    colliders: Option<Res<ChunkColliders>>,
     damage: Res<BlockDamage>,
     mut gizmos: Gizmos,
 ) {
@@ -597,7 +778,7 @@ fn selection_gizmo(
     let Ok(world) = world.0.try_read() else {
         return;
     };
-    if let Some(hit) = raycast::raycast(&world, t.translation, dir, 8.0) {
+    if let Some(hit) = raycast_hybrid(&world, colliders.as_deref(), t.translation, dir, 8.0) {
         let extent = hit.block_size.extent() as f32;
         // Center of the whole block, nudged out along the struck face so the
         // wireframe doesn't z-fight with the block surface.
@@ -631,6 +812,7 @@ fn block_interaction(
     gamepads: Query<&Gamepad>,
     players: Query<&Transform, With<Player>>,
     world: Res<SharedWorld>,
+    colliders: Option<Res<ChunkColliders>>,
     selected: Res<SelectedSize>,
     hotbar: Option<Res<crate::hud::Hotbar>>,
     ui: Option<Res<crate::hud::UiState>>,
@@ -667,7 +849,7 @@ fn block_interaction(
     let dir = t.forward().as_vec3();
     let mut world = world.write_timed();
     if breaking {
-        if let Some(hit) = raycast::raycast(&world, t.translation, dir, 8.0) {
+        if let Some(hit) = raycast_hybrid(&world, colliders.as_deref(), t.translation, dir, 8.0) {
             let total = hits_to_break(hit.block_size);
             let left = if damage.anchor == Some(hit.block_anchor)
                 && now - damage.last_hit < MINING_DECAY
@@ -699,7 +881,7 @@ fn block_interaction(
         }
     }
     if placing {
-        if let Some(hit) = raycast::raycast(&world, t.translation, dir, 8.0) {
+        if let Some(hit) = raycast_hybrid(&world, colliders.as_deref(), t.translation, dir, 8.0) {
             let place_size = hotbar.as_deref().map_or(selected.0, |h| h.size);
             let place_id = hotbar.as_deref().map_or(PLACE_BLOCK_ID, |h| h.active_block_id());
             let anchor = raycast::placement_anchor(&hit, place_size);

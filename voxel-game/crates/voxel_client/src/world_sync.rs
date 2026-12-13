@@ -13,13 +13,17 @@ use std::sync::{Arc, Mutex, RwLock};
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 
+use voxel_core::blocks;
 use voxel_core::chunk::Chunk;
+use voxel_core::collision::ChunkCollider;
 use voxel_core::mesher::{self, ChunkMesh, PaddedChunk};
+use voxel_core::surface_nets::{self, SmoothMesh};
 use voxel_core::terrain::TerrainGenerator;
 use voxel_core::types::{CellData, CHUNK_SIZE};
 use voxel_core::world::VoxelWorld;
 
 use crate::material::{self, VoxelLightMaterial};
+use crate::terrain_material::{self, SmoothTerrainAssets, TerrainDetailConfig};
 use crate::textures;
 
 /// Shared world handle so mesh tasks never hold a Bevy resource lock.
@@ -75,10 +79,26 @@ pub struct BlockAssets {
 }
 
 /// Entity per chunk coordinate, updated in place when fresh meshes arrive.
+/// `smooth` tracks the optional Surface Nets smooth terrain child entity
+/// (despawns cascade with the parent); `near_subdiv` records which chunks were
+/// meshed at 0.5 m (`Lod0-Near`) resolution.
 #[derive(Resource, Default)]
 pub struct ChunkEntities {
     pub map: HashMap<IVec3, Entity>,
+    pub smooth: HashMap<IVec3, Entity>,
+    pub near_subdiv: HashSet<IVec3>,
 }
+
+/// Per-chunk smooth-terrain triangle colliders for `Lod0` (used by `player.rs`
+/// for smooth slope walking and smooth-surface raycasting).
+#[derive(Resource, Default)]
+pub struct ChunkColliders {
+    pub map: HashMap<IVec3, Arc<ChunkCollider>>,
+}
+
+/// Finished chunk payload from the compute pool:
+/// `(coord, crisp_mesh, smooth_mesh, smooth_collider, was_near_subdiv)`.
+type MeshDone = (IVec3, Option<Mesh>, Option<Mesh>, Option<Arc<ChunkCollider>>, bool);
 
 /// Channel carrying finished meshes from the compute pool back to the main
 /// world. The tasks build the Bevy `Mesh` themselves (`to_bevy_mesh` is pure),
@@ -86,8 +106,8 @@ pub struct ChunkEntities {
 /// mutex-wrapped because `Resource` requires `Sync`.
 #[derive(Resource)]
 pub struct MeshChannel {
-    tx: mpsc::Sender<(IVec3, Option<Mesh>)>,
-    rx: Mutex<mpsc::Receiver<(IVec3, Option<Mesh>)>>,
+    tx: mpsc::Sender<MeshDone>,
+    rx: Mutex<mpsc::Receiver<MeshDone>>,
 }
 
 impl Default for MeshChannel {
@@ -201,12 +221,14 @@ pub fn build(
     lod0_radius: i32,
 ) {
     material::build(app);
+    terrain_material::build(app);
     crate::atmosphere::build(app);
     crate::lighting::build(app);
     crate::weather::build(app);
     app.insert_resource(SharedWorld(Arc::new(RwLock::new(world))))
         .init_resource::<MeshChannel>()
         .init_resource::<ChunkEntities>()
+        .init_resource::<ChunkColliders>()
         .init_resource::<StreamConfig>()
         .add_systems(Startup, setup_block_assets)
         .add_systems(Update, (queue_dirty_chunks, receive_meshes).chain());
@@ -431,17 +453,42 @@ fn queue_dirty_chunks(
     world: Res<SharedWorld>,
     channel: ResMut<MeshChannel>,
     streams: Res<StreamConfig>,
+    terrain_cfg: Res<TerrainDetailConfig>,
+    stream: Option<Res<TerrainStream>>,
+    center: Option<Res<StreamingCenter>>,
+    entities: Res<ChunkEntities>,
 ) {
     let _p = crate::profiler::scope(crate::profiler::Feature::MeshQueue);
     let budget = streams.quality.scaled(SNAPSHOT_BUDGET);
-    let has_dirty = {
-        let Ok(w) = world.0.try_read() else { return };
-        !w.dirty_chunk_coords().is_empty()
-    };
+    let near_r = terrain_cfg.quality.near_subdiv_radius();
+    let micro = terrain_cfg.quality.micro_detail();
+    let center_c = center.as_deref().map_or(IVec3::ZERO, |c| c.0);
+
+    // Also re-queue any loaded chunk whose 0.5m near-subdivision state flipped
+    // (player moved or `TerrainDetailQuality` switched at runtime).
+    let mut subdiv_flips: Vec<IVec3> = Vec::new();
+    if stream.is_some() {
+        for &coord in entities.map.keys() {
+            let want_near = near_r > 0 && voxel_core::lod::in_lod_disk(center_c, coord, near_r);
+            let is_near = entities.near_subdiv.contains(&coord);
+            if want_near != is_near {
+                subdiv_flips.push(coord);
+                if subdiv_flips.len() >= budget {
+                    break;
+                }
+            }
+        }
+    }
+
+    let has_dirty = !subdiv_flips.is_empty()
+        || {
+            let Ok(w) = world.0.try_read() else { return };
+            !w.dirty_chunk_coords().is_empty()
+        };
     if !has_dirty {
         return;
     }
-    let coords: Vec<IVec3> = {
+    let mut coords: Vec<IVec3> = {
         let Ok(mut w) = world.0.try_write() else { return };
         let coords: Vec<IVec3> = w.dirty_chunk_coords().into_iter().take(budget).collect();
         for &coord in &coords {
@@ -449,9 +496,22 @@ fn queue_dirty_chunks(
         }
         coords
     };
+    for c in subdiv_flips {
+        if coords.len() >= budget {
+            break;
+        }
+        if !coords.contains(&c) {
+            coords.push(c);
+        }
+    }
+    let gen_opt = stream.as_ref().map(|s| s.generator.clone());
     for coord in coords {
         let shared = world.0.clone();
         let tx = channel.tx.clone();
+        let gen = gen_opt.clone();
+        let is_near = near_r > 0 && voxel_core::lod::in_lod_disk(center_c, coord, near_r);
+        let step = if is_near { 0.5 } else { 1.0 };
+        let micro_amp = if is_near { micro } else { 0.0 };
         AsyncComputeTaskPool::get()
             .spawn(async move {
                 let padded = {
@@ -461,9 +521,29 @@ fn queue_dirty_chunks(
                     }
                     PaddedChunk::from_world(&w, coord)
                 };
-                let mesh = mesher::mesh_padded(&padded);
-                let opaque = (!mesh.vertices.is_empty()).then(|| to_bevy_mesh(&mesh));
-                let _ = tx.send((coord, opaque));
+                if let Some(ref generator) = gen {
+                    // Hybrid mode (interactive + LOD smoke test): smooth Surface
+                    // Nets for natural terrain, crisp greedy mesher for man-made
+                    // and multi-scale (`S2`/`S4`) blocks.
+                    let crisp_cm = mesher::mesh_padded_crisp(&padded);
+                    let crisp = (!crisp_cm.vertices.is_empty()).then(|| to_bevy_mesh(&crisp_cm));
+                    let smooth_sm = surface_nets::mesh_smooth_chunk(
+                        coord,
+                        &padded,
+                        Some(generator.as_ref()),
+                        step,
+                        micro_amp,
+                    );
+                    let origin = (coord * CHUNK_SIZE as i32).as_vec3();
+                    let collider = ChunkCollider::from_smooth_mesh(origin, &smooth_sm).map(Arc::new);
+                    let smooth = (!smooth_sm.is_empty()).then(|| to_bevy_smooth_mesh(&smooth_sm));
+                    let _ = tx.send((coord, crisp, smooth, collider, is_near));
+                } else {
+                    // Diorama / non-procedural mode (`--smoke-test`): pure crisp blocks.
+                    let mesh = mesher::mesh_padded(&padded);
+                    let opaque = (!mesh.vertices.is_empty()).then(|| to_bevy_mesh(&mesh));
+                    let _ = tx.send((coord, opaque, None, None, false));
+                }
             })
             .detach();
     }
@@ -479,21 +559,36 @@ pub fn receive_meshes(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<BlockAssets>,
+    smooth_assets: Option<Res<SmoothTerrainAssets>>,
     mut entities: ResMut<ChunkEntities>,
+    mut colliders: ResMut<ChunkColliders>,
 ) {
     let _p = crate::profiler::scope(crate::profiler::Feature::MeshApply);
     let budget = streams.quality.scaled(MESH_APPLY_BUDGET);
     let rx = channel.rx.lock().unwrap();
     for _ in 0..budget {
-        let Ok((coord, mesh)) = rx.try_recv() else { break };
-        let handle = mesh.map(|m| meshes.add(m));
+        let Ok((coord, crisp_mesh, smooth_mesh, collider, is_near)) = rx.try_recv() else { break };
+        if is_near {
+            entities.near_subdiv.insert(coord);
+        } else {
+            entities.near_subdiv.remove(&coord);
+        }
+        match collider {
+            Some(c) => {
+                colliders.map.insert(coord, c);
+            }
+            None => {
+                colliders.map.remove(&coord);
+            }
+        }
+        let handle = crisp_mesh.map(|m| meshes.add(m));
         let origin = IVec3::new(
             coord.x * voxel_core::types::CHUNK_SIZE as i32,
             coord.y * voxel_core::types::CHUNK_SIZE as i32,
             coord.z * voxel_core::types::CHUNK_SIZE as i32,
         )
         .as_vec3();
-        match entities.map.get(&coord).copied() {
+        let parent = match entities.map.get(&coord).copied() {
             Some(entity) => {
                 let mut e = commands.entity(entity);
                 if let Some(h) = handle {
@@ -501,6 +596,7 @@ pub fn receive_meshes(
                 } else {
                     e.remove::<(Mesh3d, MeshMaterial3d<material::VoxelLightMaterial>)>();
                 }
+                entity
             }
             None => {
                 let mut spawn = commands.spawn((
@@ -512,9 +608,76 @@ pub fn receive_meshes(
                 }
                 let entity = spawn.id();
                 entities.map.insert(coord, entity);
+                entity
             }
+        };
+        match (smooth_mesh, entities.smooth.get(&coord).copied()) {
+            (Some(smesh), Some(child)) => {
+                let h = meshes.add(smesh);
+                commands.entity(child).insert(Mesh3d(h));
+            }
+            (Some(smesh), None) => {
+                let Some(sa) = smooth_assets.as_ref() else { continue };
+                let h = meshes.add(smesh);
+                let child = commands
+                    .spawn((
+                        ChildOf(parent),
+                        Mesh3d(h),
+                        MeshMaterial3d(sa.material.clone()),
+                    ))
+                    .id();
+                entities.smooth.insert(coord, child);
+            }
+            (None, Some(child)) => {
+                commands.entity(child).despawn();
+                entities.smooth.remove(&coord);
+            }
+            (None, None) => {}
         }
     }
+}
+
+/// Converts a `voxel_core` [`SmoothMesh`] into a Bevy `Mesh` carrying the 5
+/// attributes declared by [`terrain_material::SmoothTerrainMaterial`].
+pub fn to_bevy_smooth_mesh(sm: &SmoothMesh) -> Mesh {
+    let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default());
+    let len = sm.vertices.len();
+    let mut positions = Vec::with_capacity(len);
+    let mut colors = Vec::with_capacity(len);
+    let mut normals = Vec::with_capacity(len);
+    let mut splat_a = Vec::with_capacity(len);
+    let mut splat_b = Vec::with_capacity(len);
+    for v in &sm.vertices {
+        positions.push(v.position);
+        colors.push(v.color);
+        normals.push(v.normal);
+        let mut a = [0.0f32; 4]; // [grass, dirt, stone, cliff_rock]
+        let mut b = [0.0f32; 4]; // [sand, snow, 0, 0]
+        for k in 0..4 {
+            let w = v.mat_weights[k];
+            if w <= 0.0 {
+                continue;
+            }
+            match v.mat_ids[k] as u16 {
+                blocks::GRASS => a[0] += w,
+                blocks::DIRT => a[1] += w,
+                blocks::STONE => a[2] += w,
+                blocks::CLIFF_ROCK => a[3] += w,
+                blocks::SAND => b[0] += w,
+                blocks::SNOW => b[1] += w,
+                _ => a[2] += w,
+            }
+        }
+        splat_a.push(a);
+        splat_b.push(b);
+    }
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(terrain_material::ATTRIBUTE_SPLAT_A, splat_a);
+    mesh.insert_attribute(terrain_material::ATTRIBUTE_SPLAT_B, splat_b);
+    mesh.insert_indices(bevy::mesh::Indices::U32(sm.indices.clone()));
+    mesh
 }
 
 /// Converts the core's pure mesh into a Bevy `Mesh`.

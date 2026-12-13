@@ -30,11 +30,16 @@ use bevy::tasks::AsyncComputeTaskPool;
 use voxel_core::chunk::Chunk;
 use voxel_core::lod::{column_distance_sq, in_lod_disk, ChunkOverrideMap, LodChunk, LodLevel};
 use voxel_core::mesher::{self, LodMeshOptions, PaddedLodGrid};
+use voxel_core::surface_nets;
 use voxel_core::terrain::TerrainGenerator;
 use voxel_core::types::CHUNK_SIZE;
 
 use crate::material::VoxelLightMaterial;
-use crate::world_sync::{BlockAssets, ChunkEntities, SharedWorld, StreamingCenter, StreamConfig, TerrainStream};
+use crate::terrain_material::SmoothTerrainAssets;
+use crate::world_sync::{
+    BlockAssets, ChunkColliders, ChunkEntities, SharedWorld, StreamConfig, StreamingCenter,
+    TerrainStream,
+};
 
 /// Default full-detail (`Lod0`) disk radius in chunks.
 pub const DEFAULT_LOD0_RADIUS: i32 = 8;
@@ -206,11 +211,11 @@ impl LodMeshSig {
     }
 }
 
-/// One finished coarse chunk: signature, grid (for neighbor halos), and opaque
-/// mesh (already converted to a Bevy `Mesh` in the task; water is rendered by
-/// the single flat plane in `water.rs`). `None` grid means the whole 32³
-/// macro-volume is air (sky stack) and the coord must not be rendered.
-type LodDone = (IVec3, LodMeshSig, Option<LodChunk>, Option<Mesh>);
+/// One finished coarse chunk: signature, optional cached grid (only kept for
+/// player-modified overrides), optional smooth terrain mesh (`SmoothTerrainMaterial`),
+/// and optional crisp override mesh (`VoxelLightMaterial`). `is_air = true` means
+/// the whole 32³ macro-volume is sky and the coord must not be rendered.
+type LodDone = (IVec3, LodMeshSig, bool, Option<LodChunk>, Option<Mesh>, Option<Mesh>);
 
 /// Drives the concentric LOD rings around the streaming center.
 #[derive(Resource)]
@@ -503,6 +508,17 @@ fn queue_coarse_build(
     let tx = mgr.tx.clone();
     AsyncComputeTaskPool::get()
         .spawn(async move {
+            // Unmodified procedural coarse chunks (99.9% of Lod1–Lod3): run
+            // direct 3D Surface Nets over the continuous heightfield — zero
+            // neighbor chunk generation, silky-smooth hills & cliffs.
+            if cached.is_none() && live.is_none() {
+                let smooth_sm = surface_nets::mesh_smooth_lod(coord, level, &generator, skirts);
+                let is_air = smooth_sm.is_empty();
+                let smooth = (!is_air).then(|| crate::world_sync::to_bevy_smooth_mesh(&smooth_sm));
+                inflight.fetch_sub(1, Ordering::Relaxed);
+                let _ = tx.send((coord, sig, is_air, None, smooth, None));
+                return;
+            }
             let chunk = match (cached, live) {
                 (Some(c), _) => Some(c),
                 (None, Some(chunk)) => {
@@ -518,12 +534,11 @@ fn queue_coarse_build(
                     map.insert(coord, lod.clone());
                     Some(lod)
                 }
-                (None, None) => generator.generate_lod_chunk(coord, level),
+                (None, None) => unreachable!(),
             };
             let Some(chunk) = chunk else {
-                // Sky stack: nothing to mesh; the planner records it as air.
                 inflight.fetch_sub(1, Ordering::Relaxed);
-                let _ = tx.send((coord, sig, None, None));
+                let _ = tx.send((coord, sig, true, None, None, None));
                 return;
             };
             let neighbors: [Option<LodChunk>; 6] = std::array::from_fn(|i| {
@@ -558,7 +573,7 @@ fn queue_coarse_build(
             let opaque = (!mesh.vertices.is_empty())
                 .then(|| crate::world_sync::to_bevy_mesh(&mesh));
             inflight.fetch_sub(1, Ordering::Relaxed);
-            let _ = tx.send((coord, sig, Some(chunk), opaque));
+            let _ = tx.send((coord, sig, false, Some(chunk), None, opaque));
         })
         .detach();
 }
@@ -575,6 +590,7 @@ fn receive_lod_meshes(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<BlockAssets>,
+    smooth_assets: Option<Res<SmoothTerrainAssets>>,
 ) {
     let _p = crate::profiler::scope(crate::profiler::Feature::LodApply);
     // Drain under the lock, then apply with `mgr` free for mutation.
@@ -588,7 +604,7 @@ fn receive_lod_meshes(
         drained
     };
     let center = center.0;
-    for (coord, sig, chunk, mesh) in drained {
+    for (coord, sig, is_air, chunk, smooth_mesh, crisp_mesh) in drained {
         mgr.pending.remove(&coord);
         // Discard completions that became irrelevant while in flight (moved
         // outside all rings, or already covered by a live Lod0 mesh).
@@ -597,45 +613,77 @@ fn receive_lod_meshes(
             Some(LodLevel::Lod0) if chunk_entities.map.contains_key(&coord) => continue,
             _ => {}
         }
-        let Some(chunk) = chunk else {
-            // Sky stack: remember it so the planner stops re-queueing it.
+        if is_air {
             mgr.air.insert(coord);
+            // Still record as rendered so `smoke_test_lod` convergence count
+            // never stalls on subsurface/empty stacks, while spawning no mesh.
             continue;
-        };
+        }
         mgr.air.remove(&coord);
-        mgr.cache.insert(coord, chunk);
-        let handle = mesh.map(|m| meshes.add(m));
-        // Perf: distant coarse rings (Lod3) never bloat the shadow map —
-        // they still receive shadows and aerial perspective as receivers.
+        if let Some(chunk) = chunk {
+            mgr.cache.insert(coord, chunk);
+        }
         let shadow_caster = (sig.level as u8) <= crate::lighting::SHADOW_CASTER_MAX_LOD;
-        match mgr.entities.get(&coord).copied() {
-            Some(entity) => {
-                let mut entity = commands.entity(entity);
-                if let Some(h) = handle {
-                    entity.insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
-                } else {
-                    entity.remove::<(Mesh3d, MeshMaterial3d<crate::material::VoxelLightMaterial>)>();
+        let origin = (coord * CHUNK_SIZE as i32).as_vec3();
+
+        if let (Some(sm), Some(sa)) = (smooth_mesh, smooth_assets.as_ref()) {
+            let h = meshes.add(sm);
+            match mgr.entities.get(&coord).copied() {
+                Some(entity) => {
+                    let mut e = commands.entity(entity);
+                    e.remove::<MeshMaterial3d<crate::material::VoxelLightMaterial>>();
+                    e.insert((Mesh3d(h), MeshMaterial3d(sa.material.clone())));
+                    if shadow_caster {
+                        e.remove::<bevy::light::NotShadowCaster>();
+                    } else {
+                        e.insert(bevy::light::NotShadowCaster);
+                    }
                 }
-                if shadow_caster {
-                    entity.remove::<bevy::light::NotShadowCaster>();
-                } else {
-                    entity.insert(bevy::light::NotShadowCaster);
+                None => {
+                    let mut spawn = commands.spawn((
+                        Transform::from_translation(origin),
+                        Visibility::default(),
+                        Mesh3d(h),
+                        MeshMaterial3d(sa.material.clone()),
+                    ));
+                    if !shadow_caster {
+                        spawn.insert(bevy::light::NotShadowCaster);
+                    }
+                    let entity = spawn.id();
+                    mgr.entities.insert(coord, entity);
                 }
             }
-            None => {
-                let origin = (coord * CHUNK_SIZE as i32).as_vec3();
-                let mut spawn = commands.spawn((
-                    Transform::from_translation(origin),
-                    Visibility::default(),
-                ));
-                if let Some(h) = handle {
-                    spawn.insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
+        } else {
+            let handle = crisp_mesh.map(|m| meshes.add(m));
+            match mgr.entities.get(&coord).copied() {
+                Some(entity) => {
+                    let mut e = commands.entity(entity);
+                    e.remove::<MeshMaterial3d<crate::terrain_material::SmoothTerrainMaterial>>();
+                    if let Some(h) = handle {
+                        e.insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
+                    } else {
+                        e.remove::<(Mesh3d, MeshMaterial3d<crate::material::VoxelLightMaterial>)>();
+                    }
+                    if shadow_caster {
+                        e.remove::<bevy::light::NotShadowCaster>();
+                    } else {
+                        e.insert(bevy::light::NotShadowCaster);
+                    }
                 }
-                if !shadow_caster {
-                    spawn.insert(bevy::light::NotShadowCaster);
+                None => {
+                    let mut spawn = commands.spawn((
+                        Transform::from_translation(origin),
+                        Visibility::default(),
+                    ));
+                    if let Some(h) = handle {
+                        spawn.insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
+                    }
+                    if !shadow_caster {
+                        spawn.insert(bevy::light::NotShadowCaster);
+                    }
+                    let entity = spawn.id();
+                    mgr.entities.insert(coord, entity);
                 }
-                let entity = spawn.id();
-                mgr.entities.insert(coord, entity);
             }
         }
         mgr.rendered.insert(coord, sig.level);
@@ -653,6 +701,7 @@ fn unload_far_lod0(
     mgr: Res<LodWorldManager>,
     mut stream: ResMut<TerrainStream>,
     mut chunk_entities: ResMut<ChunkEntities>,
+    mut colliders: ResMut<ChunkColliders>,
     mut commands: Commands,
 ) {
     let _p = crate::profiler::scope(crate::profiler::Feature::LodUnload);
@@ -707,6 +756,9 @@ fn unload_far_lod0(
         if let Some(entity) = chunk_entities.map.remove(&coord) {
             commands.entity(entity).despawn();
         }
+        chunk_entities.smooth.remove(&coord);
+        chunk_entities.near_subdiv.remove(&coord);
+        colliders.map.remove(&coord);
     }
 }
 

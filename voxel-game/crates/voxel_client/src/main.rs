@@ -15,6 +15,7 @@ mod player;
 mod profiler;
 mod sky;
 mod smoke_test;
+mod terrain_material;
 mod textures;
 mod vegetation;
 mod vegetation_manager;
@@ -49,6 +50,8 @@ fn main() {
         arg_val(&args, "--weather-quality").and_then(weather::WeatherQuality::parse);
     let cli_veg_quality =
         arg_val(&args, "--veg-quality").and_then(voxel_core::vegetation::VegQuality::parse);
+    let cli_terrain_quality =
+        arg_val(&args, "--terrain-quality").and_then(terrain_material::TerrainDetailQuality::parse);
 
     let mut app = App::new();
     app.add_plugins(
@@ -90,6 +93,7 @@ fn main() {
             cli_weather,
             cli_weather_quality,
             cli_veg_quality,
+            cli_terrain_quality,
             perf_test,
         );
     }
@@ -98,6 +102,10 @@ fn main() {
     if (smoke || smoke_lod) && cli_lighting_quality.is_some() {
         let q = cli_lighting_quality.unwrap();
         app.world_mut().resource_mut::<lighting::LightingConfig>().quality = q;
+    }
+    if smoke_lod && cli_terrain_quality.is_some() {
+        let q = cli_terrain_quality.unwrap();
+        app.world_mut().resource_mut::<terrain_material::TerrainDetailConfig>().quality = q;
     }
     app.run();
 }
@@ -126,6 +134,7 @@ fn build_interactive(
     cli_weather: Option<weather::WeatherKind>,
     cli_weather_quality: Option<weather::WeatherQuality>,
     cli_veg_quality: Option<voxel_core::vegetation::VegQuality>,
+    cli_terrain_quality: Option<terrain_material::TerrainDetailQuality>,
     perf_test: bool,
 ) {
     let config = TerrainConfig { seed, ..default() };
@@ -147,6 +156,10 @@ fn build_interactive(
     // `--lighting-quality low|medium|high` — shadows/bloom/specular seam.
     if let Some(q) = cli_lighting_quality {
         app.world_mut().resource_mut::<lighting::LightingConfig>().quality = q;
+    }
+    // `--terrain-quality low|medium|high` — POM / 0.5m near subdivision seam.
+    if let Some(q) = cli_terrain_quality {
+        app.world_mut().resource_mut::<terrain_material::TerrainDetailConfig>().quality = q;
     }
     if std::env::var("VOXEL_NO_LOD").is_err() {
         lod_manager::build(app, lod.clone(), generator.clone());
