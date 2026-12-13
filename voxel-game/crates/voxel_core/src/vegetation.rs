@@ -170,6 +170,10 @@ pub enum VegKind {
     GroundStone,
     /// Small smooth pebble scattered on sand beaches & shorelines.
     BeachPebble,
+    /// Multi-faceted 3D rock boulder / cliff outcrop embedded in slopes & foothills.
+    Boulder,
+    /// 3D mossy fallen timber log / root cluster on forest floors.
+    FallenLog,
 }
 
 impl VegKind {
@@ -195,6 +199,8 @@ impl VegKind {
             Self::LilyPad => 1,
             Self::GroundStone => 3,
             Self::BeachPebble => 3,
+            Self::Boulder => 3,
+            Self::FallenLog => 2,
         }
     }
 
@@ -214,6 +220,8 @@ impl VegKind {
                 | Self::LilyPad
                 | Self::GroundStone
                 | Self::BeachPebble
+                | Self::Boulder
+                | Self::FallenLog
         )
     }
 }
@@ -744,9 +752,12 @@ fn build_archetype(kind: VegKind, variant: u8) -> MicroGrid {
         VegKind::OakTree => build_oak_tree(&mut rng),
         VegKind::PineTree => build_pine_tree(&mut rng),
         VegKind::BirchTree => build_birch_tree(&mut rng),
-        VegKind::ShoreReed | VegKind::LilyPad | VegKind::GroundStone | VegKind::BeachPebble => {
-            MicroGrid::new([1, 1, 1], 1.0)
-        }
+        VegKind::ShoreReed
+        | VegKind::LilyPad
+        | VegKind::GroundStone
+        | VegKind::BeachPebble
+        | VegKind::Boulder
+        | VegKind::FallenLog => MicroGrid::new([1, 1, 1], 1.0),
     }
 }
 
@@ -1028,8 +1039,11 @@ pub struct VegInstance {
     pub variant: u8,
     /// World X/Z of the instance base (fractional, cell centers).
     pub x: f32,
-    /// World Y of the first air cell above the surface (base sits on it).
+    /// World Y of the first air cell above the surface (integer cell for light/cleared).
     pub y: i32,
+    /// Continuous smooth-terrain surface Y at `(x, z)` so grass, trees, rocks,
+    /// and logs sit flush on smooth Surface Nets slopes without floating.
+    pub surface_y: f32,
     pub z: f32,
     /// Yaw rotation around Y in radians (free, from the placement hash).
     pub yaw: f32,
@@ -1348,6 +1362,33 @@ pub fn sample_chunk_vegetation(
                     0.85,
                     0.30,
                 ));
+            } else if r > 0.985 && s.slope > 0.22 {
+                // 3D boulders & rocky outcrops along hillsides and foothills.
+                let mut inst = stamp_instance(
+                    VegKind::Boulder,
+                    (h as u8) % 3,
+                    wx,
+                    s.height,
+                    wz,
+                    h,
+                    0.80,
+                    0.85,
+                );
+                inst.x += (unit(h >> 33) - 0.5) * 0.4;
+                inst.z += (unit(h >> 37) - 0.5) * 0.4;
+                out.push(inst);
+            } else if r > 0.982 && s.slope < 0.35 && s.continent > 0.10 {
+                // 3D fallen mossy logs on gentler forest/meadow ground.
+                out.push(stamp_instance(
+                    VegKind::FallenLog,
+                    (h as u8) % 2,
+                    wx,
+                    s.height,
+                    wz,
+                    h,
+                    0.85,
+                    0.50,
+                ));
             } else if r > 0.974 {
                 let mut inst = stamp_instance(
                     VegKind::GroundStone,
@@ -1363,6 +1404,13 @@ pub fn sample_chunk_vegetation(
                 inst.z += (unit(h >> 37) - 0.5) * 0.5;
                 out.push(inst);
             }
+        }
+    }
+    // Snap every land instance to the exact continuous Surface Nets surface Y
+    // so nothing floats or sinks on smooth slopes (`LilyPad` rides sea level).
+    for inst in &mut out {
+        if inst.kind != VegKind::LilyPad {
+            inst.surface_y = gen.surface_height_f32(inst.x, inst.z) + 0.5;
         }
     }
     out
@@ -1402,6 +1450,7 @@ fn stamp_instance(
         variant,
         x: wx as f32 + 0.5,
         y: surface_h + 1,
+        surface_y: (surface_h + 1) as f32,
         z: wz as f32 + 0.5,
         yaw,
         scale,
@@ -1467,7 +1516,20 @@ pub fn mesh_chunk_vegetation(
         let s = inst.scale;
         let ox = inst.x - origin.x as f32;
         let oz = inst.z - origin.z as f32;
-        let oy = (inst.y - origin.y) as f32;
+        let embed = if matches!(
+            inst.kind,
+            VegKind::OakTree
+                | VegKind::PineTree
+                | VegKind::BirchTree
+                | VegKind::Shrub
+                | VegKind::Boulder
+                | VegKind::FallenLog
+        ) {
+            0.18
+        } else {
+            0.03
+        };
+        let oy = (inst.surface_y - origin.y as f32) - embed;
         let wx = inst.x.floor() as i32;
         let wz = inst.z.floor() as i32;
 
@@ -1502,6 +1564,74 @@ pub fn mesh_chunk_vegetation(
                     });
                 }
                 out.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                continue;
+            }
+
+            // 3D multi-faceted boulder / cliff outcrop (tapered rock cluster)
+            if inst.kind == VegKind::Boulder {
+                let (rx, ry, rz, base_col) = match inst.variant % 3 {
+                    0 => (0.58 * s, 0.44 * s, 0.48 * s, [0.42, 0.41, 0.40]),
+                    1 => (0.72 * s, 0.36 * s, 0.52 * s, [0.38, 0.40, 0.38]),
+                    _ => (0.50 * s, 0.54 * s, 0.46 * s, [0.46, 0.44, 0.41]),
+                };
+                let c = [
+                    base_col[0] * tint_rgb[0],
+                    base_col[1] * tint_rgb[1],
+                    base_col[2] * tint_rgb[2],
+                ];
+                let push_quad = |out: &mut VegMesh, pts: [[f32; 3]; 4], n: [f32; 3], shade: f32| {
+                    let b = out.vertices.len() as u32;
+                    let rn = [n[0] * cy + n[2] * sy, n[1], -n[0] * sy + n[2] * cy];
+                    for p in pts {
+                        let px = p[0] * cy + p[2] * sy;
+                        let pz = -p[0] * sy + p[2] * cy;
+                        out.vertices.push(VegVertex {
+                            position: [ox + px, oy + p[1], oz + pz],
+                            normal: rn,
+                            color: [sky * 0.92, blk * 0.92, 0.0, 0.0],
+                            tint: [c[0] * shade, c[1] * shade, c[2] * shade, p[1]],
+                            uv: [0.0, 0.0],
+                        });
+                    }
+                    out.indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                };
+                let tx = rx * 0.68;
+                let tz = rz * 0.68;
+                push_quad(&mut out, [[-tx, ry, -tz], [tx, ry, -tz], [tx, ry, tz], [-tx, ry, tz]], [0.0, 1.0, 0.0], 1.05);
+                push_quad(&mut out, [[-rx, 0.0, rz], [rx, 0.0, rz], [tx, ry, tz], [-tx, ry, tz]], [0.0, 0.35, 0.93], 0.85);
+                push_quad(&mut out, [[rx, 0.0, -rz], [-rx, 0.0, -rz], [-tx, ry, -tz], [tx, ry, -tz]], [0.0, 0.35, -0.93], 0.72);
+                push_quad(&mut out, [[rx, 0.0, rz], [rx, 0.0, -rz], [tx, ry, -tz], [tx, ry, tz]], [0.93, 0.35, 0.0], 0.80);
+                push_quad(&mut out, [[-rx, 0.0, -rz], [-rx, 0.0, rz], [-tx, ry, tz], [-tx, ry, -tz]], [-0.93, 0.35, 0.0], 0.68);
+                continue;
+            }
+
+            // 3D mossy fallen timber log on forest floor
+            if inst.kind == VegKind::FallenLog {
+                let len = (1.15 + (inst.variant as f32) * 0.45) * s;
+                let r = 0.16 * s;
+                let bark = [0.34 * tint_rgb[0], 0.25 * tint_rgb[1], 0.17 * tint_rgb[2]];
+                let moss = [0.24 * tint_rgb[0], 0.38 * tint_rgb[1], 0.18 * tint_rgb[2]];
+                let push_quad = |out: &mut VegMesh, pts: [[f32; 3]; 4], n: [f32; 3], col: [f32; 3]| {
+                    let b = out.vertices.len() as u32;
+                    let rn = [n[0] * cy + n[2] * sy, n[1], -n[0] * sy + n[2] * cy];
+                    for p in pts {
+                        let px = p[0] * cy + p[2] * sy;
+                        let pz = -p[0] * sy + p[2] * cy;
+                        out.vertices.push(VegVertex {
+                            position: [ox + px, oy + p[1], oz + pz],
+                            normal: rn,
+                            color: [sky * 0.90, blk * 0.90, 0.0, 0.0],
+                            tint: [col[0], col[1], col[2], p[1]],
+                            uv: [0.0, 0.0],
+                        });
+                    }
+                    out.indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+                };
+                push_quad(&mut out, [[-len, r * 2.0, -r], [len, r * 2.0, -r], [len, r * 2.0, r], [-len, r * 2.0, r]], [0.0, 1.0, 0.0], moss);
+                push_quad(&mut out, [[-len, 0.0, r], [len, 0.0, r], [len, r * 2.0, r], [-len, r * 2.0, r]], [0.0, 0.0, 1.0], bark);
+                push_quad(&mut out, [[len, 0.0, -r], [-len, 0.0, -r], [-len, r * 2.0, -r], [len, r * 2.0, -r]], [0.0, 0.0, -1.0], [bark[0] * 0.8, bark[1] * 0.8, bark[2] * 0.8]);
+                push_quad(&mut out, [[len, 0.0, r], [len, 0.0, -r], [len, r * 2.0, -r], [len, r * 2.0, r]], [1.0, 0.0, 0.0], [0.55, 0.42, 0.28]);
+                push_quad(&mut out, [[-len, 0.0, -r], [-len, 0.0, r], [-len, r * 2.0, r], [-len, r * 2.0, -r]], [-1.0, 0.0, 0.0], [0.55, 0.42, 0.28]);
                 continue;
             }
 
@@ -2016,6 +2146,7 @@ mod tests {
             variant: 0,
             x: 10.5,
             y: 20,
+            surface_y: 20.0,
             z: 10.5,
             yaw: 0.0,
             scale: 1.0,
