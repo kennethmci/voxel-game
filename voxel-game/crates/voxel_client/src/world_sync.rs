@@ -294,7 +294,9 @@ fn stream_terrain(
     if !stream.is_changed() && *settled == Some((center, radius)) {
         return;
     }
-    let world = world.read_timed();
+    let Ok(world) = world.0.try_read() else {
+        return; // writer active; retry next frame with zero main-thread stall
+    };
     let mut candidates: Vec<(i32, IVec3)> = Vec::new();
     for dz in -radius..=radius {
         for dx in -radius..=radius {
@@ -433,14 +435,14 @@ fn queue_dirty_chunks(
     let _p = crate::profiler::scope(crate::profiler::Feature::MeshQueue);
     let budget = streams.quality.scaled(SNAPSHOT_BUDGET);
     let has_dirty = {
-        let w = world.read_timed();
+        let Ok(w) = world.0.try_read() else { return };
         !w.dirty_chunk_coords().is_empty()
     };
     if !has_dirty {
         return;
     }
     let coords: Vec<IVec3> = {
-        let mut w = world.write_timed();
+        let Ok(mut w) = world.0.try_write() else { return };
         let coords: Vec<IVec3> = w.dirty_chunk_coords().into_iter().take(budget).collect();
         for &coord in &coords {
             w.clear_dirty(coord);

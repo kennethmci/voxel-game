@@ -594,7 +594,9 @@ fn selection_gizmo(
         return;
     };
     let dir = t.forward().as_vec3();
-    let world = world.read_timed();
+    let Ok(world) = world.0.try_read() else {
+        return;
+    };
     if let Some(hit) = raycast::raycast(&world, t.translation, dir, 8.0) {
         let extent = hit.block_size.extent() as f32;
         // Center of the whole block, nudged out along the struck face so the

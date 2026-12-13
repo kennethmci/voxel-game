@@ -347,37 +347,38 @@ fn refresh_world_fx(
     // avoids scanning >1M cells on the main thread every 0.6s.
     let mut emitters: Vec<Vec3> = Vec::new();
     if let Some(world) = world {
-        let w = world.read_timed();
-        let cs = CHUNK_SIZE as i32;
-        for coord in w.chunk_coords() {
-            if (coord.x - center.0.x).abs() > 1 || (coord.z - center.0.z).abs() > 1 {
-                continue;
-            }
-            let Some(chunk) = w.chunk(coord).filter(|c| c.modified) else { continue };
-            let ox = coord.x * cs;
-            let oy = coord.y * cs;
-            let oz = coord.z * cs;
-            for lz in 0..CHUNK_SIZE {
-                for ly in 0..CHUNK_SIZE {
-                    for lx in 0..CHUNK_SIZE {
-                        let id = chunk.get(IVec3::new(lx as i32, ly as i32, lz as i32)).block_id;
-                        if id == blocks::LANTERN || id == blocks::GLOWSTONE {
-                            emitters.push(Vec3::new(
-                                (ox + lx as i32) as f32 + 0.5,
-                                (oy + ly as i32) as f32 + 1.02,
-                                (oz + lz as i32) as f32 + 0.5,
-                            ));
-                            if emitters.len() >= 48 {
-                                break;
+        if let Ok(w) = world.0.try_read() {
+            let cs = CHUNK_SIZE as i32;
+            for coord in w.chunk_coords() {
+                if (coord.x - center.0.x).abs() > 1 || (coord.z - center.0.z).abs() > 1 {
+                    continue;
+                }
+                let Some(chunk) = w.chunk(coord).filter(|c| c.modified) else { continue };
+                let ox = coord.x * cs;
+                let oy = coord.y * cs;
+                let oz = coord.z * cs;
+                for lz in 0..CHUNK_SIZE {
+                    for ly in 0..CHUNK_SIZE {
+                        for lx in 0..CHUNK_SIZE {
+                            let id = chunk.get(IVec3::new(lx as i32, ly as i32, lz as i32)).block_id;
+                            if id == blocks::LANTERN || id == blocks::GLOWSTONE {
+                                emitters.push(Vec3::new(
+                                    (ox + lx as i32) as f32 + 0.5,
+                                    (oy + ly as i32) as f32 + 1.02,
+                                    (oz + lz as i32) as f32 + 0.5,
+                                ));
+                                if emitters.len() >= 48 {
+                                    break;
+                                }
                             }
+                        }
+                        if emitters.len() >= 48 {
+                            break;
                         }
                     }
                     if emitters.len() >= 48 {
                         break;
                     }
-                }
-                if emitters.len() >= 48 {
-                    break;
                 }
             }
         }

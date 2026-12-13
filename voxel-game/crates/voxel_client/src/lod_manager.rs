@@ -658,10 +658,11 @@ fn unload_far_lod0(
     let _p = crate::profiler::scope(crate::profiler::Feature::LodUnload);
     let center = center.0;
     let r = mgr.config.lod0_radius;
-    // Scan under a cheap shared read lock first; only take the exclusive write
-    // lock when there are actually chunks ready to unload.
+    // Scan under a non-blocking shared read lock first; only take the write
+    // lock when chunks are ready to unload (skipping a frame while a writer is
+    // active avoids main-thread stalls with zero visual impact).
     let to_unload: Vec<IVec3> = {
-        let w = world.read_timed();
+        let Ok(w) = world.0.try_read() else { return };
         w.chunk_coords()
             .into_iter()
             .filter(|&coord| {
@@ -677,7 +678,7 @@ fn unload_far_lod0(
     if to_unload.is_empty() {
         return;
     }
-    let mut world = world.write_timed();
+    let Ok(mut world) = world.0.try_write() else { return };
     for coord in to_unload {
         if world.chunk(coord).is_some_and(|c| c.modified) {
             if let Some(chunk) = world.chunk(coord) {

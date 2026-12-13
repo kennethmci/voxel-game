@@ -219,8 +219,7 @@ fn plan_veg_lod(
     // 2. Player edits: a loaded Lod0 chunk that just turned `modified` dirties
     //    its column's vegetation (mined surface / buried tuft / chopped trunk).
     let mut edited_cols: HashSet<(i32, i32)> = HashSet::new();
-    {
-        let world = world.read_timed();
+    if let Ok(world) = world.0.try_read() {
         for coord in world.chunk_coords() {
             if !voxel_core::lod::in_lod_disk(center, coord, cfg.lod2_radius) {
                 continue;
