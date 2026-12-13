@@ -276,11 +276,14 @@ pub enum VegQuality {
 
 impl VegQuality {
     /// Disk radii in chunks: `[veg0, veg1, veg2]`.
+    /// `veg0` = small grass/flowers/stones/boulders; `veg1` = mid 3D trees;
+    /// `veg2` = far 2D crossed-card forest trees batched in 4×4 super-chunks
+    /// all the way out to the distant mountains.
     pub fn radii(self) -> [i32; 3] {
         match self {
-            Self::Low => [2, 7, 18],
-            Self::Medium => [3, 10, 26],
-            Self::High => [4, 12, 32],
+            Self::Low => [2, 7, 32],
+            Self::Medium => [3, 10, 46],
+            Self::High => [4, 12, 60],
         }
     }
 
@@ -1159,12 +1162,12 @@ pub fn sample_chunk_vegetation(
             let forest = value_noise(seed, wx0 as f32, wz0 as f32, 110.0, 11);
             let grove = value_noise(seed, wx0 as f32, wz0 as f32, 38.0, 19);
             let density = forest * 0.65 + grove * 0.35;
-            // ~20% of the previous 0.05 + 0.55*f^2 rate, clustered into natural
-            // groves with open meadows between them.
-            let mut p = 0.014 + 0.165 * density * density * density;
+            // Dense natural forest groves on mountain slopes and valleys while
+            // keeping open meadows where `density` is low.
+            let mut p = 0.025 + 0.34 * density * density;
             let s_center = sample_at(wx0 + 2, wz0 + 2).copied().unwrap_or_default();
             if s_center.continent > 0.35 {
-                p *= 1.25;
+                p *= 1.30;
             }
             if unit(h_tree) >= p {
                 continue;
@@ -1412,6 +1415,134 @@ pub fn sample_chunk_vegetation(
     for inst in &mut out {
         if inst.kind != VegKind::LilyPad {
             inst.surface_y = gen.surface_height_f32(inst.x, inst.z) + 1.0;
+        }
+    }
+    out
+}
+
+/// Fast distant tree-only sampler for `VegLod2` (2D billboard forest cards).
+/// Evaluates only the 4×4 tree grid (`64` sites instead of `1,024` cells — ~16×
+/// faster than [`sample_chunk_vegetation`]) using the exact same hashes,
+/// density, species, and smooth `surface_y` so distant billboards match 3D
+/// trees 1-to-1 on transition.
+pub fn sample_chunk_trees_only(gen: &TerrainGenerator, coord: IVec3) -> Vec<VegInstance> {
+    let seed = gen.config.seed;
+    let sea = gen.config.sea_level;
+    let snow = gen.config.snow_line_y;
+    let origin = IVec3::new(coord.x * CHUNK_SIZE as i32, 0, coord.z * CHUNK_SIZE as i32);
+    let dim = CHUNK_SIZE as i32;
+    let mut out = Vec::new();
+
+    for gz in 0..(dim / 4) {
+        for gx in 0..(dim / 4) {
+            let bx = coord.x * (dim / 4) + gx;
+            let bz = coord.z * (dim / 4) + gz;
+            let h_tree = veg_hash(seed, bx, bz, 7);
+            let wx0 = origin.x + gx * 4;
+            let wz0 = origin.z + gz * 4;
+            let forest = value_noise(seed, wx0 as f32, wz0 as f32, 110.0, 11);
+            let grove = value_noise(seed, wx0 as f32, wz0 as f32, 38.0, 19);
+            let density = forest * 0.65 + grove * 0.35;
+            let mut p = 0.025 + 0.34 * density * density;
+            let s_center = gen.sample_column(wx0 + 2, wz0 + 2);
+            if s_center.continent > 0.35 {
+                p *= 1.30;
+            }
+            if unit(h_tree) >= p {
+                continue;
+            }
+            let jx = (h_tree >> 3) % 4;
+            let jz = (h_tree >> 7) % 4;
+            let wx = wx0 + jx as i32;
+            let wz = wz0 + jz as i32;
+            let s = gen.sample_column(wx, wz);
+            if !tree_site_ok(gen, &s, sea, snow) {
+                continue;
+            }
+            let r = unit(h_tree >> 11);
+            let (kind, variant) = if s.continent > 0.35 {
+                match r {
+                    v if v < 0.65 => (VegKind::PineTree, (h_tree as u8) % 4),
+                    v if v < 0.80 => (VegKind::BirchTree, (h_tree as u8) % 3),
+                    _ => (VegKind::OakTree, (h_tree as u8) % 4),
+                }
+            } else {
+                match r {
+                    v if v < 0.55 => (VegKind::OakTree, (h_tree as u8) % 4),
+                    v if v < 0.82 => (VegKind::BirchTree, (h_tree as u8) % 3),
+                    _ => (VegKind::PineTree, (h_tree as u8) % 4),
+                }
+            };
+            let mut inst = stamp_instance(kind, variant, wx, s.height, wz, h_tree, 0.85, 0.35);
+            inst.surface_y = gen.surface_height_f32(inst.x, inst.z) + 1.0;
+            out.push(inst);
+        }
+    }
+    out
+}
+
+/// Stamps distant trees as lightweight 2D crossed billboard cards (4 triangles
+/// per tree, `sprite_id` 10..=12 for Oak/Pine/Birch) relative to `origin`.
+/// Designed to batch an entire `4×4` super-chunk (`128×128 m`) into 1 draw call.
+pub fn mesh_far_tree_cards(origin: IVec3, instances: &[VegInstance]) -> VegMesh {
+    let mut out = VegMesh::default();
+    out.vertices.reserve(instances.len() * 8);
+    out.indices.reserve(instances.len() * 12);
+
+    for inst in instances {
+        let (sprite_id, half_w, height) = match inst.kind {
+            VegKind::OakTree => (10.0f32, 3.2 * inst.scale, 7.6 * inst.scale),
+            VegKind::PineTree => (11.0f32, 2.5 * inst.scale, 12.2 * inst.scale),
+            VegKind::BirchTree => (12.0f32, 2.4 * inst.scale, 9.8 * inst.scale),
+            _ => continue,
+        };
+        let ox = inst.x - origin.x as f32;
+        let oz = inst.z - origin.z as f32;
+        let oy = (inst.surface_y - origin.y as f32) - 0.35;
+        let tint_rgb = [inst.tint[0], inst.tint[1], inst.tint[2]];
+
+        // Two crossed vertical planes rotated by `inst.yaw` and `inst.yaw + 90°`.
+        for plane in 0..2 {
+            let ang = inst.yaw + (plane as f32) * std::f32::consts::FRAC_PI_2;
+            let (s, c) = ang.sin_cos();
+            let dx = c * half_w;
+            let dz = s * half_w;
+            // Tilted normal per plane gives natural sun/shadow contrast across
+            // the crossed silhouette so 2D tree cards match 3D canopy volume.
+            let n = [-s * 0.55, 0.835, c * 0.55];
+            let base = out.vertices.len() as u32;
+            out.vertices.push(VegVertex {
+                position: [ox - dx, oy, oz - dz],
+                normal: n,
+                color: [0.62, 0.0, 0.0, sprite_id],
+                tint: [tint_rgb[0] * 0.62, tint_rgb[1] * 0.62, tint_rgb[2] * 0.62, 0.0],
+                uv: [0.0, 1.0],
+            });
+            out.vertices.push(VegVertex {
+                position: [ox + dx, oy, oz + dz],
+                normal: n,
+                color: [0.62, 0.0, 0.0, sprite_id],
+                tint: [tint_rgb[0] * 0.62, tint_rgb[1] * 0.62, tint_rgb[2] * 0.62, 0.0],
+                uv: [1.0, 1.0],
+            });
+            out.vertices.push(VegVertex {
+                position: [ox + dx, oy + height, oz + dz],
+                normal: n,
+                color: [0.86, 0.0, 0.0, sprite_id],
+                tint: [tint_rgb[0] * 0.84, tint_rgb[1] * 0.84, tint_rgb[2] * 0.84, height],
+                uv: [1.0, 0.0],
+            });
+            out.vertices.push(VegVertex {
+                position: [ox - dx, oy + height, oz - dz],
+                normal: n,
+                color: [0.86, 0.0, 0.0, sprite_id],
+                tint: [tint_rgb[0] * 0.84, tint_rgb[1] * 0.84, tint_rgb[2] * 0.84, height],
+                uv: [0.0, 0.0],
+            });
+            out.indices.extend_from_slice(&[
+                base, base + 1, base + 2,
+                base, base + 2, base + 3,
+            ]);
         }
     }
     out

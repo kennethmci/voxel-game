@@ -15,7 +15,7 @@
 //! over a tuft removes that instance cleanly, and chopping a trunk cell
 //! collapses its micro-voxel canopy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
@@ -46,10 +46,25 @@ pub struct VegAssets {
     pub material: Handle<VegetationMaterial>,
 }
 
+/// Side length (in chunks) of one far-forest 2D billboard super-chunk
+/// (`4×4` chunks = `128×128 m` per draw call → ~420 draw calls cover a 1.5 km
+/// radius mountain forest of 40,000+ trees).
+const FAR_SUPER_SIZE: i32 = 4;
+
+/// Medium-reference budget: max concurrent background far super-chunk builds.
+const FAR_TASK_BUDGET: usize = 6;
+
+/// Max finished 4×4 far-forest super-chunk meshes uploaded to the GPU per frame
+/// (keeps frame-time spikes low while still filling a 1.5 km forest in <1 s).
+const FAR_APPLY_BUDGET: usize = 4;
+
 /// One finished chunk column: level it was meshed at + the Bevy mesh (`None`
 /// when the column holds no vegetation at that level) + optional trunk
 /// colliders (populated for `VegLod0` columns near the player).
 type VegDone = ((i32, i32), VegLodLevel, Option<Mesh>, Option<Vec<TreeCollider>>);
+
+/// One finished 4×4 far-forest super-chunk: `(super_key, sub_column_mask, mesh)`.
+type FarVegDone = ((i32, i32), u16, Option<Mesh>);
 
 /// Drives the concentric vegetation disks around the streaming center.
 #[derive(Resource)]
@@ -58,14 +73,14 @@ pub struct VegLodManager {
     generator: Arc<TerrainGenerator>,
     archetypes: Arc<VegArchetypeLibrary>,
     world: Arc<RwLock<VoxelWorld>>,
-    /// Columns currently on screen: key -> rendered level.
+    /// Near/mid (`VegLod0`/`VegLod1`) columns currently on screen.
     pub rendered: HashMap<(i32, i32), VegLodLevel>,
-    /// One render entity per column; its `Mesh3d` is swapped on level changes
-    /// so transitions never show a hole.
+    /// One render entity per near/mid column; its `Mesh3d` is swapped on level
+    /// changes so transitions never show a hole.
     entities: HashMap<(i32, i32), Entity>,
     /// Solid tree trunk colliders for near (`VegLod0`) columns.
     tree_colliders: HashMap<(i32, i32), Vec<TreeCollider>>,
-    /// Columns with a task in flight.
+    /// Near/mid columns with a task in flight.
     pending: HashSet<(i32, i32)>,
     /// Lod0 chunk coords whose `modified` flag has already triggered a veg
     /// rebuild (each fresh edit re-appears here once per edit burst).
@@ -73,6 +88,16 @@ pub struct VegLodManager {
     inflight: Arc<AtomicUsize>,
     tx: mpsc::Sender<VegDone>,
     rx: Mutex<mpsc::Receiver<VegDone>>,
+    /// Far-forest (`VegLod2`) 4×4 super-chunks rendered on screen: key -> 16-bit
+    /// mask of active `VegLod2` sub-columns.
+    far_rendered: HashMap<(i32, i32), u16>,
+    far_entities: HashMap<(i32, i32), Entity>,
+    far_pending: HashSet<(i32, i32)>,
+    far_plan_queue: VecDeque<((i32, i32), u16)>,
+    far_plan_key: Option<(IVec3, VegLodConfig)>,
+    far_inflight: Arc<AtomicUsize>,
+    far_tx: mpsc::Sender<FarVegDone>,
+    far_rx: Mutex<mpsc::Receiver<FarVegDone>>,
 }
 
 /// Installs the vegetation pipeline. Requires `world_sync::build` (for
@@ -86,6 +111,7 @@ pub fn build(
 ) {
     crate::vegetation::build(app);
     let (tx, rx) = mpsc::channel();
+    let (far_tx, far_rx) = mpsc::channel();
     app.insert_resource(VegLodManager {
         config,
         generator,
@@ -99,6 +125,14 @@ pub fn build(
         inflight: Arc::new(AtomicUsize::new(0)),
         tx,
         rx: Mutex::new(rx),
+        far_rendered: HashMap::new(),
+        far_entities: HashMap::new(),
+        far_pending: HashSet::new(),
+        far_plan_queue: VecDeque::new(),
+        far_plan_key: None,
+        far_inflight: Arc::new(AtomicUsize::new(0)),
+        far_tx,
+        far_rx: Mutex::new(far_rx),
     });
     app.add_systems(Startup, setup_veg_assets)
         .add_systems(
@@ -145,7 +179,11 @@ impl VegLodManager {
 
     /// `true` when no vegetation task is planned or in flight (LOD smoke gate).
     pub fn is_quiet(&self) -> bool {
-        self.pending.is_empty() && self.inflight.load(Ordering::Relaxed) == 0
+        self.pending.is_empty()
+            && self.inflight.load(Ordering::Relaxed) == 0
+            && self.far_pending.is_empty()
+            && self.far_plan_queue.is_empty()
+            && self.far_inflight.load(Ordering::Relaxed) == 0
     }
 
     /// True if an axis-aligned player box `[min, max]` overlaps any loaded
@@ -193,20 +231,31 @@ fn plan_veg_lod(
     center: Res<StreamingCenter>,
     world: Res<SharedWorld>,
     streams: Res<StreamConfig>,
+    lod_cfg: Option<Res<crate::lod_manager::LodConfig>>,
     mut mgr: ResMut<VegLodManager>,
     mut commands: Commands,
     mut settled: Local<Option<(IVec3, VegLodConfig)>>,
 ) {
     let _p = crate::profiler::scope(crate::profiler::Feature::VegPlan);
     let center = center.0;
-    let cfg = mgr.config;
+    let mut cfg = mgr.config;
+    if let Some(lod) = lod_cfg.as_deref() {
+        // Never spawn distant forest cards beyond the outer terrain LOD ring.
+        cfg.lod2_radius = cfg.lod2_radius.min(lod.lod3_radius.saturating_sub(2));
+    }
 
-    // 1. Outside every disk: drop the render entity entirely.
+    // 1. Near/mid (`VegLod0`/`VegLod1`) outside `lod1_radius`: drop entity
+    //    (far `VegLod2` is owned by the 4×4 super-chunk ring below).
     let outside: Vec<(i32, i32)> = mgr
         .rendered
         .keys()
         .copied()
-        .filter(|&(x, z)| cfg.level_at(center, IVec3::new(x, 0, z)).is_none())
+        .filter(|&(x, z)| {
+            !matches!(
+                cfg.level_at(center, IVec3::new(x, 0, z)),
+                Some(VegLodLevel::VegLod0 | VegLodLevel::VegLod1)
+            )
+        })
         .collect();
     for key in outside {
         if let Some(entity) = mgr.entities.remove(&key) {
@@ -221,7 +270,7 @@ fn plan_veg_lod(
     let mut edited_cols: HashSet<(i32, i32)> = HashSet::new();
     if let Ok(world) = world.0.try_read() {
         for coord in world.chunk_coords() {
-            if !voxel_core::lod::in_lod_disk(center, coord, cfg.lod2_radius) {
+            if !voxel_core::lod::in_lod_disk(center, coord, cfg.lod1_radius) {
                 continue;
             }
             if !world.chunk(coord).is_some_and(|c| c.modified) {
@@ -231,6 +280,81 @@ fn plan_veg_lod(
                 edited_cols.insert((coord.x, coord.z));
             }
         }
+    }
+
+    // 3. Far-forest (`VegLod2`) 4×4 super-chunk ring: rebuild cached queue
+    //    only when `(center, cfg)` changes, retire super-chunks with mask == 0,
+    //    and spawn up to `FAR_TASK_BUDGET` super-chunk builds per frame.
+    let center_or_cfg_changed = mgr.far_plan_key != Some((center, cfg));
+    if center_or_cfg_changed {
+        let super_mask = |sx: i32, sz: i32| -> u16 {
+            let mut m = 0u16;
+            for dz in 0..FAR_SUPER_SIZE {
+                for dx in 0..FAR_SUPER_SIZE {
+                    let col = IVec3::new(sx * FAR_SUPER_SIZE + dx, 0, sz * FAR_SUPER_SIZE + dz);
+                    if cfg.level_at(center, col) == Some(VegLodLevel::VegLod2) {
+                        m |= 1u16 << (dz * FAR_SUPER_SIZE + dx);
+                    }
+                }
+            }
+            m
+        };
+        let retire_far: Vec<(i32, i32)> = mgr
+            .far_rendered
+            .keys()
+            .copied()
+            .filter(|&(sx, sz)| super_mask(sx, sz) == 0)
+            .collect();
+        for skey in retire_far {
+            if let Some(e) = mgr.far_entities.remove(&skey) {
+                commands.entity(e).despawn();
+            }
+            mgr.far_rendered.remove(&skey);
+        }
+
+        let r2 = cfg.lod2_radius;
+        let sx0 = (center.x - r2).div_euclid(FAR_SUPER_SIZE);
+        let sx1 = (center.x + r2).div_euclid(FAR_SUPER_SIZE);
+        let sz0 = (center.z - r2).div_euclid(FAR_SUPER_SIZE);
+        let sz1 = (center.z + r2).div_euclid(FAR_SUPER_SIZE);
+        let mut far_q: Vec<(i32, (i32, i32), u16)> = Vec::new();
+        for sz in sz0..=sz1 {
+            for sx in sx0..=sx1 {
+                let m = super_mask(sx, sz);
+                if m == 0 || mgr.far_rendered.get(&(sx, sz)) == Some(&m) {
+                    continue;
+                }
+                let mid = IVec3::new(sx * FAR_SUPER_SIZE + 2, 0, sz * FAR_SUPER_SIZE + 2);
+                far_q.push((column_distance_sq(center, mid), (sx, sz), m));
+            }
+        }
+        far_q.sort_by_key(|(d2, _, _)| *d2);
+        mgr.far_plan_queue = far_q.into_iter().map(|(_, k, m)| (k, m)).collect();
+        mgr.far_plan_key = Some((center, cfg));
+    }
+
+    let far_budget = streams
+        .quality
+        .scaled(FAR_TASK_BUDGET)
+        .saturating_sub(mgr.far_inflight.load(Ordering::Relaxed));
+    let mut far_queued = 0usize;
+    let mut far_deferred = Vec::new();
+    while far_queued < far_budget {
+        let Some((skey, mask)) = mgr.far_plan_queue.pop_front() else {
+            break;
+        };
+        if mgr.far_rendered.get(&skey) == Some(&mask) {
+            continue;
+        }
+        if mgr.far_pending.contains(&skey) {
+            far_deferred.push((skey, mask));
+            continue;
+        }
+        queue_far_veg_build(&mut mgr, skey, mask);
+        far_queued += 1;
+    }
+    for item in far_deferred {
+        mgr.far_plan_queue.push_back(item);
     }
 
     if edited_cols.is_empty() && mgr.is_quiet() && *settled == Some((center, cfg)) {
@@ -246,13 +370,16 @@ fn plan_veg_lod(
         return;
     }
 
-    // 3. Queue new columns, level changes, and edit rebuilds, closest-first.
-    let r = cfg.lod2_radius;
+    // 4. Queue near/mid (`VegLod0`/`VegLod1`) columns, closest-first.
+    let r = cfg.lod1_radius;
     let mut queue: Vec<(i32, (i32, i32), VegLodLevel)> = Vec::new();
     for dz in -r..=r {
         for dx in -r..=r {
             let column = center + IVec3::new(dx, 0, dz);
             let Some(level) = cfg.level_at(center, column) else { continue };
+            if level == VegLodLevel::VegLod2 {
+                continue;
+            }
             let key = (column.x, column.z);
             if mgr.pending.contains(&key) {
                 continue;
@@ -274,6 +401,40 @@ fn plan_veg_lod(
         let edited = edited_cols.contains(&key);
         queue_veg_build(&mut mgr, key, level, edited);
     }
+}
+
+/// Spawns one background 4×4 super-chunk far-forest build (2D crossed tree
+/// billboard cards only — 16× faster than full vegetation sampling, 1 draw
+/// call per 128×128 m).
+fn queue_far_veg_build(mgr: &mut VegLodManager, skey: (i32, i32), mask: u16) {
+    mgr.far_pending.insert(skey);
+    mgr.far_inflight.fetch_add(1, Ordering::Relaxed);
+    let generator = mgr.generator.clone();
+    let inflight = mgr.far_inflight.clone();
+    let tx = mgr.far_tx.clone();
+    AsyncComputeTaskPool::get()
+        .spawn(async move {
+            let origin = IVec3::new(
+                skey.0 * FAR_SUPER_SIZE * CHUNK_SIZE as i32,
+                0,
+                skey.1 * FAR_SUPER_SIZE * CHUNK_SIZE as i32,
+            );
+            let mut all_trees = Vec::new();
+            for dz in 0..FAR_SUPER_SIZE {
+                for dx in 0..FAR_SUPER_SIZE {
+                    if (mask & (1u16 << (dz * FAR_SUPER_SIZE + dx))) == 0 {
+                        continue;
+                    }
+                    let col = IVec3::new(skey.0 * FAR_SUPER_SIZE + dx, 0, skey.1 * FAR_SUPER_SIZE + dz);
+                    all_trees.extend(vegetation::sample_chunk_trees_only(&generator, col));
+                }
+            }
+            let veg = vegetation::mesh_far_tree_cards(origin, &all_trees);
+            let mesh = (!veg.is_empty()).then(|| to_bevy_veg_mesh(&veg));
+            inflight.fetch_sub(1, Ordering::Relaxed);
+            let _ = tx.send((skey, mask, mesh));
+        })
+        .detach();
 }
 
 /// Spawns one background placement + stamping task for column `key`.
@@ -482,6 +643,56 @@ fn receive_veg_meshes(
         if has_mesh {
             mgr.rendered.insert(key, level);
         }
+    }
+
+    // Apply finished 4×4 far-forest billboard super-chunks (budgeted).
+    let far_drained: Vec<FarVegDone> = {
+        let rx = mgr.far_rx.lock().unwrap();
+        let mut out = Vec::new();
+        for _ in 0..streams.quality.scaled(FAR_APPLY_BUDGET) {
+            let Ok(item) = rx.try_recv() else { break };
+            out.push(item);
+        }
+        out
+    };
+    for (skey, mask, mesh) in far_drained {
+        mgr.far_pending.remove(&skey);
+        let has_mesh = mesh.is_some();
+        match (mesh, mgr.far_entities.get(&skey).copied()) {
+            (Some(m), Some(entity)) => {
+                let h = meshes.add(m);
+                commands
+                    .entity(entity)
+                    .insert((Mesh3d(h), MeshMaterial3d(assets.material.clone())));
+            }
+            (Some(m), None) => {
+                let h = meshes.add(m);
+                let origin = Vec3::new(
+                    (skey.0 * FAR_SUPER_SIZE * CHUNK_SIZE as i32) as f32,
+                    0.0,
+                    (skey.1 * FAR_SUPER_SIZE * CHUNK_SIZE as i32) as f32,
+                );
+                let entity = commands
+                    .spawn((
+                        Transform::from_translation(origin),
+                        Visibility::default(),
+                        Mesh3d(h),
+                        MeshMaterial3d(assets.material.clone()),
+                        bevy::light::NotShadowCaster,
+                    ))
+                    .id();
+                mgr.far_entities.insert(skey, entity);
+            }
+            (None, Some(entity)) => {
+                commands.entity(entity).despawn();
+                mgr.far_entities.remove(&skey);
+            }
+            (None, None) => {}
+        }
+        // Record `mask` even when `mesh` is `None` (e.g. pure ocean super-chunk)
+        // so the planner doesn't re-queue empty ocean super-chunks.
+        let _ = has_mesh;
+        mgr.far_rendered.insert(skey, mask);
     }
 }
 

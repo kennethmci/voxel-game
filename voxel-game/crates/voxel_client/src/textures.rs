@@ -589,7 +589,7 @@ pub fn moon_icon_image() -> Image {
 ///   7: tall shoreline cattail reed, 8: floating water lily pad + lotus bud.
 pub fn veg_sprite_texture_array() -> Image {
     const S: u32 = 16;
-    const LAYERS: u32 = 9;
+    const LAYERS: u32 = 12;
     let mut data = vec![0u8; (S * S * 4 * LAYERS) as usize];
 
     let set_px = |buf: &mut [u8], layer: u32, x: i32, y: i32, rgba: [u8; 4]| {
@@ -702,6 +702,80 @@ pub fn veg_sprite_texture_array() -> Image {
     set_px(&mut data, 8, 6, 7, [238, 162, 188, 255]);
     set_px(&mut data, 8, 7, 6, [248, 196, 214, 255]);
     set_px(&mut data, 8, 7, 7, [252, 224, 140, 255]);
+
+    // Layer 9 (sprite_id 10): Distant Oak tree 2D billboard (sturdy trunk + rounded canopy)
+    for y in 9..16 {
+        set_px(&mut data, 9, 7, y, [88, 60, 36, 255]);
+        set_px(&mut data, 9, 8, y, [72, 48, 28, 255]);
+    }
+    for y in 1..11 {
+        for x in 1..15 {
+            let dx = (x as f32 - 7.5) / 6.2;
+            let dy = (y as f32 - 5.5) / 4.8;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= 1.0 {
+                let hi = y < 5 && d2 < 0.72;
+                let lo = y > 7;
+                let col = if hi {
+                    [78, 142, 52, 255]
+                } else if lo {
+                    [36, 78, 28, 255]
+                } else {
+                    [54, 110, 38, 255]
+                };
+                set_px(&mut data, 9, x, y, col);
+            }
+        }
+    }
+
+    // Layer 10 (sprite_id 11): Distant Pine/Spruce tree 2D billboard (conical evergreen tiers)
+    for y in 11..16 {
+        set_px(&mut data, 10, 7, y, [74, 50, 32, 255]);
+        set_px(&mut data, 10, 8, y, [60, 40, 26, 255]);
+    }
+    for y in 0..13 {
+        // Tiered triangular silhouette widening toward the base
+        let tier_bump = if y % 4 == 3 { 1.3 } else { 0.0 };
+        let half_w = (0.6 + (y as f32) * 0.45 + tier_bump).min(6.4);
+        for x in 1..15 {
+            let dx = (x as f32 - 7.5).abs();
+            if dx <= half_w {
+                let col = if y < 4 {
+                    [44, 104, 46, 255]
+                } else if y % 4 == 3 {
+                    [22, 58, 30, 255]
+                } else {
+                    [32, 80, 38, 255]
+                };
+                set_px(&mut data, 10, x, y, col);
+            }
+        }
+    }
+
+    // Layer 11 (sprite_id 12): Distant Birch tree 2D billboard (pale trunk + airy high crown)
+    for y in 7..16 {
+        let bark = if y % 3 == 0 { [165, 162, 154, 255] } else { [218, 214, 206, 255] };
+        set_px(&mut data, 11, 7, y, bark);
+        if y > 11 {
+            set_px(&mut data, 11, 8, y, [190, 186, 178, 255]);
+        }
+    }
+    for y in 1..9 {
+        for x in 3..13 {
+            let dx = (x as f32 - 7.5) / 4.6;
+            let dy = (y as f32 - 4.5) / 3.8;
+            if dx * dx + dy * dy <= 1.0 {
+                let col = if y < 4 {
+                    [102, 162, 62, 255]
+                } else if y > 6 {
+                    [58, 112, 42, 255]
+                } else {
+                    [78, 138, 52, 255]
+                };
+                set_px(&mut data, 11, x, y, col);
+            }
+        }
+    }
 
     let mut image = Image::new_fill(
         Extent3d {

@@ -438,3 +438,26 @@ shader can do directional shading and sample the shadow map with a correct
 normal bias). If a chunk renders magenta, a `block_id` is outside the palette;
 if it renders unlit-flat, check that the light channels are non-zero (i.e.
 that the world was relit).
+
+## Vegetation & Distant Mountain Forests (`vegetation.rs`, `vegetation_manager.rs`, `assets/shaders/vegetation.wesl`)
+
+Concentric vegetation disks decouple near ground cover from horizon-scale
+forests (`VegQuality::{Low, Medium, High}` → `VegLodConfig` radii in chunks,
+`--veg-quality low|medium|high` on the CLI):
+
+| Level | Geometry | Low | Medium (default) | High |
+|---|---|---|---|---|
+| `VegLod0` | Full 3D micro-voxel trees, shrubs, boulders, logs, grass/flower/reed/lily-pad sprites (shadow casters) | 2 | 3 | 4 |
+| `VegLod1` | Coarse 3D micro-voxel trees + shrubs (`NotShadowCaster`) | 7 | 10 | 12 |
+| `VegLod2` | Batched 4×4 super-chunk (`128×128 m`) 2D crossed tree billboard cards (`NotShadowCaster`, 4 tris/tree, `sprite_id` 10..=12 for Oak/Pine/Birch) | 32 (1.02 km) | 46 (1.47 km) | 60 (1.92 km) |
+
+- `plan_veg_lod` clamps `lod2_radius` to `lod3_radius - 2` whenever `LodConfig`
+  is present so distant trees never float beyond the outer terrain ring.
+- `sample_chunk_trees_only` evaluates only the 64 4×4 tree grid sites per chunk
+  (~16× faster than full vegetation sampling) with identical placement hashes,
+  species selection, and `surface_height_f32` anchoring.
+- `veg_sprite_texture_array` carries 12 16×16 layers (layers 0–8 for grass,
+  flowers, reeds, and lily pads; layers 9–11 for Oak, Pine/Spruce, and Birch 2D
+  billboards). `vegetation.wesl` restricts grass distance shrink to `sprite_id
+  1..=9` so distant tree cards (`sprite_id >= 10`) stay full height into the
+  horizon fog.

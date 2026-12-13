@@ -76,9 +76,11 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     let cam = view_bindings::view.world_position.xyz;
     let dist = distance(wp, cam);
 
-    // Grass distance shrink: sink the blade into the turf across the outer
-    // 28% of the VegLod0 disk so the grass cutoff is a slide, never a pop.
-    if (vertex.light.a > 0.5 && material.wind.w > 0.0) {
+    // Grass distance shrink: sink small ground sprites (`sprite_id 1..=9`)
+    // into the turf across the outer 28% of the VegLod0 disk. Distant 2D tree
+    // billboard cards (`sprite_id >= 10`) stay full height all the way to the
+    // mountain horizon fog.
+    if (vertex.light.a > 0.5 && vertex.light.a < 9.5 && material.wind.w > 0.0) {
         let shrink = smoothstep(material.wind.w * 0.72, material.wind.w, dist);
         wp.y -= vertex.tint.a * shrink;
     }
@@ -195,10 +197,10 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
             color = mix(color, material.fog_color, gf);
         }
     }
-    // Gentle atmospheric aerial haze so mid-distance trees also soften slightly
-    // into the horizon fog before `fog_start`.
+    // Subtle atmospheric aerial haze so mid-distance trees soften gently
+    // without washing out paler than the hillsides they sit on.
     if (material.params0.y < 1e8) {
-        let aerial = smoothstep(45.0, material.params0.y, dist) * 0.22;
+        let aerial = smoothstep(80.0, material.params0.y, dist) * 0.08;
         color = mix(color, material.fog_color, aerial);
     }
 
