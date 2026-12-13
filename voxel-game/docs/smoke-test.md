@@ -142,3 +142,14 @@ HUD gives the exact numbers):
 VOXEL_SHOT=1 VOXEL_SHOT_VIEW="-205.7,149.1,-143.2,-17,-24" \
     cargo run -p voxel_client
 ```
+
+## 20-second path performance benchmark (`--perf-test`)
+
+`cargo run -p voxel_client -- --perf-test` (in `voxel_client::profiler`) runs
+the full interactive pipeline along a deterministic 20-second curved flight
+path (~640 blocks, ~20 chunk boundaries, after a 3 s warmup for pipeline
+compilation), sampling wall-clock frame times and lock-free per-feature CPU
+timers (`terrain_stream`, `mesh_queue`, `lod_plan`, `veg_plan`, `player`,
+`world_lock_wait`, `other_ecs+gpu`, etc.) and exiting `0` after printing a
+summary table + top 15 worst frame spikes. Accepts all interactive quality CLI
+flags (`--seed`, `--lod-quality`, `--water-quality`, `--weather`, etc.).

@@ -12,9 +12,9 @@ material and the day-night cycle are registered by whoever owns the world.
 
 | resource | contents |
 |---|---|
-| `SharedWorld` | `Arc<Mutex<VoxelWorld>>` — the one world handle everyone shares |
-| `MeshChannel` | `mpsc` of `(IVec3, Mesh, Option<Mesh>)` (opaque + optional water mesh, both built in the task); receiver is `Mutex`-wrapped (Resource needs Sync) |
-| `ChunkEntities` | `map: HashMap<IVec3, Entity>` — one mesh entity per chunk, updated in place; `water: HashMap<IVec3, Entity>` — optional blended water **child** entity per chunk (only for chunks whose water pass is non-empty; despawns cascade with the parent) |
+| `SharedWorld` | `Arc<RwLock<VoxelWorld>>` — the one world handle everyone shares (concurrent readers, serialized single-writer `insert_chunk`) |
+| `MeshChannel` | `mpsc` of `(IVec3, Option<Mesh>)` (opaque mesh built in the task; water renders via a single flat plane in `water.rs`); receiver is `Mutex`-wrapped (Resource needs Sync) |
+| `ChunkEntities` | `map: HashMap<IVec3, Entity>` — one opaque mesh entity per chunk, updated in place |
 | `BlockAssets` | the shared `Handle<VoxelLightMaterial>` (see rendering-and-assets.md) |
 | `StreamingCenter` | chunk coord terrain streaming orbits (player system writes it) |
 | `StreamConfig` | `quality: StreamQuality` (`Low`/`Medium`/`High` = ×0.5/×1/×2 on every per-frame pipeline budget; `Medium` = the shipped values) — the settings-screen seam for streaming smoothness vs load speed |
@@ -28,21 +28,16 @@ Two independent chains:
 
 ### Mesh pipeline
 
-1. **`queue_dirty_chunks`** — under the world lock: for up to
-   `SNAPSHOT_BUDGET` (4) of the `dirty_chunk_coords()`, snapshot
-   `PaddedChunk::from_world`, `clear_dirty` (dirty clears at *snapshot* time;
-   later edits re-dirty), clone the channel tx, spawn `mesh_padded_split` +
-   `to_bevy_mesh` on `AsyncComputeTaskPool` (pure — no locks in the task),
-   `.detach()`. The water mesh is sent as `None` when the chunk's water pass
-   is empty. The budget caps the ~1.3 ms-per-chunk snapshot cost per frame;
-   leftover dirty chunks wait a frame.
+1. **`queue_dirty_chunks`** — uses non-blocking `try_read` / `try_write` to
+   claim up to `SNAPSHOT_BUDGET` (4) `dirty_chunk_coords()`, clears their dirty
+   flags, and drops the write lock immediately. Each spawned `AsyncComputeTaskPool`
+   task acquires a shared `read()` lock to snapshot `PaddedChunk::from_world`
+   off the main thread, then runs `mesh_padded` + `to_bevy_mesh` (opaque only;
+   water is a single flat plane in `water.rs`).
 2. **`receive_meshes`** (`pub`, so `lod_manager` chains after it) — drain up
    to `MESH_APPLY_BUDGET` (16) with `try_recv`; `meshes.add` + spawn a chunk
    entity (`Mesh3d` + `MeshMaterial3d` + `Transform` at `coord * 32`) on first
    sight, else `insert(Mesh3d)` to swap the handle on the existing entity.
-   The water pass rides along as a `ChildOf` entity with the `WaterMaterial`:
-   spawned only when the chunk has water, swapped in place on re-meshes, and
-   despawned when a re-mesh drains the water (e.g. the player fills the pond).
 
 ### Terrain streaming (only when `terrain` is Some)
 
@@ -60,18 +55,13 @@ margin, so chunks strictly above the terrain are never even requested).
    (the ground under the player lands before the distant ring; rapid flight
    never spikes frame time). Each task bumps the shared inflight counter and
    sends `(coord, Option<Vec<CellData>>)`.
-2. **`receive_terrain`** — drain and spawn one **insert + relight** task per
-   arrival on `AsyncComputeTaskPool`: the task locks the world, calls
-   `world.insert_chunk(Chunk::with_cells(..))`, and marks already-loaded
-   neighbors dirty — horizontal **and** vertical — then unlocks. A `None`
-   payload (AllAir sky chunk) is dropped without insertion or meshing.
-   `insert_chunk` relights the new chunk against its loaded neighbors
-   (`relight_chunk`, ~1.4 ms) — this ran on the main thread before and was the
-   dominant streaming stutter source; now the main thread only pays a bounded
-   lock wait. Neighbor re-dirtying ensures boundary faces emitted before the
-   new chunk arrived are re-meshed and culled. The mesh pipeline picks the
-   chunk up on its next `queue_dirty_chunks` run (chunks stay dark — and
-   unmeshed — until their insert task runs).
+2. **`receive_terrain`** — keeps at most one background writer task in flight
+   (`insert_inflight`), draining up to 2 generated chunks per task and
+   acquiring/releasing `world.write()` per chunk so writers never form a lock
+   convoy that starves main-thread readers. Each insert calls
+   `world.insert_chunk(Chunk::with_cells(..))` and marks loaded horizontal +
+   vertical neighbors dirty. A `None` payload (AllAir sky chunk) is dropped
+   without insertion or meshing.
 
 There is no unloading in `world_sync` itself — chunk retirement lives in the
 LOD manager (`unload_far_lod0`, see `lod.md`), which releases Lod0 memory
