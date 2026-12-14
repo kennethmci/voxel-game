@@ -5,12 +5,11 @@
 
 pub mod blocks;
 pub mod chunk;
-pub mod collision;
+pub mod heightmap;
 pub mod lighting;
 pub mod lod;
 pub mod mesher;
 pub mod raycast;
-pub mod surface_nets;
 pub mod terrain;
 pub mod types;
 pub mod vegetation;

@@ -108,6 +108,14 @@ impl VoxelWorld {
         self.chunks.entry(coord).or_insert_with(|| Chunk::new(coord))
     }
 
+    /// Creates and initializes skylight on an empty chunk if absent, so sparse
+    /// player-built structures light up with full sky illumination immediately.
+    pub fn ensure_chunk_lit(&mut self, coord: IVec3) {
+        if !self.is_loaded(coord) {
+            self.insert_chunk(Chunk::new(coord));
+        }
+    }
+
     /// Inserts a pre-built chunk (e.g. from terrain generation), replacing any
     /// existing chunk and marking it dirty for remeshing. The chunk arrives
     /// dark, so its light is computed here before it can be meshed.
@@ -316,6 +324,42 @@ impl VoxelWorld {
             self.touch_chunk(coord, &mut dirty);
         }
         Ok(dirty)
+    }
+
+    /// Ensures every chunk overlapped by `[anchor, anchor + size)` (plus the
+    /// `+Y` neighbor chunk when the top cell sits on `ly == CHUNK_SIZE - 1`)
+    /// exists and is sky-lit, then calls [`Self::place_block`]. Used by
+    /// sparse player building on top of GPU-driven terrain.
+    pub fn place_block_sparse(
+        &mut self,
+        anchor: IVec3,
+        block_id: u16,
+        size: BlockSize,
+    ) -> Result<Vec<IVec3>, PlaceError> {
+        let extent = size.extent();
+        for pos in Self::block_cells(anchor, size) {
+            if pos.y < self.min_y || pos.y >= self.max_y {
+                return Err(PlaceError::OutOfBounds);
+            }
+        }
+        let cmin = Self::chunk_coord(anchor);
+        let cmax = Self::chunk_coord(anchor + IVec3::splat(extent - 1));
+        let top_global_y = anchor.y + extent - 1;
+        let top_plus_y = if top_global_y + 1 < self.max_y
+            && top_global_y.rem_euclid(CHUNK_SIZE as i32) == CHUNK_SIZE as i32 - 1
+        {
+            1
+        } else {
+            0
+        };
+        for cz in cmin.z..=cmax.z {
+            for cy in cmin.y..=(cmax.y + top_plus_y) {
+                for cx in cmin.x..=cmax.x {
+                    self.ensure_chunk_lit(IVec3::new(cx, cy, cz));
+                }
+            }
+        }
+        self.place_block(anchor, block_id, size)
     }
 
     /// Breaks the whole block occupying `hit_pos`: resolves the owning block's
@@ -575,5 +619,23 @@ mod tests {
         world.place_block(IVec3::new(1, 1, 1), 1, BlockSize::S1).unwrap();
         assert!(world.chunk_mut(IVec3::ZERO).unwrap().take_dirty());
         assert!(!world.chunk_mut(IVec3::ZERO).unwrap().take_dirty());
+    }
+
+    #[test]
+    fn place_block_sparse_creates_lit_chunks_and_removes_cleanly() {
+        let mut world = VoxelWorld::new();
+        // Place an S4 block spanning chunks (0, 0, 0) and (0, 1, 0) at y = 30.
+        let anchor = IVec3::new(4, 30, 4);
+        let dirty = world.place_block_sparse(anchor, 1, BlockSize::S4).unwrap();
+        assert!(dirty.contains(&IVec3::new(0, 0, 0)));
+        assert!(dirty.contains(&IVec3::new(0, 1, 0)));
+        // Air immediately above the placed block must have full skylight.
+        assert_eq!(world.skylight_at(IVec3::new(4, 34, 4)), 15);
+        assert_eq!(world.skylight_at(IVec3::new(3, 31, 4)), 15);
+
+        let (resolved, size, _) = world.remove_block_at(IVec3::new(5, 33, 5)).unwrap();
+        assert_eq!(resolved, anchor);
+        assert_eq!(size, BlockSize::S4);
+        assert_all_air(&world, anchor, BlockSize::S4);
     }
 }
