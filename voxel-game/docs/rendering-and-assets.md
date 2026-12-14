@@ -204,7 +204,7 @@ Every frame the live values fan out: `sync_weather_modifiers` writes
 the whole sky stack for a strike), `sync_wetness` writes `params0.z` on the
 block material, `sync_water_rain` writes `params0.w` on the water material
 (raindrop ripples; `water.wesl` preserves the channel), and
-`lod_manager::sync_lod_fog` divides its fog band by `fog_density_mult` so
+`terrain_gpu::sync_terrain_fog` divides its fog band by `fog_density_mult` so
 storms pull the mist in without a second fog owner. `weather::build` runs in
 every mode (state machine + syncs, from `world_sync::build`);
 `weather::build_visuals` (interactive only) adds the precipitation draw
@@ -282,9 +282,10 @@ installed from `world_sync::build`:
   `ground_bounce.w` so `voxel_light.wesl` smoothly fades shadows over the outer
   20% of the cascade range and skips `fetch_directional_shadow` entirely on
   back-faces, caves, and fragments beyond the cascade range.
-- `lod_manager` marks Lod3 rings `NotShadowCaster` (`SHADOW_CASTER_MAX_LOD = 2`):
-  Lod0–Lod2 cast shadows so distant mountains cast long sunrise/sunset shadows
-  into valleys without cutting off at Lod1.
+- `terrain_gpu` marks all CDLOD patches as shadow casters (`enable_shadows() -> true`),
+  and `terrain_gpu_prepass.wesl` displaces shadow depth using `material.cam_pos`
+  so distant mountains cast long sunrise/sunset shadows into valleys matching
+  the main camera pass bit-for-bit.
 - All 3D cameras carry `DepthPrepass`: the position-only `voxel_prepass.wesl`
   populates scene depth for both Early-Z rejection on `voxel_light.wesl` and
   exact Beer-Lambert water thickness in `water.wesl`.
@@ -328,7 +329,7 @@ dark and lanterns pop.
 System chain (`atmosphere::build`, interactive + LOD modes):
 `advance_day_night` → `evaluate_atmosphere` → `sync_voxel_material` /
 `sync_directional_light` / `sync_ambient_light`, running
-`.after(lod_manager::sync_lod_fog)` (fog geometry first, colors land after).
+`.after(terrain_gpu::sync_terrain_fog)` (fog geometry first, colors land after).
 `sync_voxel_material` writes sun/torch/min_ambient/fog colors **plus `sun_dir`
 (xyz flips to `moon_dir` at night so the shader's direct term always matches
 the shadow-casting light, `w` = shadow strength from `LightingConfig`),
@@ -404,15 +405,15 @@ on/off).
 - `ClearColor`, `fog_color`, and every sky tint come from `AtmosphereState`
   (`atmosphere.rs`) — nothing else writes them. The old `player::SKY_COLOR`
   constant is gone (its value lives on as the noon keyframe).
-- Fog *geometry* (`fog_start`/`fog_end`, `detail_fade_*`) is still pushed by
-  `lod_manager::sync_lod_fog` sized to the outer LOD ring (`lod.md`), divided
+- Fog *geometry* (`fog_start`/`fog_end`, `detail_fade_*`) is pushed by
+  `terrain_gpu::sync_terrain_fog` (`terrain_gpu::fog_band()` = `420..1100`), divided
   by the weather's `fog_density_mult` (read as data via `Option<Res<
   WeatherState>>`, so modes without weather are untouched); the atmosphere
   chain runs after it so colors always land on current geometry.
 - The underwater override (`water::sync_underwater_fog`) runs *after* both and
   is the only exception to the split: while the eyes are submerged it writes
   the fog triple directly, and on the breach frame restores exactly what the
-  owners would have written (via `lod_manager::fog_band` + `AtmosphereState`).
+  owners would have written (via `terrain_gpu::fog_band()` + `AtmosphereState`).
 - The smoke test deliberately has neither sky module nor fog (dark background
   keeps geometry/tiling verification unambiguous); the LOD smoke test runs
   the full sky + cloud chain.
@@ -439,25 +440,42 @@ normal bias). If a chunk renders magenta, a `block_id` is outside the palette;
 if it renders unlit-flat, check that the light channels are non-zero (i.e.
 that the world was relit).
 
-## Vegetation & Distant Mountain Forests (`vegetation.rs`, `vegetation_manager.rs`, `assets/shaders/vegetation.wesl`)
+## GPU-Driven Terrain, GPU Grass & Static Tree Sectors
 
-Concentric vegetation disks decouple near ground cover from horizon-scale
-forests (`VegQuality::{Low, Medium, High}` → `VegLodConfig` radii in chunks,
-`--veg-quality low|medium|high` on the CLI):
+### GPU CDLOD Terrain (`terrain_gpu.rs` + `assets/shaders/terrain_gpu*.wesl`)
 
-| Level | Geometry | Low | Medium (default) | High |
-|---|---|---|---|---|
-| `VegLod0` | Full 3D micro-voxel trees, shrubs, boulders, logs, grass/flower/reed/lily-pad sprites (shadow casters) | 2 | 3 | 4 |
-| `VegLod1` | Coarse 3D micro-voxel trees + shrubs (`NotShadowCaster`) | 7 | 10 | 12 |
-| `VegLod2` | Batched 4×4 super-chunk (`128×128 m`) 2D crossed tree billboard cards (`NotShadowCaster`, 4 tris/tree, `sprite_id` 10..=12 for Oak/Pine/Birch) | 32 (1.02 km) | 46 (1.47 km) | 60 (1.92 km) |
+- `TerrainGpuMaterial` renders pooled `32 × 32` quadtree patches displaced in
+  `terrain_gpu.wesl` / `terrain_gpu_prepass.wesl` from `height_tex` (`1025 × 1025`
+  `R32Float`, read via 4-tap `textureLoad`) and `normal_ao_tex` (`Rgba8Unorm`).
+- Triplanar `textureSampleGrad` blends `[grass, dirt, stone, cliff_rock, sand,
+  snow]` from elevation + slope + noise, with distance-faded POM, CSM shadows,
+  cloud shadows, GGX specular, shoreline dampness, rain puddles, caustics, and
+  height-mist fog matching `VoxelLightMaterial`.
+- `TerrainDetailQuality::{Low, Medium, High}` (`--terrain-quality`, HUD
+  Settings) switches CDLOD `base_range` (96/128/192 m) and POM steps (0/8/16)
+  at runtime with zero recompiles.
 
-- `plan_veg_lod` clamps `lod2_radius` to `lod3_radius - 2` whenever `LodConfig`
-  is present so distant trees never float beyond the outer terrain ring.
-- `sample_chunk_trees_only` evaluates only the 64 4×4 tree grid sites per chunk
-  (~16× faster than full vegetation sampling) with identical placement hashes,
-  species selection, and `surface_height_f32` anchoring.
-- `veg_sprite_texture_array` carries 12 16×16 layers (layers 0–8 for grass,
-  flowers, reeds, and lily pads; layers 9–11 for Oak, Pine/Spruce, and Birch 2D
-  billboards). `vegetation.wesl` restricts grass distance shrink to `sprite_id
-  1..=9` so distant tree cards (`sprite_id >= 10`) stay full height into the
-  horizon fog.
+### GPU Grass (`grass_gpu.rs` + `assets/shaders/grass_gpu.wesl`)
+
+- Single static crossed-quad grid mesh, 1 draw call, centered on the camera
+  in world-snapped grid cells (zero CPU per-frame work).
+- Reads `height_tex` and `normal_ao_tex` directly in the vertex shader, culls
+  beaches/water/steep slopes/snow/meadow gaps, smoothly shrinks tufts over the
+  outer 32% of `grass_radius`, sways tips with wind, and samples `veg_sprites`
+  layers `0..=3` with CSM shadows and backlit translucency.
+
+### Baked Static Tree Sectors (`vegetation.rs`, `vegetation_manager.rs`, `assets/shaders/vegetation.wesl`)
+
+Trees are placed once at startup across the dry 1km island (`place_island_trees`),
+bucketed into an `8 × 8` grid of `128 m × 128 m` sectors, and baked in parallel
+into two static meshes per sector:
+
+| LOD | Geometry | Active range (`VegQuality`: Low / Medium / High) |
+|---|---|---|
+| Near | Stylized low-poly 3D trunks + faceted Oak/Pine/Birch crowns (shadow casters, `sprite_id = 0`) | `< 140 / 220 / 320 m` |
+| Far | Batched 2D crossed tree billboard cards (`NotShadowCaster`, 4 tris/tree, `sprite_id = 10..=12`) | `>= 140 / 220 / 320 m` |
+
+- Trunk colliders live in a `16 × 16` spatial bucket grid (`64 m` cells) for
+  O(1) `collides_player` and `nearby_trees` queries (`ambient_fx`).
+- `VegQuality::{Low, Medium, High}` (`--veg-quality`, HUD Settings) controls
+  `tree_3d_distance` as well as GPU grass `radius`, `spacing`, and `density`.

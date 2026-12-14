@@ -53,14 +53,15 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
 | Padded snapshot + greedy sub-face meshing, AO, UV rules | `voxel_core/mesher.rs` | `docs/mesher.md` |
 | LOD grids: surface-biased downsampling, coarse meshing + skirts | `voxel_core/lod.rs` | `docs/lod.md` |
 | DDA raycast + anchor resolution | `voxel_core/raycast.rs` | `docs/raycast.md` |
-| Procedural terrain (Perlin heightmap) | `voxel_core/terrain.rs` | `docs/terrain.md` |
-| Async mesh pipeline + terrain streaming | `voxel_client/world_sync.rs` | `docs/client-world-sync.md` |
-| LOD ring scheduler, atomic swaps, Lod0 unload, fog sync | `voxel_client/lod_manager.rs` | `docs/lod.md` |
+| Procedural terrain (Perlin heightmap) + 1km island bake | `voxel_core/{terrain,heightmap}.rs` | `docs/terrain.md` |
+| Async sparse player-chunk mesh pipeline | `voxel_client/world_sync.rs` | `docs/client-world-sync.md` |
+| GPU CDLOD quadtree terrain + triplanar POM material | `voxel_client/terrain_gpu.rs` + `assets/shaders/terrain_gpu*.wesl` | `docs/lod.md` |
+| GPU grass + baked 8×8 static tree sectors | `voxel_core/vegetation.rs` + `voxel_client/{grass_gpu,vegetation,vegetation_manager}.rs` + `assets/shaders/{grass_gpu,vegetation*}.wesl` | `docs/rendering-and-assets.md` |
 | Player controls, physics, interaction, break debris | `voxel_client/{player,debris}.rs` | `docs/player-controls.md` |
 | Custom light material, texture array | `voxel_client/{material,textures}.rs` + `assets/shaders/voxel_light.wesl` | `docs/rendering-and-assets.md` |
 | Day-night clock, `AtmosphereState`, sky dome, cloud layer + shadows | `voxel_client/{atmosphere,sky}.rs` + `assets/shaders/{sky_dome,clouds}.wesl` | `docs/rendering-and-assets.md` |
 | Weather state machine, GPU rain/snow + splashes, roof occlusion | `voxel_client/weather.rs` + `assets/shaders/{rain,splash}.wesl` | `docs/rendering-and-assets.md` |
-| Screenshot verification harness | `voxel_client/smoke_test.rs` | `docs/smoke-test.md` |
+| Screenshot verification harness & `--perf-test` | `voxel_client/{smoke_test,profiler}.rs` | `docs/smoke-test.md` |
 | Bevy 0.20 API landmines (read before debugging!) | — | `docs/bevy-020-gotchas.md` |
 | Linker, profiles, features, CLI | `.cargo/config.toml`, `Cargo.toml` | `docs/build-and-toolchain.md` |
 
@@ -99,22 +100,33 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   `bevy_image`, `bevy_ui_render`, `bevy_text`, `default_font`, `bevy_gilrs`)
   — see `docs/bevy-020-gotchas.md` for why.
 - Smoke-test capture gate waits on wall-clock (5 s), not frames.
-- LOD: concentric circular rings Lod0–Lod3 (default Euclidean disk radii
-  8/16/30/48 chunks via `in_lod_disk`). Coarse grids downsample with a
-  surface-biased rule (topmost solid layer's material wins → grass crust
-  survives); `mesh_lod` scales positions/UVs by `step`, adds border skirts + a
-  `SEAM_NUDGE` on finer-ring sides. The block material owns both the Lod0
-  micro-shading distance fade (`detail_fade_start/detail_fade_end`) and linear
-  distance fog (`fog_start/fog_end/fog_color`, no-op defaults) synced to the
-  rings — the camera's Bevy `DistanceFog` is gone. Gate: `--smoke-test-lod` →
-  `smoke_test_lod.png`.
+- GPU CDLOD 1km × 1km island terrain (`voxel_core/heightmap.rs`,
+  `voxel_client/terrain_gpu.rs`, `terrain_gpu.wesl`, `terrain_gpu_prepass.wesl`):
+  baked once at startup into a `1025 × 1025` `R32Float` heightmap + `Rgba8Unorm`
+  normal/AO texture with smooth ocean falloff around `[-512, +512]²` (every
+  border texel submerged below `sea_level` so the surrounding `WaterPlane`
+  dissolves seamlessly into horizon fog). A 6-level CDLOD quadtree selects
+  patches per frame (`base_range >= 96 m`, max 1 level delta across seams) and
+  displaces/morphs a pooled `32 × 32` grid mesh entirely on the GPU with
+  triplanar 6-material height-blending + POM. Terrain is non-deformable;
+  `VoxelWorld` starts empty in interactive mode and stores sparse player-placed
+  `1×1`/`2×2`/`4×4` blocks lazily via `place_block_sparse` (blocks can only be
+  broken if player-placed). Fog band `(420, 1100)` + `detail_fade` sync from
+  `terrain_gpu::sync_terrain_fog`.
+- Terrain detail quality: `TerrainDetailQuality::{Low,Medium,High}` presets in
+  `terrain_gpu.rs` (`base_range` 96/128/192 m, POM steps 0/8/16) via
+  `TerrainDetailConfig::quality` — `--terrain-quality low|medium|high` (and
+  legacy alias `--lod-quality`) on the CLI and live in the HUD Settings menu.
+- Vegetation quality & simplified rendering: `VegQuality::{Low,Medium,High}`
+  presets (`vegetation.rs` / `VegConfig::quality`, `--veg-quality`) control
+  both GPU grass (`grass_gpu.rs` + `grass_gpu.wesl` — 1 draw call camera-snapped
+  grid reading `height_tex` + `normal_ao_tex`) and baked `8 × 8` static tree
+  sectors (`vegetation_manager.rs` — low-poly 3D trees near, 4-tri 2D crossed
+  billboards far, O(1) trunk collider buckets).
 - Cloud raymarch quality: `CloudQuality::{Low,Medium,High}` presets (march /
   self-shadow step counts, Medium default) ride a uniform into
   `clouds.wesl` — the settings-screen seam is `CloudConfig::quality`;
-  `--cloud-quality low|medium|high` on the CLI. Same pattern for draw
-  distance (`lod_manager::LodQuality` → `LodConfig` radii, `--lod-quality`)
-  and streaming budgets (`world_sync::StreamQuality` → `StreamConfig` scales
-  all five per-frame budgets ×0.5/×1/×2, `--stream-quality`).
+  `--cloud-quality low|medium|high` on the CLI.
 - Cinematic lighting quality: `LightingQuality::{Low,Medium,High}` presets
   (`lighting.rs`) drive cascaded shadow maps (0/3/4 cascades @2048), GGX
   specular + normal-map micro-relief gains, and HDR bloom as data via the
@@ -152,9 +164,11 @@ ignores `target/` and generated `smoke_test.png`). Remote `origin` is
   (`incremental_light_matches_a_full_relight`), and `smoke_test.png` must
   show AO seams at geometry contacts, a face-shade gradient, and a glowing
   lantern.
-- Phase 7 (LOD): `cargo run -p voxel_client -- --smoke-test-lod` →
-  `smoke_test_lod.png` must show unbroken terrain rolling through the rings
-  into a fog-faded horizon, with the sky gradient and cloud layer dissolving
-  into that fog (inspect the PNG; see `docs/smoke-test.md`).
+- Phase 7 (GPU CDLOD terrain + vegetation): `cargo run -p voxel_client -- --smoke-test-lod` →
+  `smoke_test_lod.png` must show unbroken 1km island terrain curving down into
+  the ocean and fog-faded horizon, trees (3D near + billboards far), sky
+  gradient, clouds, and placed multi-scale blocks; `--smoke-test-edit` →
+  `smoke_test_edit.png` verifies sparse block placement/removal on smooth
+  non-deformable terrain.
 
 All phases complete; all gates green as of 2026-12-12.

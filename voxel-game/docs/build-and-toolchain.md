@@ -58,17 +58,17 @@ and rebuild with the env var.
 ## CLI
 
 ```
-cargo run -p voxel_client -- --smoke-test           # screenshot gate, exit 0
-cargo run -p voxel_client -- --smoke-test-lod       # LOD ring gate, exit 0 (accepts --seed N)
+cargo run -p voxel_client -- --smoke-test           # diorama screenshot gate, exit 0
+cargo run -p voxel_client -- --smoke-test-lod       # 1km GPU terrain + veg gate, exit 0 (accepts --seed N)
+cargo run -p voxel_client -- --smoke-test-edit      # sparse block edit gate, exit 0
 cargo run -p voxel_client -- --perf-test            # 20s path benchmark + per-feature CPU/spike report
 cargo run -p voxel_client -- --seed 1234            # interactive, seeded terrain
 cargo run -p voxel_client -- --cloud-quality low    # cloud raymarch preset (low|medium|high)
-cargo run -p voxel_client -- --lod-quality low      # LOD draw-distance preset (low|medium|high)
-cargo run -p voxel_client -- --stream-quality high  # streaming budget preset (low|medium|high)
+cargo run -p voxel_client -- --terrain-quality high # CDLOD range & POM preset (low|medium|high; --lod-quality alias)
+cargo run -p voxel_client -- --veg-quality high     # tree 3D LOD & GPU grass preset (low|medium|high)
 cargo run -p voxel_client -- --lighting-quality low # shadows/bloom/specular preset (low|medium|high)
 cargo run -p voxel_client -- --weather storm        # pin weather (clear|overcast|rain|storm)
 cargo run -p voxel_client -- --weather-quality high # rain/snow particle budget (low|medium|high)
-cargo run -p voxel_client -- --terrain-quality high # smooth terrain POM & 0.5m near subdiv (low|medium|high)
 ```
 
 ## Verification commands (in order)

@@ -63,40 +63,24 @@ must exit **0** after writing `smoke_test_lod.png` (see *LOD harness* below).
 - **Exposure**: if the scene looks flat and washed out, the sun is too strong
   and the tonemapper is eating the gradients (see rendering-and-assets.md).
 
-## LOD harness (`--smoke-test-lod` → `smoke_test_lod.png`)
+## GPU CDLOD island + vegetation harness (`--smoke-test-lod` → `smoke_test_lod.png`)
 
-`build_lod(app, seed)` exercises the ring pipeline end to end (`lod.md`):
+`build_lod(app, seed)` exercises the 1km × 1km GPU terrain and vegetation
+pipelines end to end:
 
-- Terrain streams across the circular Lod0 disk (`radius = 8`, ≥ 225 columns,
-  each a vertical chunk stack up to its terrain bound);
-  `LodConfig { lod3_radius: 32, .. }` fills circular Lod1–Lod3 rings out to 32
-  chunks (≥ `lod_disk_count(32) − lod_disk_count(8)` coarse chunks, again as
-  vertical stacks, converging under the 16-task budget).
-- Fixed camera at `(-60, max_height + 40, -60)` = `(-60, 260, -60)` looking at
-  `(200, 120, 200)` with `fov = 70°`, `far = 4000`: a high oblique view just
-  below the cloud slab (base y = 300) — the angle where LOD seams, cracks, and
-  shading artifacts cannot hide. The lower frame shows Lod0 detail near and
-  the ring grid rolling into the fog; the upper band shows the sky gradient
-  with the cloud layer dissolving into that fog. The full sky chain runs
-  (`sky::build`), clock frozen at noon so the PNG is stable.
-- Once the center chunk loads, a 1×1 / 2×2 / 4×4 diorama is placed on the
-  heightmap surface (each block sits on the highest column under its
-  footprint, so placement can't be obstructed).
-- Capture fires at wall-clock ≥ 6 s once the mesh counts pass their disk
-  lower bounds AND both pipelines are quiescent (`TerrainStream::is_quiet` +
-  `LodWorldManager::is_quiet`) and stable for 45 frames — vertical stacks
-  arrive in waves, so exact counts are no longer meaningful — with a 40 s
-  fallback so the gate can never hang.
+- Bakes `TerrainHeightmap::from_config(&config)` and mounts `terrain_gpu`,
+  `vegetation_manager`, `grass_gpu`, `water`, and `sky`, plus places a
+  `1×1 / 2×2 / 4×4` block diorama on the island via `place_block_sparse`.
+- Fixed elevated oblique camera at `(-85, min(max_height + 20, 230), -85)`
+  looking at `(170, 58, 170)` (`fov = 70°`, `far = 4000`) with noon frozen
+  (`DayNight::frozen(0.5)`).
+- Captures at wall-clock ≥ 5.5 s once `MeshChannel::is_quiet()` and the placed
+  sparse chunk entity is spawned.
 
-**Check in the PNG**: terrain unbroken to the horizon (no voids/cracks at
-ring boundaries), the far edge faded into the sky color by the material fog,
-the sky gradient smooth and the cloud layer dissolving into that fog (no hard
-cloud edge, no comb/moiré streak rows), strata intact at every level (lowlands
-green, sea-level basins sand-flat, steep mountain faces cliff-rock grey, peaks
-snow-capped — no grey speckles scattered over gentle hills), no magenta,
-diorama blocks correctly scaled and flush with the ground. Small step-walls at
-ring boundaries are expected (height quantization) — they should be shaded
-side faces, not holes.
+**Check in the PNG**: unbroken 1km island terrain curving down into sandy
+beaches and ocean (no missing patches or T-junction cracks), ocean and sky
+clouds dissolving smoothly into horizon fog, 3D low-poly trees near and
+2D billboards far, and the placed multi-scale diorama blocks.
 
 ## Failure triage
 
@@ -132,32 +116,29 @@ HUD gives the exact numbers):
 - `VOXEL_SHOT_VIEW="x,y,z,yaw_deg,pitch_deg"` — teleport the player there
   (flying, zero velocity) so the HUD readout of a shared screenshot can be
   matched exactly.
-- `VOXEL_SHOT_DELAY=secs` — optional delay (default `0`) before teleporting,
-  letting the LOD rings converge around spawn first to exercise ring-shift
-  transitions.
-- `VOXEL_NO_LOD=1` — interactive debug flag that skips installing
-  `lod_manager` (Lod0 only).
+- `VOXEL_SHOT_DELAY=secs` — optional delay (default `0`) before teleporting.
+- `VOXEL_NO_VEG=1` — interactive debug flag that skips vegetation & GPU grass.
 
 ```sh
-VOXEL_SHOT=1 VOXEL_SHOT_VIEW="-205.7,149.1,-143.2,-17,-24" \
-    cargo run -p voxel_client
+VOXEL_SHOT=1 VOXEL_SHOT_VIEW="0.5,67.5,0.5,-35,-10" \
+    cargo run -p voxel_client -- --time 0.45
 ```
 
-## Build & remove edit harness (`--smoke-test-edit` → `smoke_test_edit.png`)
+## Sparse build & remove verification (`--smoke-test-edit` → `smoke_test_edit.png`)
 
 `cargo run -p voxel_client -- --smoke-test-edit` places a close-up camera on a
-smooth grassy hillside, places crisp `4×4` stone, `2×2` wood, `1×1` lantern,
-and `1×1` stone/dirt blocks, and digs a `1×1` hole, `2×2×2` pit, and 3-block
-trench across a chunk boundary to verify flush block placement, crack-free
-digging across seams, and zero floating crusts.
+dry grassy hillside of the 1km GPU terrain, places crisp `4×4` stone, `2×2`
+wood, `1×1` lantern, and `1×1` stone/dirt blocks via `place_block_sparse`, and
+places + removes a temporary `1×1` player block beside them to verify sparse
+building/removal on non-deformable smooth terrain with real CSM shadows.
 
 ## 20-second path performance benchmark (`--perf-test`)
 
-`cargo run -p voxel_client -- --perf-test` (in `voxel_client::profiler`) runs
-the full interactive pipeline along a deterministic 20-second curved flight
-path (~640 blocks, ~20 chunk boundaries, after a 3 s warmup for pipeline
-compilation), sampling wall-clock frame times and lock-free per-feature CPU
-timers (`terrain_stream`, `mesh_queue`, `lod_plan`, `veg_plan`, `player`,
-`world_lock_wait`, `other_ecs+gpu`, etc.) and exiting `0` after printing a
-summary table + top 15 worst frame spikes. Accepts all interactive quality CLI
-flags (`--seed`, `--lod-quality`, `--water-quality`, `--weather`, etc.).
+`cargo run -p voxel_client -- --perf-test` (in `voxel_client::profiler`) flies
+a deterministic 20-second figure-8 path across the 1km × 1km island (`x,z ∈
+[-290, 290]`, after a 3 s warmup for pipeline compilation), sampling wall-clock
+frame times and lock-free per-feature CPU timers (`terrain_cdlod`, `grass_gpu`,
+`veg_lod`, `mesh_queue`, `mesh_apply`, `player`, `world_lock_wait`,
+`other_ecs+gpu`, etc.) and exiting `0` after printing a summary table + top 15
+worst frame spikes. Accepts all interactive quality CLI flags (`--seed`,
+`--terrain-quality`, `--veg-quality`, `--water-quality`, `--weather`, etc.).

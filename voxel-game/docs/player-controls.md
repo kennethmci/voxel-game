@@ -1,13 +1,11 @@
 # Player Controls (`voxel_client::player`)
 
 First-person controller: camera = player entity (transform is the EYE
-position), fly/walk movement with voxel-grid collision, DDA block
-interaction, selection gizmo, gamepad support, and a center-screen
-crosshair. Installed via `player::build(app)`;
-`player::spawn(commands, &TerrainConfig)` places the player standing on the
-surface at world origin — feet at `surface_height(0,0) + 1` (the top face
-of the surface block; spawning at `h` embeds the box in solid ground and
-every move candidate collides), walk mode, yaw 45°.
+position), fly/walk movement with heightmap slope + sparse voxel + tree-trunk
+collision, hybrid raycast (DDA + heightmap), selection gizmo, gamepad support,
+and a center-screen crosshair. Installed via `player::build(app)`;
+`player::spawn(commands, &TerrainHeightmap)` places the player standing on the
+dry origin clearing at `height_at(0.5, 0.5) + 0.05`, walk mode, yaw 45°.
 
 ## Keyboard + mouse bindings
 
@@ -26,8 +24,8 @@ every move candidate collides), walk mode, yaw 45°.
 | Tab / R / [ / ] | cycle selected block size S1 / S2 / S4 (`Hotbar::size` / `SelectedSize`) |
 | F6 | cycle weather target (debug; disables the auto-cycle) |
 | Shift+1 / 2 / 3 / 4 | snap weather to clear / overcast / rain / storm (debug; plain `1..9` select hotbar slots) |
-| left click (grabbed) | break the targeted block (whole block, any size) — takes multiple hits |
-| right click (grabbed) | place the active hotbar block at the selected size flush to the face |
+| left click (grabbed) | break the targeted player-placed block (terrain is non-deformable) — takes multiple hits |
+| right click (grabbed) | place the active hotbar block at the selected size against a block face or terrain surface |
 
 ## Block breaking & placement rules
 
@@ -145,48 +143,37 @@ eyes_submerged, depth }`:
    1.0, both active takes the max); fly: direct 3-axis velocity; walk:
    gravity + jump. Double-tapping A (within `DOUBLE_TAP_WINDOW` 0.25 s)
    toggles fly and is consumed so a triple-tap can't toggle twice.
-   Integrate **axis-by-axis** with `box_collides` (AABB vs solid cells,
-   ±0.3 x/z, feet..feet+1.8 y) so you slide along walls; downward collision
-   sets `grounded` and records `impact_speed` for the rumble system. Also
-   handles fly toggle (F/X), size select (1/2/3, Y cycles), and gamepad
-   jump/up/down.
-5. `exit_on_escape` — `Escape` or gamepad Start → `AppExit::Success`.
-6. `landing_rumble` — if `impact_speed > 6`, write
+   Integrate **axis-by-axis** with `box_collides` (sparse player blocks +
+   `VegManager` tree trunks) plus continuous `TerrainHeightmap` ground/cliff
+   clamping (`normal.y < 0.62` blocks steep cliffs) and clamping inside the
+   1km island (`±510 m`).
+5. `landing_rumble` — if `impact_speed > 6`, write
    `GamepadRumbleRequest::Add` (120 ms, intensity `impact/30` clamped
    0.15–0.7, weak motor at half) then reset `impact_speed`.
-7. `update_streaming_center` — player pos → chunk coord for terrain streaming.
-8. `selection_gizmo` — raycast from eye; `gizmos.cube` wireframe sized to
-   the hit block's actual extent, center nudged `extent/2 + 0.004` along
-   the face normal to avoid z-fighting.
-9. `block_interaction` — mouse buttons only while grabbed; gamepad triggers
-   (`LeftTrigger`/`LeftTrigger2` break, `RightTrigger`/`RightTrigger2`
-   place) work regardless of grab state. Rate-limited to 4 actions/s while
-   held. Break: raycast → decrement `BlockDamage` for `hit.block_anchor`
-   (fresh target restarts at `hits_to_break(size)`); at 0 hits left →
-   `remove_block_at(hit_cell)` and clear the damage state, spawning break
-   debris (`debris::spawn_break`) tinted with the block's palette color.
-   Place: `placement_anchor(hit, SelectedSize)` → skipped if the block
-   would intersect the player box, else `place_block(anchor, 1, size)`
-   (other errors silently ignored, e.g. obstructed).
-10. `crack_overlay` — positions and scales the crack cube over the actively
-    mined block and advances its stage (0–2), hiding it once damage decays.
-11. `crosshair_visibility` — crosshair `Visibility` follows `PointerGrab`.
-12. `update_debug_hud` — updates the top-left position, chunk, yaw/pitch,
-    and smoothed FPS text.
+6. `update_streaming_center` — player pos → chunk coord (`StreamingCenter`).
+7. `selection_gizmo` — hybrid `aim_target` (DDA vs `TerrainHeightmap::raycast`);
+   draws dark/reddening wireframe on targeted player blocks or a light preview
+   box snapped to the terrain placement slot.
+8. `block_interaction` — mouse buttons only while grabbed; gamepad triggers
+   work regardless of grab state. Break only hits player-placed blocks (`AimHit::Block`).
+   Place computes `raycast::placement_anchor` or `terrain_placement_anchor` and
+   calls `VoxelWorld::place_block_sparse` so chunks allocate lazily and light up.
+9. `crack_overlay` — positions and scales the crack cube over the actively
+   mined block and advances its stage (0–2), hiding it once damage decays.
+10. `crosshair_visibility` — crosshair `Visibility` follows `PointerGrab`.
+11. `update_debug_hud` — updates the top-left position, chunk, yaw/pitch,
+    weather, and smoothed FPS text.
 
 Startup spawns the underwater tint, crosshair, crack overlay, and debug HUD
 (`spawn_underwater_tint`, `spawn_crosshair`, `spawn_crack_overlay`,
 `spawn_debug_hud`).
 `debris::build(app)` also registers `debris_physics` (unchained `Update`).
-All world access goes through `SharedWorld`'s mutex, locked per system,
+All world access goes through `SharedWorld`'s `RwLock`, locked per system,
 never across systems.
 
 ## Notes / known simplifications
 
-- No collision against unloaded chunks (they read as air — you can fall
-  through ungenerated terrain in walk mode). Chunk unloading beyond the
-  Lod0 radius is handled by `lod_manager::unload_far_lod0`.
-- Placement material is hardcoded stone (id 1); a hotbar would extend
-  `SelectedSize` into a (id, size) selection.
-- No mouse un-grab path (Escape quits instead); re-grab is not needed since
-  the cursor stays hidden once grabbed.
+- Terrain is non-deformable and bounded to `[-512, +512]²`; only player-placed
+  blocks stored in `VoxelWorld` can be broken.
+- Escape / O opens the Graphics Settings modal (where Quit Game lives) instead
+  of exiting directly.
