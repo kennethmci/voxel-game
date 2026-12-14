@@ -1,21 +1,22 @@
 //! `voxel_client` entry point: CLI args + app assembly.
 //!
 //! `--smoke-test` runs the deterministic diorama/screenshot harness,
-//! `--smoke-test-lod` the LOD-ring distance-horizon harness; otherwise the
-//! interactive viewer starts (terrain + player arrive in Phase 4).
+//! `--smoke-test-lod` the 1km GPU CDLOD island + vegetation harness,
+//! `--smoke-test-edit` the sparse block placement harness; otherwise the
+//! interactive viewer starts.
 
 mod ambient_fx;
 mod atmosphere;
 mod debris;
+mod grass_gpu;
 mod hud;
 mod lighting;
-mod lod_manager;
 mod material;
 mod player;
 mod profiler;
 mod sky;
 mod smoke_test;
-mod terrain_material;
+mod terrain_gpu;
 mod textures;
 mod vegetation;
 mod vegetation_manager;
@@ -23,8 +24,13 @@ mod water;
 mod weather;
 mod world_sync;
 
+use std::sync::Arc;
+
 use bevy::prelude::*;
-use voxel_core::terrain::{TerrainConfig, TerrainGenerator};
+use voxel_core::heightmap::TerrainHeightmap;
+use voxel_core::terrain::TerrainConfig;
+use voxel_core::vegetation::VegQuality;
+use voxel_core::world::VoxelWorld;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -33,15 +39,10 @@ fn main() {
     let smoke_edit = args.iter().any(|a| a == "--smoke-test-edit");
     let perf_test = args.iter().any(|a| a == "--perf-test");
     let seed = arg_val(&args, "--seed").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    // Interactive time controls for instant dawn/noon/sunset/midnight testing.
     let cli_time = arg_val(&args, "--time").and_then(|s| s.parse::<f32>().ok());
     let cli_day_length = arg_val(&args, "--day-length").and_then(|s| s.parse::<f32>().ok());
     let cli_cloud_quality =
         arg_val(&args, "--cloud-quality").and_then(sky::CloudQuality::parse);
-    let cli_lod_quality =
-        arg_val(&args, "--lod-quality").and_then(lod_manager::LodQuality::parse);
-    let cli_stream_quality =
-        arg_val(&args, "--stream-quality").and_then(world_sync::StreamQuality::parse);
     let cli_lighting_quality =
         arg_val(&args, "--lighting-quality").and_then(lighting::LightingQuality::parse);
     let cli_water_quality =
@@ -50,20 +51,15 @@ fn main() {
     let cli_weather_quality =
         arg_val(&args, "--weather-quality").and_then(weather::WeatherQuality::parse);
     let cli_veg_quality =
-        arg_val(&args, "--veg-quality").and_then(voxel_core::vegetation::VegQuality::parse);
-    let cli_terrain_quality =
-        arg_val(&args, "--terrain-quality").and_then(terrain_material::TerrainDetailQuality::parse);
+        arg_val(&args, "--veg-quality").and_then(VegQuality::parse);
+    let cli_terrain_quality = arg_val(&args, "--terrain-quality")
+        .or_else(|| arg_val(&args, "--lod-quality"))
+        .and_then(terrain_gpu::TerrainDetailQuality::parse);
 
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
             .set(AssetPlugin {
-                // Bevy resolves `assets/` next to the executable, which only
-                // happens to be right under `cargo run`. Bake the crate's real
-                // asset directory in at compile time so launching
-                // `./target/debug/voxel_client` from any directory still finds
-                // `shaders/voxel_light.wesl`. Without it the custom material
-                // has no shader and NO chunk geometry draws at all.
                 file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").to_string(),
                 ..default()
             })
@@ -89,8 +85,6 @@ fn main() {
             cli_time,
             cli_day_length,
             cli_cloud_quality,
-            cli_lod_quality,
-            cli_stream_quality,
             cli_lighting_quality,
             cli_water_quality,
             cli_weather,
@@ -100,20 +94,23 @@ fn main() {
             perf_test,
         );
     }
-    // The smoke gates honor `--lighting-quality` too, so the Low (no shadow
-    // maps/bloom) and High (4 cascades) paths are verifiable headlessly.
-    if (smoke || smoke_lod) && cli_lighting_quality.is_some() {
+    if (smoke || smoke_lod || smoke_edit) && cli_lighting_quality.is_some() {
         let q = cli_lighting_quality.unwrap();
         app.world_mut().resource_mut::<lighting::LightingConfig>().quality = q;
     }
-    if smoke_lod && cli_terrain_quality.is_some() {
+    if (smoke_lod || smoke_edit) && cli_terrain_quality.is_some() {
         let q = cli_terrain_quality.unwrap();
-        app.world_mut().resource_mut::<terrain_material::TerrainDetailConfig>().quality = q;
+        app.world_mut().resource_mut::<terrain_gpu::TerrainDetailConfig>().quality = q;
+    }
+    if smoke_lod && cli_veg_quality.is_some() {
+        let q = cli_veg_quality.unwrap();
+        if let Some(mut vc) = app.world_mut().get_resource_mut::<vegetation_manager::VegConfig>() {
+            vc.quality = q;
+        }
     }
     app.run();
 }
 
-/// Value following a `--flag <value>` pair in the argument list.
 fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
         .position(|a| a == flag)
@@ -121,84 +118,52 @@ fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|s| s.as_str())
 }
 
-/// Interactive mode: procedural terrain streamed around the player, the
-/// concentric Lod1–Lod3 rings beyond it, the dynamic sky + cloud layer, plus
-/// the first-person controller.
+#[allow(clippy::too_many_arguments)]
 fn build_interactive(
     app: &mut App,
     seed: u32,
     cli_time: Option<f32>,
     cli_day_length: Option<f32>,
     cli_cloud_quality: Option<sky::CloudQuality>,
-    cli_lod_quality: Option<lod_manager::LodQuality>,
-    cli_stream_quality: Option<world_sync::StreamQuality>,
     cli_lighting_quality: Option<lighting::LightingQuality>,
     cli_water_quality: Option<water::WaterQuality>,
     cli_weather: Option<weather::WeatherKind>,
     cli_weather_quality: Option<weather::WeatherQuality>,
-    cli_veg_quality: Option<voxel_core::vegetation::VegQuality>,
-    cli_terrain_quality: Option<terrain_material::TerrainDetailQuality>,
+    cli_veg_quality: Option<VegQuality>,
+    cli_terrain_quality: Option<terrain_gpu::TerrainDetailQuality>,
     perf_test: bool,
 ) {
     let config = TerrainConfig { seed, ..default() };
-    let generator = std::sync::Arc::new(TerrainGenerator::new(config.clone()));
-    let lod = match cli_lod_quality {
-        Some(q) => lod_manager::LodConfig::from_quality(q),
-        None => lod_manager::LodConfig::default(),
-    };
-    world_sync::build(
-        app,
-        voxel_core::world::VoxelWorld::new(),
-        Some(generator.clone()),
-        lod.lod0_radius,
-    );
-    // `--stream-quality low|medium|high` — the settings-screen seam, CLI form.
-    if let Some(q) = cli_stream_quality {
-        app.world_mut().resource_mut::<world_sync::StreamConfig>().quality = q;
-    }
-    // `--lighting-quality low|medium|high` — shadows/bloom/specular seam.
+    let heightmap = Arc::new(TerrainHeightmap::from_config(&config));
+
+    world_sync::build(app, VoxelWorld::new());
     if let Some(q) = cli_lighting_quality {
         app.world_mut().resource_mut::<lighting::LightingConfig>().quality = q;
     }
-    // `--terrain-quality low|medium|high` — POM / 0.5m near subdivision seam.
+    terrain_gpu::build(app, heightmap.clone());
     if let Some(q) = cli_terrain_quality {
-        app.world_mut().resource_mut::<terrain_material::TerrainDetailConfig>().quality = q;
+        app.world_mut().resource_mut::<terrain_gpu::TerrainDetailConfig>().quality = q;
     }
-    if std::env::var("VOXEL_NO_LOD").is_err() {
-        lod_manager::build(app, lod.clone(), generator.clone());
-    }
-    // Micro-voxel vegetation on its own dedicated LOD disks; `--veg-quality
-    // low|medium|high` is the settings-screen seam, CLI form.
     if std::env::var("VOXEL_NO_VEG").is_err() {
-        let veg = match cli_veg_quality {
-            Some(q) => voxel_core::vegetation::VegLodConfig::from_quality(q),
-            None => voxel_core::vegetation::VegLodConfig::default(),
-        };
-        let world = app.world().resource::<world_sync::SharedWorld>().0.clone();
-        vegetation_manager::build(app, veg, generator.clone(), world);
+        let veg_q = cli_veg_quality.unwrap_or(VegQuality::Medium);
+        vegetation_manager::build(app, veg_q, heightmap.clone());
+        grass_gpu::build(app);
     }
     sky::build(app);
-    // `--cloud-quality low|medium|high` — the settings-screen seam, CLI form.
     if let Some(q) = cli_cloud_quality {
         app.world_mut().resource_mut::<sky::CloudConfig>().quality = q;
     }
-    // Water material + underwater camera state; `--water-quality` is the
-    // settings-screen seam, CLI form.
-    water::build(app, config.sea_level as f32);
+    water::build(app, heightmap.sea_level);
     if let Some(q) = cli_water_quality {
         app.world_mut().resource_mut::<water::WaterConfig>().quality = q;
     }
-    // GPU precipitation (rain/snow streaks + ground splashes + roof
-    // occlusion). Interactive default: auto-cycling weather starting clear.
-    weather::build_visuals(app, config.snow_line_y as f32, config.sea_level as f32);
+    weather::build_visuals(app, heightmap.snow_line_y, heightmap.sea_level);
     if let Some(q) = cli_weather_quality {
         app.world_mut().resource_mut::<weather::WeatherConfig>().quality = q;
     }
     {
         let mut w = app.world_mut().resource_mut::<weather::WeatherState>();
         match cli_weather {
-            // `--weather <kind>` pins the sky (no auto-cycle) for testing and
-            // `VOXEL_SHOT` verification shots.
             Some(kind) => {
                 w.auto_cycle = false;
                 w.snap_to(kind);
@@ -211,13 +176,10 @@ fn build_interactive(
     hud::build(app);
     ambient_fx::build(app);
     if perf_test {
-        profiler::build_perf_test(app, config.sea_level as f32);
+        profiler::build_perf_test(app, heightmap.sea_level);
     }
     add_shot_hook(app);
 
-    // CLI time overrides (`--time 0.26`, `--day-length 60`). Under
-    // `VOXEL_SHOT` a `--time` also freezes the clock so verification shots
-    // are deterministic.
     if cli_time.is_some() || cli_day_length.is_some() {
         let mut cycle = app.world_mut().resource_mut::<atmosphere::DayNight>();
         if let Some(t) = cli_time {
@@ -231,8 +193,9 @@ fn build_interactive(
         }
     }
 
+    let spawn_hm = heightmap.clone();
     app.add_systems(Startup, move |mut commands: Commands| {
-        player::spawn(&mut commands, &config);
+        player::spawn(&mut commands, &spawn_hm);
         commands.spawn((
             DirectionalLight { illuminance: 10_000.0, ..default() },
             Transform::from_rotation(Quat::from_euler(
@@ -250,12 +213,7 @@ fn build_interactive(
     });
 }
 
-/// Headless screenshot hook for debugging shared views:
-/// `VOXEL_SHOT=1` captures the window once terrain/LOD/vegetation streaming
-/// has converged after the teleport (30 quiet frames, 40 s ceiling) and exits;
-/// `VOXEL_SHOT_VIEW="x,y,z,yaw_deg,pitch_deg"` teleports the player there (flying),
-/// and optional `VOXEL_SHOT_DELAY=secs` waits before teleporting (so LOD rings
-/// first converge around spawn, exercising ring-shift transitions).
+/// Headless screenshot hook for debugging shared views (`VOXEL_SHOT=1`).
 fn add_shot_hook(app: &mut App) {
     if std::env::var("VOXEL_SHOT").is_err() {
         return;
@@ -294,29 +252,16 @@ fn add_shot_hook(app: &mut App) {
             move |time: Res<Time>,
                   mut commands: Commands,
                   mut fired: Local<bool>,
-                  mut stable: Local<u32>,
                   shot: Res<ShotState>,
-                  stream: Option<Res<world_sync::TerrainStream>>,
-                  lod: Option<Res<lod_manager::LodWorldManager>>,
-                  veg: Option<Res<vegetation_manager::VegLodManager>>| {
-                // Convergence gate (mirrors `capture_lod_when_ready`): wait
-                // until terrain streaming, the LOD rings, AND the vegetation
-                // disks are all quiet for 30 straight frames — a fixed timer
-                // used to capture half-streamed scenes (coarse Lod1/2 ground
-                // and mid-pop vegetation) after a teleport. The 40 s ceiling
-                // guarantees the shot always fires.
+                  channel: Option<Res<world_sync::MeshChannel>>| {
                 if shot.0 {
                     commands.write_message(AppExit::Success);
                     return;
                 }
-                if *fired || time.elapsed_secs() < delay + 2.0 {
+                if *fired || time.elapsed_secs() < delay + 3.0 {
                     return;
                 }
-                let quiet = stream.as_ref().is_none_or(|s| s.is_quiet())
-                    && lod.as_ref().is_none_or(|l| l.is_quiet())
-                    && veg.as_ref().is_none_or(|v| v.is_quiet());
-                *stable = if quiet { *stable + 1 } else { 0 };
-                if *stable < 30 && time.elapsed_secs() < delay + 40.0 {
+                if !channel.as_ref().is_none_or(|c| c.is_quiet()) {
                     return;
                 }
                 *fired = true;

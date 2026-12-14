@@ -9,11 +9,13 @@ use bevy::input::gamepad::{
 use bevy::input::mouse::MouseMotion;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use voxel_core::heightmap::{TerrainHeightmap, TerrainHit, TERRAIN_HALF};
 use voxel_core::raycast;
-use voxel_core::terrain::TerrainConfig;
 use voxel_core::types::BlockSize;
 
-use crate::world_sync::{ChunkColliders, SharedWorld, StreamingCenter};
+use crate::terrain_gpu::TerrainWorld;
+use crate::vegetation_manager::VegManager;
+use crate::world_sync::{SharedWorld, StreamingCenter};
 
 /// Block ID placed by the player (stone).
 const PLACE_BLOCK_ID: u16 = 1;
@@ -107,11 +109,8 @@ fn block_intersects_player(eye: Vec3, anchor: IVec3, extent: i32) -> bool {
 /// the legacy `SKY_COLOR` constant moved into the noon keyframe there.
 
 /// Spawns the player standing on the terrain surface at the world origin.
-/// `surface_height` returns the topmost solid cell `h`, whose top face is at
-/// `h + 1` — feet must go there, or the collision box starts embedded in the
-/// ground and every move candidate collides (player stuck).
-pub fn spawn(commands: &mut Commands, config: &TerrainConfig) {
-    let feet = config.surface_height(0, 0) as f32 + 1.0;
+pub fn spawn(commands: &mut Commands, heightmap: &TerrainHeightmap) {
+    let feet = heightmap.height_at(0.5, 0.5) + 0.05;
     commands.spawn((
         Player {
             velocity: Vec3::ZERO,
@@ -314,7 +313,7 @@ fn is_fluid_at(world: &voxel_core::world::VoxelWorld, p: Vec3) -> bool {
 /// or solid tree trunk collider.
 fn box_collides(
     world: &voxel_core::world::VoxelWorld,
-    veg: Option<&crate::vegetation_manager::VegLodManager>,
+    veg: Option<&VegManager>,
     feet: Vec3,
 ) -> bool {
     let min = feet - Vec3::Y * 0.001;
@@ -344,143 +343,106 @@ fn box_collides(
     false
 }
 
-/// `true` when `p` is a crisp (player-placed, non-smooth-terrain, or multi-scale) solid block.
-fn is_crisp_solid(world: &voxel_core::world::VoxelWorld, p: IVec3) -> bool {
-    world.get_cell(p).is_some_and(|c| {
-        voxel_core::blocks::is_collidable(c.block_id)
-            && (c.is_player_placed() || !voxel_core::blocks::is_smooth_terrain(c.block_id) || c.size > 1)
-    })
+/// Maximum heightmap Y underneath the player's footprint.
+fn terrain_ground_y(hm: &TerrainHeightmap, feet: Vec3) -> f32 {
+    let r = HALF_WIDTH * 0.85;
+    let mut g = hm.height_at(feet.x, feet.z);
+    for (dx, dz) in [(-r, -r), (r, -r), (-r, r), (r, r)] {
+        g = g.max(hm.height_at(feet.x + dx, feet.z + dz));
+    }
+    g
 }
 
-/// Checks crisp blocks + tree trunks (used alongside smooth triangle-mesh
-/// collision so the player glides up smooth slopes while still colliding
-/// squarely with buildings and trees).
-fn box_collides_crisp(
-    world: &voxel_core::world::VoxelWorld,
-    veg: Option<&crate::vegetation_manager::VegLodManager>,
-    feet: Vec3,
-) -> bool {
-    let min = Vec3::new(feet.x - HALF_WIDTH, feet.y, feet.z - HALF_WIDTH);
-    let max = Vec3::new(feet.x + HALF_WIDTH, feet.y + HEIGHT, feet.z + HALF_WIDTH);
-    let lo = min.floor().as_ivec3();
-    let hi = (max - Vec3::splat(1e-4)).floor().as_ivec3();
-    for z in lo.z..=hi.z {
-        for y in lo.y..=hi.y {
-            for x in lo.x..=hi.x {
-                if is_crisp_solid(world, IVec3::new(x, y, z)) {
-                    return true;
-                }
+enum AimHit {
+    Block(raycast::RaycastHit),
+    Terrain(TerrainHit),
+}
+
+fn ray_aabb_entry_t(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
+    let mut tmin = 0.0f32;
+    let mut tmax = f32::INFINITY;
+    for i in 0..3 {
+        let o = origin[i];
+        let d = dir[i];
+        if d.abs() < 1e-6 {
+            if o < bmin[i] || o > bmax[i] {
+                return f32::INFINITY;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (bmin[i] - o) * inv;
+            let mut t2 = (bmax[i] - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return f32::INFINITY;
             }
         }
     }
-    if let Some(veg) = veg {
-        if veg.collides_player(min, max) {
-            return true;
-        }
-    }
-    false
+    tmin
 }
 
-/// Collects references to smooth `ChunkCollider`s overlapping `[min, max]`.
-fn nearby_colliders<'a>(
-    colliders: &'a ChunkColliders,
-    min: Vec3,
-    max: Vec3,
-) -> Vec<&'a voxel_core::collision::ChunkCollider> {
-    let cs = voxel_core::types::CHUNK_SIZE as i32;
-    let c0 = IVec3::new(
-        (min.x.floor() as i32).div_euclid(cs),
-        (min.y.floor() as i32).div_euclid(cs),
-        (min.z.floor() as i32).div_euclid(cs),
-    );
-    let c1 = IVec3::new(
-        (max.x.floor() as i32).div_euclid(cs),
-        (max.y.floor() as i32).div_euclid(cs),
-        (max.z.floor() as i32).div_euclid(cs),
-    );
-    let mut out = Vec::new();
-    for cz in c0.z..=c1.z {
-        for cy in c0.y..=c1.y {
-            for cx in c0.x..=c1.x {
-                if let Some(col) = colliders.map.get(&IVec3::new(cx, cy, cz)) {
-                    out.push(col.as_ref());
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Hybrid raycast: tests smooth terrain triangle colliders AND the voxel DDA
-/// grid so aiming at a smooth slope targets the exact underlying voxel cell
-/// while crisp buildings/multi-scale blocks hit squarely.
-fn raycast_hybrid(
+/// Hybrid aim query against sparse player blocks (`VoxelWorld`) and the
+/// non-deformable `TerrainHeightmap`, returning whichever is closer.
+fn aim_target(
     world: &voxel_core::world::VoxelWorld,
-    colliders: Option<&ChunkColliders>,
+    terrain: Option<&TerrainWorld>,
     origin: Vec3,
     dir: Vec3,
     max_dist: f32,
-) -> Option<raycast::RaycastHit> {
+) -> Option<AimHit> {
     let dda_hit = raycast::raycast(world, origin, dir, max_dist);
-    let Some(colliders) = colliders else {
-        return dda_hit;
-    };
-    let end = origin + dir * max_dist;
-    let cols = nearby_colliders(colliders, origin.min(end) - Vec3::ONE, origin.max(end) + Vec3::ONE);
-    if cols.is_empty() {
-        return dda_hit;
+    let terrain_hit = terrain.and_then(|t| t.heightmap.raycast(origin, dir, max_dist));
+    match (dda_hit, terrain_hit) {
+        (Some(bh), Some(th)) => {
+            let cmin = bh.hit_cell.as_vec3();
+            let bt = ray_aabb_entry_t(origin, dir, cmin, cmin + Vec3::ONE);
+            if bt <= th.t {
+                Some(AimHit::Block(bh))
+            } else {
+                Some(AimHit::Terrain(th))
+            }
+        }
+        (Some(bh), None) => Some(AimHit::Block(bh)),
+        (None, Some(th)) => Some(AimHit::Terrain(th)),
+        (None, None) => None,
     }
-    let Some((t_smooth, hit_pos, normal)) =
-        voxel_core::collision::raycast_colliders(origin, dir, max_dist, &cols)
-    else {
-        return dda_hit;
-    };
-    if let Some(ref dda) = dda_hit {
-        let is_crisp = world.get_cell(dda.hit_cell).is_some_and(|c| {
-            c.is_player_placed() || !voxel_core::blocks::is_smooth_terrain(c.block_id) || c.size > 1
-        });
-        let dda_dist = (dda.hit_cell.as_vec3() + Vec3::splat(0.5)).distance(origin);
-        if is_crisp && dda_dist <= t_smooth + 0.5 {
-            return dda_hit;
+}
+
+/// Computes a snapped grid anchor sitting cleanly on the heightmap at `hit_pos`.
+fn terrain_placement_anchor(hm: &TerrainHeightmap, hit_pos: Vec3, size: BlockSize) -> IVec3 {
+    let ext = size.extent();
+    if ext == 1 {
+        return IVec3::new(
+            hit_pos.x.floor() as i32,
+            hit_pos.y.floor() as i32,
+            hit_pos.z.floor() as i32,
+        );
+    }
+    let gx = (hit_pos.x - ext as f32 * 0.5).round() as i32;
+    let gz = (hit_pos.z - ext as f32 * 0.5).round() as i32;
+    let mut min_h = f32::INFINITY;
+    let mut max_h = f32::NEG_INFINITY;
+    for dz in 0..=ext {
+        for dx in 0..=ext {
+            let h = hm.height_at((gx + dx) as f32, (gz + dz) as f32);
+            min_h = min_h.min(h);
+            max_h = max_h.max(h);
         }
     }
-    let inside = (hit_pos - normal * 0.35).floor().as_ivec3();
-    let hit_cell = if world.get_cell(inside).is_some_and(|c| voxel_core::blocks::is_opaque(c.block_id)) {
-        inside
-    } else if let Some(ref dda) = dda_hit {
-        dda.hit_cell
-    } else {
-        inside
-    };
-    let cell = world.get_cell(hit_cell)?;
-    if !voxel_core::blocks::is_opaque(cell.block_id) {
-        return dda_hit;
-    }
-    let block_size = BlockSize::from_u8(cell.size).unwrap_or(BlockSize::S1);
-    let block_anchor = hit_cell - cell.unpack_offset();
-    let an = normal.abs();
-    let face_normal = if an.y >= an.x && an.y >= an.z {
-        if normal.y >= 0.0 { IVec3::Y } else { IVec3::NEG_Y }
-    } else if an.x >= an.z {
-        if normal.x >= 0.0 { IVec3::X } else { IVec3::NEG_X }
-    } else if normal.z >= 0.0 {
-        IVec3::Z
-    } else {
-        IVec3::NEG_Z
-    };
-    Some(raycast::RaycastHit {
-        hit_cell,
-        block_anchor,
-        block_size,
-        block_id: cell.block_id,
-        face_normal,
-    })
+    let min_i = min_h.floor() as i32;
+    let max_i = max_h.floor() as i32;
+    let gy = min_i.max(max_i + 1 - ext);
+    IVec3::new(gx, gy, gz)
 }
 
 /// WASD + gamepad-left-stick movement. `F`/X or double-tapping A toggles fly,
 /// `Space`/A jumps or flies up, `Shift`/B flies down, `1`/`2`/`3` select block
-/// size (Y cycles). Walk mode uses gravity with smooth slope capsule collision
-/// on natural terrain plus axis-separated AABB collision on crisp blocks/trees.
+/// size (Y cycles). Walk mode uses gravity with continuous heightmap slope
+/// clamping plus AABB collision against sparse player blocks and tree trunks.
 pub(crate) fn apply_movement(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -490,8 +452,8 @@ pub(crate) fn apply_movement(
     ui: Option<Res<crate::hud::UiState>>,
     mut last_a_tap: Local<f32>,
     underwater: Option<ResMut<crate::water::UnderwaterState>>,
-    veg: Option<Res<crate::vegetation_manager::VegLodManager>>,
-    colliders: Option<Res<ChunkColliders>>,
+    veg: Option<Res<VegManager>>,
+    terrain: Option<Res<TerrainWorld>>,
 ) {
     let _p = crate::profiler::scope(crate::profiler::Feature::Player);
     if ui.as_deref().is_some_and(|u| u.settings_open) {
@@ -568,11 +530,22 @@ pub(crate) fn apply_movement(
     }
     // Water state: eye + waist + feet samples decide swimming vs. fully
     // submerged (a floating player has water at the feet but not the eyes).
+    let terrain_ref = terrain.as_deref();
+    let fluid_at = |p: Vec3| -> bool {
+        if is_fluid_at(&world, p) {
+            return true;
+        }
+        if let Some(t) = terrain_ref {
+            let sea_y = t.heightmap.sea_level + 1.0 - voxel_core::mesher::WATER_TOP_RECESS;
+            return p.y < sea_y && t.heightmap.height_at(p.x, p.z) < sea_y;
+        }
+        false
+    };
     let eye = transform.translation;
-    let body_in_water = is_fluid_at(&world, eye)
-        || is_fluid_at(&world, eye - Vec3::Y * (EYE_HEIGHT * 0.5))
-        || is_fluid_at(&world, eye - Vec3::Y * (EYE_HEIGHT - 0.1));
-    let eyes_submerged = is_fluid_at(&world, eye);
+    let body_in_water = fluid_at(eye)
+        || fluid_at(eye - Vec3::Y * (EYE_HEIGHT * 0.5))
+        || fluid_at(eye - Vec3::Y * (EYE_HEIGHT - 0.1));
+    let eyes_submerged = fluid_at(eye);
 
     let speed = if player.flying {
         FLY_SPEED
@@ -621,68 +594,43 @@ pub(crate) fn apply_movement(
         }
     }
 
-    // Integrate movement: when smooth terrain colliders are loaded around the
-    // player, collide crisp blocks/trees via AABB and resolve natural slopes
-    // via smooth capsule-vs-triangle slide so the player walks smoothly up hills.
+    // Integrate movement: axis-separated AABB collision against sparse player
+    // blocks and tree trunks, plus continuous heightmap ground & cliff slide.
     let mut feet = transform.translation - Vec3::Y * EYE_HEIGHT;
     player.grounded = false;
 
     let veg_ref = veg.as_deref();
-    let probe_min = feet - Vec3::new(HALF_WIDTH + 1.0, 1.5, HALF_WIDTH + 1.0);
-    let probe_max = feet + Vec3::new(HALF_WIDTH + 1.0, HEIGHT + 1.5, HALF_WIDTH + 1.0);
-    let cols = colliders
-        .as_deref()
-        .map(|c| nearby_colliders(c, probe_min, probe_max))
-        .unwrap_or_default();
+    let hm_ref = terrain_ref.map(|t| t.heightmap.as_ref());
 
-    if !cols.is_empty() && !player.flying {
-        let dx = player.velocity.x * dt;
-        if !box_collides_crisp(&world, veg_ref, feet + Vec3::X * dx) {
-            feet.x += dx;
-        } else {
-            player.velocity.x = 0.0;
-        }
-        let dz = player.velocity.z * dt;
-        if !box_collides_crisp(&world, veg_ref, feet + Vec3::Z * dz) {
-            feet.z += dz;
-        } else {
-            player.velocity.z = 0.0;
-        }
-        let dy = player.velocity.y * dt;
-        if box_collides_crisp(&world, veg_ref, feet + Vec3::Y * dy) {
-            if dy < 0.0 {
-                player.grounded = true;
-                player.impact_speed = player.velocity.y.abs();
-            }
-            player.velocity.y = 0.0;
-        } else {
-            feet.y += dy;
-        }
-        let res = voxel_core::collision::resolve_capsule(feet, HALF_WIDTH, HEIGHT, &cols);
-        feet = res.feet;
-        if res.grounded {
-            if player.velocity.y < 0.0 {
-                player.impact_speed = player.velocity.y.abs();
-                player.velocity.y = 0.0;
-            }
-            player.grounded = true;
-        }
-        if res.hit_ceiling && player.velocity.y > 0.0 {
-            player.velocity.y = 0.0;
-        }
+    if player.flying {
+        feet += player.velocity * dt;
     } else {
+        let step_blocked_terrain = |next: Vec3| -> bool {
+            let Some(hm) = hm_ref else { return false };
+            if !hm.in_bounds(next.x, next.z) {
+                return true;
+            }
+            let n = hm.normal_at(next.x, next.z);
+            let next_h = terrain_ground_y(hm, next);
+            n.y < 0.62 && next_h > feet.y + 0.35
+        };
+
         let dx = player.velocity.x * dt;
-        if !box_collides(&world, veg_ref, feet + Vec3::X * dx) {
-            feet.x += dx;
+        let cand_x = feet + Vec3::X * dx;
+        if !box_collides(&world, veg_ref, cand_x) && !step_blocked_terrain(cand_x) {
+            feet.x = cand_x.x;
         } else {
             player.velocity.x = 0.0;
         }
+
         let dz = player.velocity.z * dt;
-        if !box_collides(&world, veg_ref, feet + Vec3::Z * dz) {
-            feet.z += dz;
+        let cand_z = feet + Vec3::Z * dz;
+        if !box_collides(&world, veg_ref, cand_z) && !step_blocked_terrain(cand_z) {
+            feet.z = cand_z.z;
         } else {
             player.velocity.z = 0.0;
         }
+
         let dy = player.velocity.y * dt;
         if box_collides(&world, veg_ref, feet + Vec3::Y * dy) {
             if dy < 0.0 {
@@ -693,6 +641,25 @@ pub(crate) fn apply_movement(
         } else {
             feet.y += dy;
         }
+
+        if let Some(hm) = hm_ref {
+            let gy = terrain_ground_y(hm, feet);
+            if feet.y <= gy + 0.001 && !box_collides(&world, veg_ref, Vec3::new(feet.x, gy, feet.z))
+            {
+                if player.velocity.y < 0.0 {
+                    player.impact_speed = player.velocity.y.abs();
+                    player.velocity.y = 0.0;
+                }
+                feet.y = gy;
+                player.grounded = true;
+            }
+        }
+    }
+
+    if terrain_ref.is_some() {
+        let bound = TERRAIN_HALF - 2.0;
+        feet.x = feet.x.clamp(-bound, bound);
+        feet.z = feet.z.clamp(-bound, bound);
     }
 
     transform.translation = feet + Vec3::Y * EYE_HEIGHT;
@@ -701,19 +668,22 @@ pub(crate) fn apply_movement(
 
     // Publish the camera-relative fluid state for the water/fog sync systems.
     if let Some(mut underwater) = underwater {
-        // Eye depth below the local water surface: walk up from the eye cell
-        // while cells stay fluid (bounded by the fluid column, never terrain).
-        let mut top = eye.y.floor() as i32;
-        while is_fluid_at(&world, Vec3::new(eye.x, top as f32 + 0.5, eye.z)) {
-            top += 1;
+        let mut depth = 0.0f32;
+        if eyes_submerged {
+            if is_fluid_at(&world, eye) {
+                let mut top = eye.y.floor() as i32;
+                while is_fluid_at(&world, Vec3::new(eye.x, top as f32 + 0.5, eye.z)) {
+                    top += 1;
+                }
+                depth = ((top + 1) as f32 - eye.y).max(0.0);
+            } else if let Some(t) = terrain_ref {
+                let sea_y = t.heightmap.sea_level + 1.0 - voxel_core::mesher::WATER_TOP_RECESS;
+                depth = (sea_y - eye.y).max(0.0);
+            }
         }
         underwater.body_in_water = body_in_water;
         underwater.eyes_submerged = eyes_submerged;
-        underwater.depth = if eyes_submerged {
-            ((top + 1) as f32 - eye.y).max(0.0)
-        } else {
-            0.0
-        };
+        underwater.depth = depth;
     }
 }
 
@@ -760,13 +730,14 @@ fn landing_rumble(
     player.impact_speed = 0.0;
 }
 
-/// Wireframe box around the block the crosshair is on (offset off the face to
-/// avoid z-fighting).
+/// Wireframe box around the block or terrain placement slot the crosshair targets.
 fn selection_gizmo(
     time: Res<Time>,
     players: Query<&Transform, With<Player>>,
     world: Res<SharedWorld>,
-    colliders: Option<Res<ChunkColliders>>,
+    terrain: Option<Res<TerrainWorld>>,
+    selected: Res<SelectedSize>,
+    hotbar: Option<Res<crate::hud::Hotbar>>,
     damage: Res<BlockDamage>,
     mut gizmos: Gizmos,
 ) {
@@ -778,33 +749,45 @@ fn selection_gizmo(
     let Ok(world) = world.0.try_read() else {
         return;
     };
-    if let Some(hit) = raycast_hybrid(&world, colliders.as_deref(), t.translation, dir, 8.0) {
-        let extent = hit.block_size.extent() as f32;
-        // Center of the whole block, nudged out along the struck face so the
-        // wireframe doesn't z-fight with the block surface.
-        let center = (hit.block_anchor.as_vec3() + extent / 2.0)
-            + hit.face_normal.as_vec3() * (extent / 2.0 + 0.004);
-        // Wireframe reddens as mining damage accumulates.
-        let frac = damage.fraction(hit.block_anchor, hit.block_size, time.elapsed_secs());
-        let color = Color::srgb(0.05 + 0.85 * frac, 0.05 * (1.0 - frac), 0.05 * (1.0 - frac));
-        gizmos.cube(
-            GlobalTransform::from(Transform {
-                scale: Vec3::splat(extent * 1.002),
-                translation: center,
-                ..default()
-            }),
-            color,
-        );
+    match aim_target(&world, terrain.as_deref(), t.translation, dir, 8.0) {
+        Some(AimHit::Block(hit)) => {
+            let extent = hit.block_size.extent() as f32;
+            let center = (hit.block_anchor.as_vec3() + extent / 2.0)
+                + hit.face_normal.as_vec3() * (extent / 2.0 + 0.004);
+            let frac = damage.fraction(hit.block_anchor, hit.block_size, time.elapsed_secs());
+            let color = Color::srgb(0.05 + 0.85 * frac, 0.05 * (1.0 - frac), 0.05 * (1.0 - frac));
+            gizmos.cube(
+                GlobalTransform::from(Transform {
+                    scale: Vec3::splat(extent * 1.002),
+                    translation: center,
+                    ..default()
+                }),
+                color,
+            );
+        }
+        Some(AimHit::Terrain(th)) => {
+            if let Some(tw) = terrain.as_deref() {
+                let place_size = hotbar.as_deref().map_or(selected.0, |h| h.size);
+                let anchor = terrain_placement_anchor(&tw.heightmap, th.pos, place_size);
+                let ext = place_size.extent() as f32;
+                gizmos.cube(
+                    GlobalTransform::from(Transform {
+                        scale: Vec3::splat(ext * 1.002),
+                        translation: anchor.as_vec3() + Vec3::splat(ext * 0.5),
+                        ..default()
+                    }),
+                    Color::srgba(0.85, 0.95, 1.0, 0.45),
+                );
+            }
+        }
+        None => {}
     }
 }
 
-/// Break/place: mouse (only once grabbed — the grabbing click must not edit
-/// the world) or gamepad triggers (LT break, RT place) which work regardless
-/// of pointer state. Actions repeat at `REPEAT_INTERVAL` while held.
-/// Breaking accumulates hits on the targeted block (`BlockDamage`); the
-/// block pops only when its hits run out. Placement is rejected when the
-/// new block would intersect the player's collision box (otherwise holding
-/// place buries you inside it).
+/// Break/place: mouse (only once grabbed) or gamepad triggers.
+/// Terrain is non-deformable — left-click only breaks player-placed blocks;
+/// right-click places multi-scale blocks against either existing blocks or
+/// the continuous terrain heightmap (`place_block_sparse`).
 fn block_interaction(
     time: Res<Time>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -812,7 +795,7 @@ fn block_interaction(
     gamepads: Query<&Gamepad>,
     players: Query<&Transform, With<Player>>,
     world: Res<SharedWorld>,
-    colliders: Option<Res<ChunkColliders>>,
+    terrain: Option<Res<TerrainWorld>>,
     selected: Res<SelectedSize>,
     hotbar: Option<Res<crate::hud::Hotbar>>,
     ui: Option<Res<crate::hud::UiState>>,
@@ -849,7 +832,7 @@ fn block_interaction(
     let dir = t.forward().as_vec3();
     let mut world = world.write_timed();
     if breaking {
-        if let Some(hit) = raycast_hybrid(&world, colliders.as_deref(), t.translation, dir, 8.0) {
+        if let Some(AimHit::Block(hit)) = aim_target(&world, terrain.as_deref(), t.translation, dir, 8.0) {
             let total = hits_to_break(hit.block_size);
             let left = if damage.anchor == Some(hit.block_anchor)
                 && now - damage.last_hit < MINING_DECAY
@@ -881,12 +864,26 @@ fn block_interaction(
         }
     }
     if placing {
-        if let Some(hit) = raycast_hybrid(&world, colliders.as_deref(), t.translation, dir, 8.0) {
+        if let Some(hit) = aim_target(&world, terrain.as_deref(), t.translation, dir, 8.0) {
             let place_size = hotbar.as_deref().map_or(selected.0, |h| h.size);
             let place_id = hotbar.as_deref().map_or(PLACE_BLOCK_ID, |h| h.active_block_id());
-            let anchor = raycast::placement_anchor(&hit, place_size);
-            if !block_intersects_player(t.translation, anchor, place_size.extent()) {
-                let _ = world.place_block(anchor, place_id, place_size);
+            let ext = place_size.extent();
+            let anchor = match hit {
+                AimHit::Block(bh) => raycast::placement_anchor(&bh, place_size),
+                AimHit::Terrain(th) => {
+                    let Some(tw) = terrain.as_deref() else { return };
+                    terrain_placement_anchor(&tw.heightmap, th.pos, place_size)
+                }
+            };
+            let half = TERRAIN_HALF as i32;
+            let in_island = anchor.x >= -half
+                && anchor.x + ext <= half
+                && anchor.z >= -half
+                && anchor.z + ext <= half;
+            if (terrain.is_none() || in_island)
+                && !block_intersects_player(t.translation, anchor, ext)
+            {
+                let _ = world.place_block_sparse(anchor, place_id, place_size);
             }
         }
     }

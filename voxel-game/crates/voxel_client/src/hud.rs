@@ -15,18 +15,17 @@ use bevy::window::{
 };
 use voxel_core::blocks;
 use voxel_core::types::BlockSize;
-use voxel_core::vegetation::{VegLodConfig, VegQuality};
+use voxel_core::vegetation::VegQuality;
 
 use crate::atmosphere::{AtmosphereState, DayNight};
 use crate::lighting::{LightingConfig, LightingQuality};
-use crate::lod_manager::{LodConfig, LodQuality, LodWorldManager};
 use crate::player::{DebugHud, PointerGrab, SelectedSize};
 use crate::sky::{CloudConfig, CloudQuality};
+use crate::terrain_gpu::{TerrainDetailConfig, TerrainDetailQuality};
 use crate::textures;
-use crate::vegetation_manager::VegLodManager;
+use crate::vegetation_manager::VegConfig;
 use crate::water::{WaterConfig, WaterQuality};
 use crate::weather::{WeatherConfig, WeatherKind, WeatherQuality, WeatherState};
-use crate::world_sync::{StreamConfig, StreamQuality, TerrainStream};
 
 /// One slot in the player's hotbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +129,7 @@ pub struct UiState {
     pub footer_focus: usize,
 }
 
-const SETTINGS_ROW_COUNT: usize = 10;
+const SETTINGS_ROW_COUNT: usize = 9;
 
 impl Default for UiState {
     fn default() -> Self {
@@ -237,12 +236,11 @@ struct SettingRow(usize);
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingAction {
     Lighting(LightingQuality),
+    Terrain(TerrainDetailQuality),
     Water(WaterQuality),
     Clouds(CloudQuality),
-    Lod(LodQuality),
     Vegetation(VegQuality),
     WeatherQual(WeatherQuality),
-    Streaming(StreamQuality),
     WeatherSet(WeatherKind),
     WeatherAuto,
     Fullscreen(bool),
@@ -568,13 +566,21 @@ fn spawn_settings_menu(mut commands: Commands) {
         .id();
     attach(&mut commands, card, sub);
 
-    let rows: [(&str, [(SettingAction, &str); 3]); 7] = [
+    let rows: [(&str, [(SettingAction, &str); 3]); 6] = [
         (
             "Lighting, Shadows & Rays",
             [
                 (SettingAction::Lighting(LightingQuality::Low), "Low"),
                 (SettingAction::Lighting(LightingQuality::Medium), "Medium"),
                 (SettingAction::Lighting(LightingQuality::High), "High"),
+            ],
+        ),
+        (
+            "Terrain Detail (CDLOD/POM)",
+            [
+                (SettingAction::Terrain(TerrainDetailQuality::Low), "Low"),
+                (SettingAction::Terrain(TerrainDetailQuality::Medium), "Medium"),
+                (SettingAction::Terrain(TerrainDetailQuality::High), "High"),
             ],
         ),
         (
@@ -594,15 +600,7 @@ fn spawn_settings_menu(mut commands: Commands) {
             ],
         ),
         (
-            "Draw Distance (LOD)",
-            [
-                (SettingAction::Lod(LodQuality::Low), "Low"),
-                (SettingAction::Lod(LodQuality::Medium), "Medium"),
-                (SettingAction::Lod(LodQuality::High), "High"),
-            ],
-        ),
-        (
-            "Vegetation Distance",
+            "Vegetation Density & LOD",
             [
                 (SettingAction::Vegetation(VegQuality::Low), "Low"),
                 (SettingAction::Vegetation(VegQuality::Medium), "Medium"),
@@ -615,14 +613,6 @@ fn spawn_settings_menu(mut commands: Commands) {
                 (SettingAction::WeatherQual(WeatherQuality::Low), "Low"),
                 (SettingAction::WeatherQual(WeatherQuality::Medium), "Medium"),
                 (SettingAction::WeatherQual(WeatherQuality::High), "High"),
-            ],
-        ),
-        (
-            "Chunk Streaming Budget",
-            [
-                (SettingAction::Streaming(StreamQuality::Low), "Low"),
-                (SettingAction::Streaming(StreamQuality::Medium), "Medium"),
-                (SettingAction::Streaming(StreamQuality::High), "High"),
             ],
         ),
     ];
@@ -669,7 +659,7 @@ fn spawn_settings_menu(mut commands: Commands) {
         }
     }
 
-    // Row 7: Weather regime quick selector
+    // Row 6: Weather regime quick selector
     let w_row = commands
         .spawn((
             Node {
@@ -683,7 +673,7 @@ fn spawn_settings_menu(mut commands: Commands) {
             },
             BackgroundColor(Color::NONE),
             BorderColor::all(Color::NONE),
-            SettingRow(7),
+            SettingRow(6),
         ))
         .id();
     attach(&mut commands, card, w_row);
@@ -717,7 +707,7 @@ fn spawn_settings_menu(mut commands: Commands) {
         attach(&mut commands, w_group, b);
     }
 
-    // Row 8: Display Mode (Windowed / Fullscreen)
+    // Row 7: Display Mode (Windowed / Fullscreen)
     let disp_row = commands
         .spawn((
             Node {
@@ -730,7 +720,7 @@ fn spawn_settings_menu(mut commands: Commands) {
             },
             BackgroundColor(Color::NONE),
             BorderColor::all(Color::NONE),
-            SettingRow(8),
+            SettingRow(7),
         ))
         .id();
     attach(&mut commands, card, disp_row);
@@ -758,7 +748,7 @@ fn spawn_settings_menu(mut commands: Commands) {
     attach(&mut commands, disp_group, win_btn);
     attach(&mut commands, disp_group, fs_btn);
 
-    // Row 9: Footer (Resume / Quit Game)
+    // Row 8: Footer (Resume / Quit Game)
     let footer = commands
         .spawn((
             Node {
@@ -772,7 +762,7 @@ fn spawn_settings_menu(mut commands: Commands) {
             },
             BackgroundColor(Color::NONE),
             BorderColor::all(Color::NONE),
-            SettingRow(9),
+            SettingRow(8),
         ))
         .id();
     attach(&mut commands, card, footer);
@@ -1033,14 +1023,12 @@ fn is_fullscreen(mode: WindowMode) -> bool {
 #[derive(SystemParam)]
 struct GfxSettingsParams<'w> {
     lighting: ResMut<'w, LightingConfig>,
+    terrain_cfg: Option<ResMut<'w, TerrainDetailConfig>>,
     water: ResMut<'w, WaterConfig>,
     clouds: ResMut<'w, CloudConfig>,
-    stream_cfg: ResMut<'w, StreamConfig>,
+    veg_cfg: Option<ResMut<'w, VegConfig>>,
     weather_cfg: ResMut<'w, WeatherConfig>,
     weather_state: ResMut<'w, WeatherState>,
-    lod_mgr: Option<ResMut<'w, LodWorldManager>>,
-    terrain_stream: Option<ResMut<'w, TerrainStream>>,
-    veg_mgr: Option<ResMut<'w, VegLodManager>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1129,42 +1117,33 @@ fn handle_settings_buttons(
                         [LightingQuality::Low, LightingQuality::Medium, LightingQuality::High],
                         delta,
                     ))),
-                    1 => Some(SettingAction::Water(step_3(
+                    1 => {
+                        let cur = gfx
+                            .terrain_cfg
+                            .as_ref()
+                            .map_or(TerrainDetailQuality::Medium, |c| c.quality);
+                        Some(SettingAction::Terrain(step_3(
+                            cur,
+                            [
+                                TerrainDetailQuality::Low,
+                                TerrainDetailQuality::Medium,
+                                TerrainDetailQuality::High,
+                            ],
+                            delta,
+                        )))
+                    }
+                    2 => Some(SettingAction::Water(step_3(
                         gfx.water.quality,
                         [WaterQuality::Low, WaterQuality::Medium, WaterQuality::High],
                         delta,
                     ))),
-                    2 => Some(SettingAction::Clouds(step_3(
+                    3 => Some(SettingAction::Clouds(step_3(
                         gfx.clouds.quality,
                         [CloudQuality::Low, CloudQuality::Medium, CloudQuality::High],
                         delta,
                     ))),
-                    3 => {
-                        let cur = gfx.lod_mgr.as_ref().map_or(LodQuality::Medium, |m| {
-                            if m.config == LodConfig::from_quality(LodQuality::Low) {
-                                LodQuality::Low
-                            } else if m.config == LodConfig::from_quality(LodQuality::High) {
-                                LodQuality::High
-                            } else {
-                                LodQuality::Medium
-                            }
-                        });
-                        Some(SettingAction::Lod(step_3(
-                            cur,
-                            [LodQuality::Low, LodQuality::Medium, LodQuality::High],
-                            delta,
-                        )))
-                    }
                     4 => {
-                        let cur = gfx.veg_mgr.as_ref().map_or(VegQuality::Medium, |m| {
-                            if m.config == VegLodConfig::from_quality(VegQuality::Low) {
-                                VegQuality::Low
-                            } else if m.config == VegLodConfig::from_quality(VegQuality::High) {
-                                VegQuality::High
-                            } else {
-                                VegQuality::Medium
-                            }
-                        });
+                        let cur = gfx.veg_cfg.as_ref().map_or(VegQuality::Medium, |c| c.quality);
                         Some(SettingAction::Vegetation(step_3(
                             cur,
                             [VegQuality::Low, VegQuality::Medium, VegQuality::High],
@@ -1176,12 +1155,7 @@ fn handle_settings_buttons(
                         [WeatherQuality::Low, WeatherQuality::Medium, WeatherQuality::High],
                         delta,
                     ))),
-                    6 => Some(SettingAction::Streaming(step_3(
-                        gfx.stream_cfg.quality,
-                        [StreamQuality::Low, StreamQuality::Medium, StreamQuality::High],
-                        delta,
-                    ))),
-                    7 => {
+                    6 => {
                         let cur_idx: isize = if gfx.weather_state.auto_cycle {
                             4
                         } else {
@@ -1203,8 +1177,8 @@ fn handle_settings_buttons(
                             }
                         }
                     }
-                    8 => Some(SettingAction::Fullscreen(!is_fullscreen(win.mode))),
-                    9 => {
+                    7 => Some(SettingAction::Fullscreen(!is_fullscreen(win.mode))),
+                    8 => {
                         if confirm {
                             Some(if ui.footer_focus == 0 {
                                 SettingAction::Resume
@@ -1225,24 +1199,19 @@ fn handle_settings_buttons(
     if let Some(action) = pending_action {
         match action {
             SettingAction::Lighting(q) => gfx.lighting.quality = q,
-            SettingAction::Water(q) => gfx.water.quality = q,
-            SettingAction::Clouds(q) => gfx.clouds.quality = q,
-            SettingAction::Lod(q) => {
-                let new_cfg = LodConfig::from_quality(q);
-                if let Some(ref mut stream) = gfx.terrain_stream {
-                    stream.radius = new_cfg.lod0_radius;
-                }
-                if let Some(ref mut mgr) = gfx.lod_mgr {
-                    mgr.config = new_cfg;
+            SettingAction::Terrain(q) => {
+                if let Some(ref mut cfg) = gfx.terrain_cfg {
+                    cfg.quality = q;
                 }
             }
+            SettingAction::Water(q) => gfx.water.quality = q,
+            SettingAction::Clouds(q) => gfx.clouds.quality = q,
             SettingAction::Vegetation(q) => {
-                if let Some(ref mut mgr) = gfx.veg_mgr {
-                    mgr.config = VegLodConfig::from_quality(q);
+                if let Some(ref mut cfg) = gfx.veg_cfg {
+                    cfg.quality = q;
                 }
             }
             SettingAction::WeatherQual(q) => gfx.weather_cfg.quality = q,
-            SettingAction::Streaming(q) => gfx.stream_cfg.quality = q,
             SettingAction::WeatherSet(kind) => {
                 gfx.weather_state.auto_cycle = false;
                 gfx.weather_state.set_target(kind);
@@ -1290,13 +1259,12 @@ fn sync_settings_ui(
         Without<SettingRow>,
     >,
     lighting: Res<LightingConfig>,
+    terrain_cfg: Option<Res<TerrainDetailConfig>>,
     water: Res<WaterConfig>,
     clouds: Res<CloudConfig>,
-    stream_cfg: Res<StreamConfig>,
+    veg_cfg: Option<Res<VegConfig>>,
     weather_cfg: Res<WeatherConfig>,
     weather_state: Res<WeatherState>,
-    lod_mgr: Option<Res<LodWorldManager>>,
-    veg_mgr: Option<Res<VegLodManager>>,
 ) {
     if let Ok(mut vis) = overlay.single_mut() {
         let want = if ui.settings_open {
@@ -1328,39 +1296,22 @@ fn sync_settings_ui(
 
     let cursor = window.physical_cursor_position();
     let fs_now = is_fullscreen(window.mode);
-    let cur_lod = lod_mgr.as_ref().map(|m| {
-        if m.config == LodConfig::from_quality(LodQuality::Low) {
-            LodQuality::Low
-        } else if m.config == LodConfig::from_quality(LodQuality::High) {
-            LodQuality::High
-        } else {
-            LodQuality::Medium
-        }
-    });
-    let cur_veg = veg_mgr.as_ref().map(|m| {
-        if m.config == VegLodConfig::from_quality(VegQuality::Low) {
-            VegQuality::Low
-        } else if m.config == VegLodConfig::from_quality(VegQuality::High) {
-            VegQuality::High
-        } else {
-            VegQuality::Medium
-        }
-    });
+    let cur_terrain = terrain_cfg.as_ref().map(|c| c.quality);
+    let cur_veg = veg_cfg.as_ref().map(|c| c.quality);
 
     for (&action, computed, gt, mut bg, mut border) in &mut buttons {
         let selected = match action {
             SettingAction::Lighting(q) => lighting.quality == q,
+            SettingAction::Terrain(q) => cur_terrain == Some(q),
             SettingAction::Water(q) => water.quality == q,
             SettingAction::Clouds(q) => clouds.quality == q,
-            SettingAction::Lod(q) => cur_lod == Some(q),
             SettingAction::Vegetation(q) => cur_veg == Some(q),
             SettingAction::WeatherQual(q) => weather_cfg.quality == q,
-            SettingAction::Streaming(q) => stream_cfg.quality == q,
             SettingAction::WeatherSet(k) => !weather_state.auto_cycle && weather_state.target == k,
             SettingAction::WeatherAuto => weather_state.auto_cycle,
             SettingAction::Fullscreen(fs) => fs_now == fs,
-            SettingAction::Resume => ui.settings_focus == 9 && ui.footer_focus == 0,
-            SettingAction::Quit => ui.settings_focus == 9 && ui.footer_focus == 1,
+            SettingAction::Resume => ui.settings_focus == 8 && ui.footer_focus == 0,
+            SettingAction::Quit => ui.settings_focus == 8 && ui.footer_focus == 1,
         };
         let hovered = cursor.is_some_and(|p| computed.contains_point(*gt, p));
         let want_bg = if action == SettingAction::Quit {

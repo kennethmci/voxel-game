@@ -1,11 +1,12 @@
-// Smooth 3D Surface Nets terrain material:
-//   - Triplanar texture projection (zero UV stretching on steep cliffs/overhangs)
-//   - Height-blended 6-material splatting (grass, dirt, stone, cliff_rock, sand, snow)
+// GPU-driven CDLOD 1km x 1km island terrain shader:
+//   - Displaces a 32x32 patch grid in the vertex shader from a 1025x1025 R32Float heightmap
+//   - Smooth CDLOD vertex morphing toward the next coarser level (zero T-junctions)
+//   - Triplanar texture projection + height-blended 6-material splatting
 //   - Distance-faded Parallax Occlusion Mapping (POM) for 3D micro-relief up close
 //   - Identical CSM shadows, GGX specular, cloud shadows, caustics, puddles,
 //     height-mist fog, ground fog, Mie in-scatter & AgX tonemapping as `voxel_light.wesl`.
 
-import bevy_pbr::render::mesh_functions::{get_world_from_local, mesh_position_local_to_clip};
+import bevy_pbr::render::mesh_functions::get_world_from_local;
 import bevy_pbr::render::mesh_view_bindings as view_bindings;
 import bevy_pbr::render::shadows::fetch_directional_shadow;
 
@@ -15,7 +16,7 @@ import bevy_pbr::render::pbr_functions::apply_fog;
 @if(TONEMAP_IN_SHADER)
 import bevy_core_pipeline::tonemapping::tone_mapping;
 
-struct SmoothTerrainMaterial {
+struct TerrainGpuMaterial {
     sun_color: vec4<f32>,
     torch_color: vec4<f32>,
     min_ambient: f32,
@@ -33,57 +34,83 @@ struct SmoothTerrainMaterial {
     params1: vec4<f32>,
     params2: vec4<f32>,
     terrain_params: vec4<f32>,
+    cam_pos: vec4<f32>,
+    map_params: vec4<f32>,
+    cdlod_params: vec4<f32>,
 };
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: SmoothTerrainMaterial;
-@group(constants::MATERIAL_BIND_GROUP) @binding(3) var block_atlas: texture_2d_array<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(4) var block_sampler: sampler;
-@group(constants::MATERIAL_BIND_GROUP) @binding(5) var cloud_noise: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(6) var cloud_sampler: sampler;
-@group(constants::MATERIAL_BIND_GROUP) @binding(7) var block_pbr_atlas: texture_2d_array<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(8) var pbr_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> material: TerrainGpuMaterial;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var height_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var normal_ao_tex: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var normal_ao_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var block_atlas: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var block_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(6) var cloud_noise: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(7) var cloud_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(8) var block_pbr_atlas: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(9) var pbr_sampler: sampler;
 
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
-    @location(1) light: vec4<f32>,
-    @location(2) normal: vec3<f32>,
-    @location(3) splat_a: vec4<f32>, // [grass, dirt, stone, cliff_rock]
-    @location(4) splat_b: vec4<f32>, // [sand, snow, 0, 0]
 };
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    @location(0) light: vec4<f32>,
-    @location(1) world_position: vec3<f32>,
-    @location(2) normal: vec3<f32>,
-    @location(3) splat_a: vec4<f32>,
-    @location(4) splat_b: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
 };
+
+fn sample_height_bilinear(xz: vec2<f32>) -> f32 {
+    let half_ext = material.map_params.x;
+    let max_coord = half_ext * 2.0;
+    let max_idx = i32(material.map_params.y) - 2;
+    let fx = clamp(xz.x + half_ext, 0.0, max_coord);
+    let fz = clamp(xz.y + half_ext, 0.0, max_coord);
+    let ix0 = min(i32(floor(fx)), max_idx);
+    let iz0 = min(i32(floor(fz)), max_idx);
+    let tx = fx - f32(ix0);
+    let tz = fz - f32(iz0);
+    let h00 = textureLoad(height_tex, vec2<i32>(ix0, iz0), 0).r;
+    let h10 = textureLoad(height_tex, vec2<i32>(ix0 + 1, iz0), 0).r;
+    let h01 = textureLoad(height_tex, vec2<i32>(ix0, iz0 + 1), 0).r;
+    let h11 = textureLoad(height_tex, vec2<i32>(ix0 + 1, iz0 + 1), 0).r;
+    return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
+}
 
 @vertex
 fn vertex(vertex: Vertex) -> VertexOutput {
+    let wfl = get_world_from_local(vertex.instance_index);
+    let origin_xz = vec2<f32>(wfl[3].x, wfl[3].z);
+    let lod_f = round(wfl[3].y);
+    let patch_size = wfl[0].x;
+    let grid_dim = material.cdlod_params.x;
+    let max_lod = material.cdlod_params.y;
+
+    var xz = origin_xz + vertex.position.xz * patch_size;
+    if (lod_f < max_lod - 0.5) {
+        let range_l = material.cam_pos.w * exp2(lod_f);
+        let morph_start = range_l * 0.65;
+        let morph_end = range_l * 0.98;
+        let dist_xz = length(xz - material.cam_pos.xz);
+        let morph = clamp((dist_xz - morph_start) / max(morph_end - morph_start, 0.001), 0.0, 1.0);
+        let ix = i32(round(vertex.position.x * grid_dim));
+        let iz = i32(round(vertex.position.z * grid_dim));
+        let odd = vec2<f32>(f32(ix & 1), f32(iz & 1));
+        xz -= odd * (patch_size / grid_dim) * morph;
+    }
+
+    let h = sample_height_bilinear(xz);
+    let wp = vec3<f32>(xz.x, h, xz.y);
+
     var out: VertexOutput;
-    let world_from_local = get_world_from_local(vertex.instance_index);
-    out.clip_position = mesh_position_local_to_clip(
-        world_from_local,
-        vec4<f32>(vertex.position, 1.0),
-    );
-    out.world_position = (world_from_local * vec4<f32>(vertex.position, 1.0)).xyz;
-    out.normal = normalize((world_from_local * vec4<f32>(vertex.normal, 0.0)).xyz);
-    out.light = vertex.light;
-    out.splat_a = vertex.splat_a;
-    out.splat_b = vertex.splat_b;
+    out.clip_position = view_bindings::view.clip_from_world * vec4<f32>(wp, 1.0);
+    out.world_position = wp;
     return out;
 }
 
 struct FragmentInput {
     @builtin(position) frag_coord: vec4<f32>,
-    @location(0) light: vec4<f32>,
-    @location(1) world_position: vec3<f32>,
-    @location(2) normal: vec3<f32>,
-    @location(3) splat_a: vec4<f32>,
-    @location(4) splat_b: vec4<f32>,
+    @location(0) world_position: vec3<f32>,
 };
 
 fn cloud_shadow(world_xz: vec2<f32>, sun_elev: f32) -> f32 {
@@ -101,8 +128,6 @@ fn cloud_shadow(world_xz: vec2<f32>, sun_elev: f32) -> f32 {
     return mix(1.0, 0.72, cover * material.cloud_sun.w);
 }
 
-// Procedural height proxy in [0, 1] from albedo luminance + PBR roughness so
-// every terrain layer has crisp 3D relief for POM and height-blended crevices.
 fn sample_layer_height(uv: vec2<f32>, layer: i32) -> f32 {
     let col = textureSampleLevel(block_atlas, pbr_sampler, uv, layer, 0.0).rgb;
     let pbr = textureSampleLevel(block_pbr_atlas, pbr_sampler, uv, layer, 0.0);
@@ -110,7 +135,6 @@ fn sample_layer_height(uv: vec2<f32>, layer: i32) -> f32 {
     return clamp(lum * 0.65 + (1.0 - pbr.b) * 0.35, 0.0, 1.0);
 }
 
-// Parallax Occlusion Mapping offset on a 2D projection plane.
 fn pom_uv(uv: vec2<f32>, layer: i32, view_plane: vec2<f32>, view_n: f32, steps_f: f32, depth: f32) -> vec2<f32> {
     let steps = i32(steps_f + 0.5);
     if (steps <= 0 || depth <= 0.0001) {
@@ -148,10 +172,6 @@ struct TriSample {
     height: f32,
 };
 
-// Triplanar sample of one terrain texture-array layer with optional POM on the
-// dominant axis up close. Uses `textureSampleGrad` with precomputed screen-space
-// derivatives so dynamic weight branches stay 100% WGSL uniform-control-flow
-// valid while preserving full mipmap filtering.
 fn sample_triplanar(
     world_pos: vec3<f32>,
     dpx: vec3<f32>,
@@ -204,16 +224,14 @@ fn sample_triplanar(
 
 @fragment
 fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
-    // Compute screen-space world-position derivatives in uniform control flow
-    // before any early-outs or per-material branches.
+    // Compute screen-space derivatives in uniform control flow before early-outs.
     let dpx = dpdx(input.world_position);
     let dpy = dpdy(input.world_position);
     let to_cam = view_bindings::view.world_position.xyz - input.world_position;
     let dist = length(to_cam);
     let v = to_cam / max(dist, 1e-4);
-    let n0 = normalize(input.normal);
 
-    // Distance fog early-out for horizon terrain.
+    // Distance fog early-out for far horizon terrain.
     let fog_span = max(material.fog_end - material.fog_start, 0.0001);
     let fog_t0 = clamp((dist - material.fog_start) / fog_span, 0.0, 1.0);
     if (fog_t0 >= 0.999) {
@@ -222,6 +240,37 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
         fog_out = tone_mapping(fog_out, view_bindings::view.color_grading);
         return fog_out;
     }
+
+    let half_ext = material.map_params.x;
+    let tex_dim = material.map_params.y;
+    let na_uv = (input.world_position.xz + half_ext + 0.5) / tex_dim;
+    let na = textureSampleLevel(normal_ao_tex, normal_ao_sampler, na_uv, 0.0);
+    let n0 = normalize(na.xyz * 2.0 - 1.0);
+    let cav_ao = na.a;
+
+    // Slope + elevation -> smooth 6-material weights:
+    //   [grass(3), dirt(2), stone(1), cliff_rock(8), sand(9), snow(7)]
+    let slope = sqrt(max(1.0 - n0.y * n0.y, 0.0)) / max(n0.y, 0.05);
+    let macro_n = textureSampleLevel(cloud_noise, cloud_sampler, input.world_position.xz * 0.011, 0.0).r;
+    let n_off = (macro_n - 0.5) * 6.0;
+    let sea_lvl = material.map_params.z;
+    let snow_lvl = material.map_params.w;
+
+    let w_beach = 1.0 - smoothstep(sea_lvl + 1.0, sea_lvl + 3.8 + n_off * 0.35, input.world_position.y);
+    let w_scree = smoothstep(0.75, 1.05, slope) * (1.0 - smoothstep(1.15, 1.45, slope)) * (1.0 - w_beach);
+    let w_sand = clamp(w_beach + w_scree * 0.55, 0.0, 1.0);
+
+    let w_cliff = smoothstep(0.92, 1.40, slope);
+    let w_stone = smoothstep(0.58, 0.96, slope) * (1.0 - w_cliff * 0.75)
+        + smoothstep(snow_lvl - 26.0, snow_lvl - 4.0, input.world_position.y) * 0.35;
+    let w_snow = smoothstep(snow_lvl - 14.0 + n_off, snow_lvl + 4.0 + n_off, input.world_position.y)
+        * (1.0 - smoothstep(0.85, 1.30, slope));
+    let w_dirt = smoothstep(0.42, 0.72, slope) * (1.0 - smoothstep(0.80, 1.10, slope))
+        * (1.0 - w_beach) * (1.0 - w_snow) * 0.45;
+    let w_grass = max(1.0 - clamp(w_sand + w_cliff + w_stone + w_snow + w_dirt, 0.0, 1.0), 0.0);
+
+    let weights = array<f32, 6>(w_grass, w_dirt, w_stone, w_cliff, w_sand, w_snow);
+    let layers = array<i32, 6>(3, 2, 1, 8, 9, 7);
 
     // Triplanar axis blend weights (`pow(|n|, 4)` keeps transitions crisp on slopes).
     let an = abs(n0);
@@ -234,21 +283,6 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     let pom_depth = material.terrain_params.y * pom_fade;
     let scale = material.terrain_params.z;
 
-    // Texture array layer indices matching `textures::block_layer`:
-    //   0: GRASS(3), 1: DIRT(2), 2: STONE(1), 3: CLIFF_ROCK(8), 4: SAND(9), 5: SNOW(7)
-    // Layer IDs == block_id in `textures.rs`!
-    let weights = array<f32, 6>(
-        input.splat_a.x,
-        input.splat_a.y,
-        input.splat_a.z,
-        input.splat_a.w,
-        input.splat_b.x,
-        input.splat_b.y,
-    );
-    let layers = array<i32, 6>(3, 2, 1, 8, 9, 7);
-
-    // Sample only active materials (weight > 0.01) and height-blend them so
-    // grass/snow/sand settle organically into rocky crevices.
     var samples: array<TriSample, 6>;
     var scores = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var max_score = -1.0;
@@ -298,8 +332,8 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     var n = normalize(n0 + (t_vec * n_ts.x + b_vec * n_ts.y) * 0.42 * bump_gain);
 
     // Wetness + shoreline dampness + macro tonal variation.
-    let sky_exposed = smoothstep(0.35, 0.75, n0.y) * smoothstep(0.15, 0.55, input.light.r);
-    let sea_y = material.params2.z - 3.0;
+    let sky_exposed = smoothstep(0.35, 0.75, n0.y);
+    let sea_y = sea_lvl + 0.85;
     let shore_wet = select(
         0.0,
         (1.0 - smoothstep(sea_y + 0.1, sea_y + 2.6, input.world_position.y))
@@ -338,11 +372,7 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
         cloud_shade = cloud_shadow(input.world_position.xz, material.cloud_sun.y);
     }
 
-    let sky_gate = smoothstep(0.0, 0.25, input.light.r);
-    let ao_eff = mix(max(input.light.a, 0.05), 1.0, detail_t);
-    let ao_gain = ao_eff / max(input.light.a, 0.05);
-    let shade = mix(input.light.b, 0.85, detail_t * 0.4);
-
+    let ao_eff = mix(cav_ao, 1.0, detail_t * 0.35);
     let l = material.sun_dir.xyz;
     let ndotl = dot(n0, l);
 
@@ -354,7 +384,7 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
         1.0 - smoothstep(shadow_max * 0.80, shadow_max, dist),
         shadow_max > 0.0,
     );
-    if (material.sun_dir.w > 0.0 && ndotl > 0.0 && sky_gate > 0.001 && shadow_fade > 0.001) {
+    if (material.sun_dir.w > 0.0 && ndotl > 0.0 && shadow_fade > 0.001) {
         let view_z = dot(vec4<f32>(
             view_bindings::view.view_from_world[0].z,
             view_bindings::view.view_from_world[1].z,
@@ -374,11 +404,11 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     // Direct sun/moon diffuse + GGX specular.
     var lit = vec3<f32>(material.min_ambient);
     var spec_light = vec3<f32>(0.0);
-    if (ndotl > 0.0 && sky_gate > 0.001) {
+    if (ndotl > 0.0) {
         let sun = material.sun_color.rgb * material.params1.w;
         let ndotl_n = max(dot(n, l), 0.0);
-        lit += sun * mix(ndotl, ndotl_n, 0.55) * shadow * sky_gate * cloud_shade * ao_eff;
-        let spec_gain = material.params1.y * shadow * sky_gate * cloud_shade * (1.0 - detail_t * 0.85);
+        lit += sun * mix(ndotl, ndotl_n, 0.55) * shadow * cloud_shade * ao_eff;
+        let spec_gain = material.params1.y * shadow * cloud_shade * (1.0 - detail_t * 0.85);
         if (spec_gain > 0.001) {
             let hv = normalize(l + v);
             let ndoth = max(dot(n, hv), 0.0);
@@ -397,9 +427,8 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
     }
 
     let hemi = mix(material.ground_bounce.rgb, material.sky_zenith.rgb, n0.y * 0.5 + 0.5);
-    let indirect = input.light.r * hemi * cloud_shade * ao_gain * shade;
-    let block_term = material.torch_color.rgb * pow(input.light.g, 1.15) * ao_gain;
-    var surface_rgb = albedo_rgb * (lit + indirect + block_term) + spec_light;
+    let indirect = hemi * cloud_shade * ao_eff;
+    var surface_rgb = albedo_rgb * (lit + indirect) + spec_light;
 
     // Shallow underwater caustics.
     if (material.fog_start < 1e8 && input.world_position.y < sea_y && n0.y > 0.2 && dist < 110.0) {
@@ -412,7 +441,7 @@ fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
             let depth_w = exp(-sub_d * 0.18) * smoothstep(0.0, 0.35, sub_d);
             let dist_w = 1.0 - smoothstep(65.0, 110.0, dist);
             surface_rgb = surface_rgb + material.sun_color.rgb * vec3<f32>(0.65, 0.95, 1.0)
-                * caust * depth_w * dist_w * sky_gate * 0.55;
+                * caust * depth_w * dist_w * 0.55;
         }
     }
     if (puddle > 0.005) {

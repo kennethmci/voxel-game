@@ -432,8 +432,31 @@ pub const OCCLUSION_SIZE: i32 = 64;
 /// rule encodes), and cheap: only the ≤ 3×3 chunk columns and ≤ 8 vertical
 /// chunks overlapping the window are touched, and chunks below the resolved
 /// surface are skipped entirely.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_occlusion_heights(world: &VoxelWorld, origin: IVec2, size: i32) -> Vec<f32> {
+    compute_occlusion_heights_with_terrain(world, None, origin, size)
+}
+
+/// Computes the rain occlusion heightmap from the GPU terrain heightmap (if
+/// present) overlaid with any sparse player-placed voxel roofs in `world`.
+pub fn compute_occlusion_heights_with_terrain(
+    world: &VoxelWorld,
+    terrain: Option<&voxel_core::heightmap::TerrainHeightmap>,
+    origin: IVec2,
+    size: i32,
+) -> Vec<f32> {
     let mut heights = vec![world.min_y as f32; (size * size) as usize];
+    if let Some(hm) = terrain {
+        let sea_y = hm.sea_level + 1.0 - voxel_core::mesher::WATER_TOP_RECESS;
+        for v in 0..size {
+            let wz = (origin.y + v) as f32 + 0.5;
+            let row = (v * size) as usize;
+            for u in 0..size {
+                let wx = (origin.x + u) as f32 + 0.5;
+                heights[row + u as usize] = hm.height_at(wx, wz).max(sea_y);
+            }
+        }
+    }
     let mut resolved = vec![false; (size * size) as usize];
     let cs = CHUNK_SIZE as i32;
     let cx0 = origin.x.div_euclid(cs);
@@ -470,12 +493,13 @@ pub fn compute_occlusion_heights(world: &VoxelWorld, origin: IVec2, size: i32) -
                             let cell = chunk.get(IVec3::new(lx, ly, v - bz));
                             if voxel_core::blocks::is_opaque(cell.block_id) {
                                 resolved[idx] = true;
-                                heights[idx] = (cy * cs + ly + 1) as f32;
+                                heights[idx] = heights[idx].max((cy * cs + ly + 1) as f32);
                                 unresolved -= 1;
                             } else if voxel_core::blocks::is_fluid(cell.block_id) {
                                 resolved[idx] = true;
-                                heights[idx] = (cy * cs + ly + 1) as f32
-                                    - voxel_core::mesher::WATER_TOP_RECESS;
+                                heights[idx] = heights[idx].max(
+                                    (cy * cs + ly + 1) as f32 - voxel_core::mesher::WATER_TOP_RECESS,
+                                );
                                 unresolved -= 1;
                             }
                         }
@@ -855,6 +879,7 @@ fn spawn_rain(
 /// never even locks the world (idle frames do zero work).
 fn update_rain_heightmap(
     world: Res<SharedWorld>,
+    terrain: Option<Res<crate::terrain_gpu::TerrainWorld>>,
     cams: Query<&GlobalTransform, With<Camera3d>>,
     weather: Res<WeatherState>,
     assets: Res<RainAssets>,
@@ -869,12 +894,13 @@ fn update_rain_heightmap(
     let pos = cam.translation();
     let cell = IVec2::new(pos.x.floor() as i32, pos.z.floor() as i32);
     let origin = cell - IVec2::splat(OCCLUSION_SIZE / 2);
+    let hm_ref = terrain.as_deref().map(|t| t.heightmap.as_ref());
     let heights = {
         let world = world.read_timed();
         if occ.origin == origin && !window_chunks_dirty(&world, origin, OCCLUSION_SIZE) {
             return;
         }
-        compute_occlusion_heights(&world, origin, OCCLUSION_SIZE)
+        compute_occlusion_heights_with_terrain(&world, hm_ref, origin, OCCLUSION_SIZE)
     };
     let mut bytes = Vec::with_capacity(heights.len() * 4);
     for h in heights {

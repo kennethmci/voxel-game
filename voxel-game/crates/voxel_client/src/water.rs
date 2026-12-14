@@ -149,9 +149,9 @@ pub struct UnderwaterState {
 #[derive(Component)]
 pub struct WaterPlane;
 
-/// Default half-extent (world units) of the flat water plane when no LOD
-/// manager is present; otherwise synced to the outer LOD disk radius.
-const DEFAULT_WATER_HALF_EXTENT: f32 = 2200.0;
+/// Half-extent (world units) of the flat water plane around the camera so
+/// ocean extends smoothly past the 1km island into horizon fog.
+const DEFAULT_WATER_HALF_EXTENT: f32 = 1600.0;
 
 /// Water material + texture handles created once at startup.
 #[derive(Resource)]
@@ -363,10 +363,9 @@ fn build_flat_water_plane() -> Mesh {
 }
 
 /// Keeps the flat water plane centered on the active 3D camera's XZ and sized
-/// to cover the outer LOD horizon disk.
+/// to cover the horizon fog around the 1km island.
 fn sync_water_plane(
     config: Res<WaterConfig>,
-    lod: Option<Res<crate::lod_manager::LodWorldManager>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut planes: Query<&mut Transform, With<WaterPlane>>,
 ) {
@@ -375,12 +374,8 @@ fn sync_water_plane(
     let Ok(cam) = cameras.single() else { return };
     let pos = cam.translation();
     let sea_y = config.sea_level + 1.0 - voxel_core::mesher::WATER_TOP_RECESS;
-    let half_extent = lod
-        .as_deref()
-        .map(|m| (m.config.lod3_radius as f32 + 2.0) * voxel_core::types::CHUNK_SIZE as f32)
-        .unwrap_or(DEFAULT_WATER_HALF_EXTENT);
     plane.translation = Vec3::new(pos.x, sea_y, pos.z);
-    plane.scale = Vec3::new(half_extent, 1.0, half_extent);
+    plane.scale = Vec3::new(DEFAULT_WATER_HALF_EXTENT, 1.0, DEFAULT_WATER_HALF_EXTENT);
 }
 
 /// Base shallow/deep water body tints at full daylight; modulated by the
@@ -391,10 +386,10 @@ const BASE_DEEP: [f32; 3] = [0.015, 0.08, 0.18];
 /// Underwater fog override: while the eyes are in fluid, the block material's
 /// fog collapses to a short blue-green murk (scaled by day/night light so
 /// underwater at midnight stays dark); the frame the camera breaches the
-/// surface, the LOD ring distances and the atmosphere's fog color are restored.
+/// surface, the terrain fog distances and the atmosphere's fog color are restored.
 fn sync_underwater_fog(
     underwater: Res<UnderwaterState>,
-    lod: Option<Res<crate::lod_manager::LodWorldManager>>,
+    weather: Option<Res<crate::weather::WeatherState>>,
     state: Res<AtmosphereState>,
     assets: Option<Res<BlockAssets>>,
     mut materials: ResMut<Assets<VoxelLightMaterial>>,
@@ -430,13 +425,11 @@ fn sync_underwater_fog(
             }
         }
     } else {
-        // Restore exactly what the owners would have written this frame.
         if let Some(mut mat) = materials.get_mut(&assets.material) {
-            if let Some(mgr) = lod {
-                let (start, end) = crate::lod_manager::fog_band(&mgr.config);
-                mat.fog_start = start;
-                mat.fog_end = end;
-            }
+            let density = weather.as_deref().map(|w| w.fog_density_mult.max(0.05)).unwrap_or(1.0);
+            let (start, end) = crate::terrain_gpu::fog_band();
+            mat.fog_start = start / density;
+            mat.fog_end = end / density;
             mat.fog_color = state.fog_color;
         }
     }

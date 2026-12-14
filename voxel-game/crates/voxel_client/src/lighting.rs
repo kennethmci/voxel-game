@@ -23,12 +23,6 @@ use bevy::prelude::*;
 use crate::material::VoxelLightMaterial;
 use crate::world_sync::BlockAssets;
 
-/// Shadow-caster LOD cutoff: chunk rings at or above this `LodLevel` skip the
-/// shadow map entirely (they still *receive* shadows and aerial perspective).
-/// Including Lod2 (very low-poly 4x4 macro-cells) lets distant mountains cast
-/// long sunrise/sunset shadows into the valley without cutting off at Lod1.
-pub const SHADOW_CASTER_MAX_LOD: u8 = 2;
-
 /// Lighting quality presets — the settings-screen seam.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightingQuality {

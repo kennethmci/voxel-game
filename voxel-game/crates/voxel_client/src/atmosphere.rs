@@ -500,7 +500,7 @@ pub fn build(app: &mut App) {
             )
                 .chain()
                 // Fog geometry must be current before colors land on the material.
-                .after(crate::lod_manager::sync_lod_fog),
+                .after(crate::terrain_gpu::sync_terrain_fog),
         );
 }
 

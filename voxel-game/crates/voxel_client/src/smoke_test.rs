@@ -1,39 +1,22 @@
-//! Deterministic `--smoke-test` / `--smoke-test-lod` diorama + screenshot
-//! harnesses.
-//!
-//! `cargo run -p voxel_client -- --smoke-test` must exit `0` after writing
-//! `smoke_test.png`: a fixed multi-scale diorama, a fixed camera, and a
-//! `Screenshot` entity observed by `save_to_disk` a few frames in.
-//!
-//! `cargo run -p voxel_client -- --smoke-test-lod` must exit `0` after writing
-//! `smoke_test_lod.png`: an elevated camera over a Lod0 diorama whose terrain
-//! rolls through the Lod1/Lod2/Lod3 rings into the distance fog.
+//! Deterministic `--smoke-test`, `--smoke-test-lod`, and `--smoke-test-edit`
+//! diorama + screenshot harnesses.
+
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured};
 
+use voxel_core::heightmap::TerrainHeightmap;
 use voxel_core::terrain::TerrainConfig;
 use voxel_core::types::{BlockSize, CellData};
+use voxel_core::vegetation::VegQuality;
 use voxel_core::world::VoxelWorld;
 
-use crate::lod_manager::{self, LodWorldManager};
 use crate::world_sync;
 
 const FLOOR_CHUNKS: i32 = 3;
 const EXPECTED_CHUNKS: usize = (FLOOR_CHUNKS * FLOOR_CHUNKS) as usize;
 
-/// Outer circular ring radius for the LOD smoke scene (kept smaller than the
-/// interactive default so the screenshot converges quickly).
-const LOD_SMOKE_RING: i32 = 32;
-/// Lod0 streamed chunks: the circular `DEFAULT_LOD0_RADIUS` disk around center.
-const EXPECTED_LOD0_CHUNKS: usize =
-    voxel_core::lod::lod_disk_count(lod_manager::DEFAULT_LOD0_RADIUS);
-/// Coarse chunks: everything inside the outer disk that is not Lod0.
-const EXPECTED_COARSE_CHUNKS: usize =
-    voxel_core::lod::lod_disk_count(LOD_SMOKE_RING) - EXPECTED_LOD0_CHUNKS;
-
-/// Set once the `ScreenshotCaptured` observer chain (incl. `save_to_disk`)
-/// has run; the app exits one frame later so the PNG is definitely flushed.
 #[derive(Resource, Default)]
 struct ScreenshotState {
     saved: bool,
@@ -41,9 +24,7 @@ struct ScreenshotState {
 }
 
 pub fn build(app: &mut App) {
-    world_sync::build(app, build_diorama(), None, 4);
-    // Frozen clock at local noon: the screenshot must be byte-stable, and the
-    // sun at its zenith puts a fully lit top face at ~1.0 linear.
+    world_sync::build(app, build_diorama());
     app.insert_resource(crate::atmosphere::DayNight::frozen(0.5))
         .insert_resource(bevy::light::GlobalAmbientLight {
             color: Color::WHITE,
@@ -55,8 +36,6 @@ pub fn build(app: &mut App) {
         .add_systems(Update, (capture_when_ready, exit_after_save).chain());
 }
 
-/// Flat floor (3x1x3 chunks, solid y = 0..4, dirt with a grass top) plus the
-/// fixed multi-scale test pattern from the spec.
 fn build_diorama() -> VoxelWorld {
     let mut world = VoxelWorld::new();
     let dirt = CellData { block_id: 2, size: 1, anchor_offset: 0 };
@@ -71,7 +50,6 @@ fn build_diorama() -> VoxelWorld {
         }
     }
 
-    // Deterministic multi-scale test pattern.
     world.place_block(IVec3::new(4, 4, 4), 1, BlockSize::S4).unwrap();
     world.place_block(IVec3::new(8, 4, 4), 4, BlockSize::S2).unwrap();
     world.place_block(IVec3::new(8, 6, 6), 4, BlockSize::S2).unwrap();
@@ -79,21 +57,15 @@ fn build_diorama() -> VoxelWorld {
         world.place_block(IVec3::new(x, 4, 8), 3, BlockSize::S1).unwrap();
     }
 
-    // Lighting showcase, placed inside the fixed camera's view: a lantern on
-    // top of the wood block (warm blocklight falloff) and a stone shelf cantilevered
-    // off the big cube (skylight gradient + AO on the step underneath it).
     world.place_block(IVec3::new(8, 8, 6), voxel_core::chunk::LANTERN, BlockSize::S1).unwrap();
     for x in 4..8 {
         world.place_block(IVec3::new(x, 6, 8), 1, BlockSize::S1).unwrap();
     }
 
-    // The floor was written straight into the chunks, so lighting has to be
-    // computed once by hand; every later edit keeps it current on its own.
     world.relight_all();
     world
 }
 
-/// Fixed camera at `(13, 11, 13)` looking at `(6, 5.5, 6)` with sunlight.
 fn setup_scene(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
@@ -118,9 +90,6 @@ fn setup_scene(mut commands: Commands) {
     ));
 }
 
-/// Waits until every floor chunk has a mesh entity (async meshing done and
-/// uploaded), then takes the screenshot; `exit_after_save` quits once the
-/// PNG is on disk.
 fn capture_when_ready(
     time: Res<Time>,
     mut taken: Local<bool>,
@@ -130,9 +99,6 @@ fn capture_when_ready(
     if *taken {
         return;
     }
-    // Gate on wall-clock time, not frame count: first-run shader compilation
-    // (RADV PBR pipelines) can outlive dozens of frames, and meshes are
-    // silently skipped until their pipelines are prepared.
     if time.elapsed_secs() < 5.0 || entities.map.len() < EXPECTED_CHUNKS {
         return;
     }
@@ -143,13 +109,10 @@ fn capture_when_ready(
         .observe(mark_saved);
 }
 
-/// `save_to_disk` writes the PNG synchronously in its own observer on the
-/// same event; we just record that the capture happened.
 fn mark_saved(_event: On<ScreenshotCaptured>, mut state: ResMut<ScreenshotState>) {
     state.saved = true;
 }
 
-/// Exits with code 0 one frame after the screenshot was saved.
 fn exit_after_save(
     mut state: ResMut<ScreenshotState>,
     mut wait: Local<u32>,
@@ -165,49 +128,27 @@ fn exit_after_save(
     }
 }
 
-// -- LOD ring smoke test -------------------------------------------------------
+// -- GPU CDLOD island + vegetation smoke test (`--smoke-test-lod`) -------------
 
-/// Terrain generator for the diorama placement (same seed the rings stream with).
 #[derive(Resource)]
 struct LodSmokeScene {
-    generator: std::sync::Arc<voxel_core::terrain::TerrainGenerator>,
+    heightmap: Arc<TerrainHeightmap>,
 }
 
-/// `--smoke-test-lod`: Lod0 terrain + a multi-scale diorama in the center,
-/// Lod1/Lod2/Lod3 rolling terrain out to the horizon, and material distance
-/// fog blending the outer ring into the sky color.
+/// `--smoke-test-lod`: 1km GPU CDLOD island + GPU grass + 3D/billboard tree
+/// sectors + multi-scale diorama blocks + ocean + sky & clouds.
 pub fn build_lod(app: &mut App, seed: u32) {
     let config = TerrainConfig { seed, ..default() };
-    let generator = std::sync::Arc::new(voxel_core::terrain::TerrainGenerator::new(config));
-    let lod = lod_manager::LodConfig {
-        lod3_radius: LOD_SMOKE_RING,
-        ..default()
-    };
-    world_sync::build(app, VoxelWorld::new(), Some(generator.clone()), lod.lod0_radius);
-    lod_manager::build(app, lod, generator.clone());
-    // Micro-voxel vegetation is part of this gate: the shot must show lush
-    // grass/trees nearby dissolving through VegLod1/VegLod2 into the fogged
-    // horizon (plan-micro-voxel-vegetation.md). The diorama gate stays
-    // vegetation-free (unchanged baseline).
-    {
-        let world = app.world().resource::<world_sync::SharedWorld>().0.clone();
-        crate::vegetation_manager::build(
-            app,
-            voxel_core::vegetation::VegLodConfig::default(),
-            generator.clone(),
-            world,
-        );
-    }
-    // Water is part of this gate: the streamed terrain carries oceans and
-    // lakes through every ring, so the shot exercises the water material
-    // (waves, Fresnel, depth tint, fog) end to end.
-    crate::water::build(app, generator.config.sea_level as f32);
-    // The sky dome + cloud layer are part of this gate: the shot must show the
-    // sky gradient and clouds dissolving into the horizon fog with no seam.
+    let heightmap = Arc::new(TerrainHeightmap::from_config(&config));
+    let mut world = VoxelWorld::new();
+    place_island_diorama(&mut world, &heightmap);
+
+    world_sync::build(app, world);
+    crate::terrain_gpu::build(app, heightmap.clone());
+    crate::vegetation_manager::build(app, VegQuality::Medium, heightmap.clone());
+    crate::grass_gpu::build(app);
+    crate::water::build(app, heightmap.sea_level);
     crate::sky::build(app);
-    // Frozen noon (same as the diorama gate): the ring seams, fog gradient and
-    // sky/cloud dissolve must read clearly; the diorama shot carries the
-    // shadow/bloom evidence.
     app.insert_resource(crate::atmosphere::DayNight::frozen(0.5))
         .insert_resource(bevy::light::GlobalAmbientLight {
             color: Color::WHITE,
@@ -215,26 +156,33 @@ pub fn build_lod(app: &mut App, seed: u32) {
             ..default()
         })
         .init_resource::<ScreenshotState>()
-        .insert_resource(LodSmokeScene { generator })
+        .insert_resource(LodSmokeScene { heightmap })
         .add_systems(Startup, setup_lod_scene)
-        .add_systems(
-            Update,
-            (place_lod_diorama, capture_lod_when_ready, exit_after_save).chain(),
-        );
+        .add_systems(Update, (capture_lod_when_ready, exit_after_save).chain());
 }
 
-/// Elevated camera looking from inside the Lod0 region, across the Lod0/Lod1
-/// boundary, toward the fogged horizon — with the horizon itself in frame so
-/// the sky gradient and the cloud layer's fade into the fog are verifiable.
+fn place_island_diorama(world: &mut VoxelWorld, hm: &TerrainHeightmap) {
+    let footprint_top = |x: i32, z: i32, s: i32| -> i32 {
+        let mut h = f32::NEG_INFINITY;
+        for dz in 0..=s {
+            for dx in 0..=s {
+                h = h.max(hm.height_at((x + dx) as f32, (z + dz) as f32));
+            }
+        }
+        h.floor() as i32
+    };
+    let h4 = footprint_top(8, 8, 4);
+    let h2 = footprint_top(13, 8, 2);
+    let _ = world.place_block_sparse(IVec3::new(8, h4, 8), 1, BlockSize::S4);
+    let _ = world.place_block_sparse(IVec3::new(13, h2, 8), 4, BlockSize::S2);
+    for x in 16..20 {
+        let h = footprint_top(x, 8, 1);
+        let _ = world.place_block_sparse(IVec3::new(x, h, 8), 3, BlockSize::S1);
+    }
+}
+
 fn setup_lod_scene(mut commands: Commands, scene: Res<LodSmokeScene>) {
-    // High oblique view just below the cloud slab (base 300): the lower half
-    // shows the Lod0/Lod1/Lod2 chunk grid rolling into the fog-faded horizon
-    // — the angle where LOD seams, cracks, and shading artifacts are
-    // impossible to hide — and the upper band shows the sky gradient with the
-    // cloud layer dissolving into that fog. The wide fov keeps both the
-    // ground under the camera and the horizon in one frame. The far plane must
-    // clear the whole ring disk (48 chunks = 1536 units) and the 3000-unit dome.
-    let cam_y = scene.generator.config.max_height as f32 + 40.0;
+    let cam_y = (scene.heightmap.max_height + 20.0).min(230.0);
     commands.spawn((
         Camera3d::default(),
         bevy::core_pipeline::prepass::DepthPrepass,
@@ -247,8 +195,8 @@ fn setup_lod_scene(mut commands: Commands, scene: Res<LodSmokeScene>) {
             fov: 70f32.to_radians(),
             ..default()
         }),
-        Transform::from_xyz(-60.0, cam_y, -60.0)
-            .looking_at(Vec3::new(200.0, cam_y - 140.0, 200.0), Vec3::Y),
+        Transform::from_xyz(-85.0, cam_y, -85.0)
+            .looking_at(Vec3::new(170.0, 58.0, 170.0), Vec3::Y),
     ));
     commands.spawn((
         DirectionalLight {
@@ -264,75 +212,17 @@ fn setup_lod_scene(mut commands: Commands, scene: Res<LodSmokeScene>) {
     ));
 }
 
-/// One the center chunk has streamed in, stands the 1x1 / 2x2 / 4x4 diorama on
-/// the terrain surface near the origin (deterministic: heights come from the
-/// same heightmap the chunk was generated from). Each block sits on the
-/// highest column under its footprint so placement can never be obstructed.
-fn place_lod_diorama(
-    world: Res<world_sync::SharedWorld>,
-    scene: Res<LodSmokeScene>,
-    mut done: Local<bool>,
-) {
-    if *done {
-        return;
-    }
-    let gen = &scene.generator;
-    // Surface height under the S x S footprint of a block anchored at (x, z).
-    let footprint_top = |x: i32, z: i32, s: i32| -> i32 {
-        let mut h = i32::MIN;
-        for dz in 0..s {
-            for dx in 0..s {
-                h = h.max(gen.surface_height(x + dx, z + dz));
-            }
-        }
-        h
-    };
-    let h4 = footprint_top(8, 8, 4);
-    let h2 = footprint_top(13, 8, 2);
-    let max_y = (h4 + 4).max(h2 + 2);
-    let top_cy = max_y.div_euclid(voxel_core::types::CHUNK_SIZE as i32);
-
-    let mut world = world.0.write().unwrap();
-    for cy in 0..=top_cy {
-        if !world.is_loaded(IVec3::new(0, cy, 0)) {
-            return;
-        }
-    }
-    *done = true;
-
-    world.place_block(IVec3::new(8, h4 + 1, 8), 1, BlockSize::S4).unwrap();
-    world.place_block(IVec3::new(13, h2 + 1, 8), 4, BlockSize::S2).unwrap();
-    for x in 16..20 {
-        let h = footprint_top(x, 8, 1);
-        world.place_block(IVec3::new(x, h + 1, 8), 3, BlockSize::S1).unwrap();
-    }
-}
-
-/// Fires once every Lod0 chunk has a mesh AND the coarse ring has fully
-/// converged — including vertical stacks, so "converged" means both pipelines
-/// are quiescent (nothing pending, nothing in flight) and stable for a few
-/// frames (with a wall-clock fallback so the gate can never hang).
 fn capture_lod_when_ready(
     time: Res<Time>,
     mut taken: Local<bool>,
-    mut stable: Local<u32>,
     entities: Res<world_sync::ChunkEntities>,
-    stream: Res<world_sync::TerrainStream>,
-    lod: Res<LodWorldManager>,
-    veg: Option<Res<crate::vegetation_manager::VegLodManager>>,
+    channel: Res<world_sync::MeshChannel>,
     mut commands: Commands,
 ) {
     if *taken {
         return;
     }
-    let converged = entities.map.len() >= EXPECTED_LOD0_CHUNKS
-        && lod.rendered.len() >= EXPECTED_COARSE_CHUNKS
-        && stream.is_quiet()
-        && lod.is_quiet()
-        && veg.as_ref().is_none_or(|v| v.is_quiet());
-    *stable = if converged { *stable + 1 } else { 0 };
-    // Vertical stacks arrive in waves; require a quiet stretch before shooting.
-    if time.elapsed_secs() < 6.0 || (*stable < 45 && time.elapsed_secs() < 40.0) {
+    if time.elapsed_secs() < 5.5 || !channel.is_quiet() || entities.map.is_empty() {
         return;
     }
     *taken = true;
@@ -342,72 +232,93 @@ fn capture_lod_when_ready(
         .observe(mark_saved);
 }
 
-// -- Build & remove edit verification test (`--smoke-test-edit`) ---------------
+// -- Sparse block build & remove verification (`--smoke-test-edit`) ------------
 
 #[derive(Resource)]
 struct EditSmokeScene {
-    generator: std::sync::Arc<voxel_core::terrain::TerrainGenerator>,
-    site: IVec3,
-    edited: bool,
-    edited_at: f32,
+    site: Vec3,
 }
 
-/// Picks a dry grassy hillside spot near the origin for `--smoke-test-edit`.
-fn find_edit_site(gen: &voxel_core::terrain::TerrainGenerator) -> IVec3 {
-    let sea = gen.config.sea_level;
+fn find_edit_site(hm: &TerrainHeightmap) -> Vec3 {
+    let sea = hm.sea_level;
     for r in 0..=48i32 {
         for dz in -r..=r {
             for dx in -r..=r {
-                let h = gen.surface_height(dx, dz);
-                if h >= sea + 4 && h <= sea + 24 {
-                    // Check a flat-ish 10x10 patch around (dx, dz).
-                    let h2 = gen.surface_height(dx + 8, dz + 8);
-                    if (h2 - h).abs() <= 4 {
-                        return IVec3::new(dx, h, dz);
+                let x = dx as f32 + 0.5;
+                let z = dz as f32 + 0.5;
+                let h = hm.height_at(x, z);
+                let ny = hm.normal_at(x, z).y;
+                if h >= sea + 4.0 && h <= sea + 28.0 && ny > 0.88 {
+                    let h2 = hm.height_at(x + 8.0, z + 8.0);
+                    if (h2 - h).abs() <= 4.0 {
+                        return Vec3::new(dx as f32, h, dz as f32);
                     }
                 }
             }
         }
     }
-    let h = gen.surface_height(8, 8);
-    IVec3::new(8, h, 8)
+    Vec3::new(8.0, hm.height_at(8.0, 8.0), 8.0)
 }
 
-/// `--smoke-test-edit`: close-up verification of placing crisp 1x1/2x2/4x4
-/// blocks (stone, dirt, wood, lantern) AND digging 1x1, 2x2x2, and trench
-/// craters into smooth terrain → `smoke_test_edit.png`.
+/// `--smoke-test-edit`: verifies sparse multi-scale 1×1/2×2/4×4 block
+/// placement + lantern + block removal on smooth non-deformable GPU terrain.
 pub fn build_edit(app: &mut App, seed: u32) {
     let config = TerrainConfig { seed, ..default() };
-    let generator = std::sync::Arc::new(voxel_core::terrain::TerrainGenerator::new(config));
-    let site = find_edit_site(&generator);
-    world_sync::build(app, VoxelWorld::new(), Some(generator.clone()), 3);
-    crate::water::build(app, generator.config.sea_level as f32);
+    let heightmap = Arc::new(TerrainHeightmap::from_config(&config));
+    let site = find_edit_site(&heightmap);
+
+    let mut world = VoxelWorld::new();
+    let sx = site.x as i32;
+    let sz = site.z as i32;
+    let ground_min = |x: i32, z: i32, sz_ext: i32| -> i32 {
+        let mut lo = f32::INFINITY;
+        for dz in 0..=sz_ext {
+            for dx in 0..=sz_ext {
+                lo = lo.min(heightmap.height_at((x + dx) as f32, (z + dz) as f32));
+            }
+        }
+        lo.floor() as i32
+    };
+
+    let y4 = ground_min(sx + 2, sz + 2, 4);
+    let y2 = ground_min(sx + 6, sz + 2, 2);
+    let _ = world.place_block_sparse(IVec3::new(sx + 2, y4, sz + 2), voxel_core::blocks::STONE, BlockSize::S4);
+    let _ = world.place_block_sparse(IVec3::new(sx + 6, y2, sz + 2), voxel_core::blocks::WOOD, BlockSize::S2);
+    let _ = world.place_block_sparse(
+        IVec3::new(sx + 6, y2 + 2, sz + 2),
+        voxel_core::chunk::LANTERN,
+        BlockSize::S1,
+    );
+    for i in 0..3 {
+        let y1 = heightmap.height_at((sx + 2 + i) as f32 + 0.5, (sz + 7) as f32 + 0.5).floor() as i32;
+        let id = if i % 2 == 0 { voxel_core::blocks::STONE } else { voxel_core::blocks::DIRT };
+        let _ = world.place_block_sparse(IVec3::new(sx + 2 + i, y1, sz + 7), id, BlockSize::S1);
+    }
+    // Verify placing and breaking a player block leaves the terrain intact.
+    let temp_y = heightmap.height_at((sx + 1) as f32 + 0.5, (sz - 1) as f32 + 0.5).floor() as i32;
+    let temp_pos = IVec3::new(sx + 1, temp_y, sz - 1);
+    let _ = world.place_block_sparse(temp_pos, voxel_core::blocks::STONE, BlockSize::S1);
+    let removed = world.remove_block_at(temp_pos);
+    assert!(removed.is_some(), "player-placed block must be removable");
+
+    world_sync::build(app, world);
+    crate::terrain_gpu::build(app, heightmap.clone());
+    crate::water::build(app, heightmap.sea_level);
     crate::sky::build(app);
-    let cs = voxel_core::types::CHUNK_SIZE as i32;
-    let center_chunk = IVec3::new(site.x.div_euclid(cs), 0, site.z.div_euclid(cs));
-    app.insert_resource(world_sync::StreamingCenter(center_chunk))
-        .insert_resource(crate::atmosphere::DayNight::frozen(0.42))
+    app.insert_resource(crate::atmosphere::DayNight::frozen(0.42))
         .insert_resource(bevy::light::GlobalAmbientLight {
             color: Color::WHITE,
             brightness: 350.0,
             ..default()
         })
         .init_resource::<ScreenshotState>()
-        .insert_resource(EditSmokeScene {
-            generator,
-            site,
-            edited: false,
-            edited_at: 0.0,
-        })
+        .insert_resource(EditSmokeScene { site })
         .add_systems(Startup, setup_edit_scene)
-        .add_systems(
-            Update,
-            (apply_edit_showcase, capture_edit_when_ready, exit_after_save).chain(),
-        );
+        .add_systems(Update, (capture_edit_when_ready, exit_after_save).chain());
 }
 
 fn setup_edit_scene(mut commands: Commands, scene: Res<EditSmokeScene>) {
-    let s = scene.site.as_vec3();
+    let s = scene.site;
     commands.spawn((
         Camera3d::default(),
         bevy::core_pipeline::prepass::DepthPrepass,
@@ -429,93 +340,17 @@ fn setup_edit_scene(mut commands: Commands, scene: Res<EditSmokeScene>) {
     ));
 }
 
-fn apply_edit_showcase(
-    time: Res<Time>,
-    world: Res<world_sync::SharedWorld>,
-    stream: Res<world_sync::TerrainStream>,
-    mut scene: ResMut<EditSmokeScene>,
-) {
-    if scene.edited || time.elapsed_secs() < 2.0 || !stream.is_quiet() {
-        return;
-    }
-    let gen = &scene.generator;
-    let s = scene.site;
-    let cs = voxel_core::types::CHUNK_SIZE as i32;
-    let footprint_top = |x: i32, z: i32, sz: i32| -> i32 {
-        let mut h = i32::MIN;
-        for dz in 0..sz {
-            for dx in 0..sz {
-                h = h.max(gen.surface_height(x + dx, z + dz));
-            }
-        }
-        h
-    };
-
-    let mut world = world.0.write().unwrap();
-    // Ensure any sky chunk directly above the build footprint exists so tall
-    // S4 placements never fail if the surface sits near a y=32/64 chunk boundary.
-    let h4 = footprint_top(s.x + 2, s.z + 2, 4);
-    let h2 = footprint_top(s.x + 6, s.z + 2, 2);
-    for dz in 0..=1 {
-        for dx in 0..=1 {
-            let cx = (s.x + dx * 8).div_euclid(cs);
-            let cz = (s.z + dz * 8).div_euclid(cs);
-            let top_cy = ((h4 + 5).max(h2 + 4)).div_euclid(cs);
-            for cy in 0..=top_cy {
-                world.ensure_chunk(IVec3::new(cx, cy, cz));
-            }
-        }
-    }
-
-    // 1. Place crisp multi-scale + natural-material blocks right on the smooth slope:
-    let _ = world.place_block(IVec3::new(s.x + 2, h4 + 1, s.z + 2), voxel_core::blocks::STONE, BlockSize::S4);
-    let _ = world.place_block(IVec3::new(s.x + 6, h2 + 1, s.z + 2), voxel_core::blocks::WOOD, BlockSize::S2);
-    let _ = world.place_block(
-        IVec3::new(s.x + 6, h2 + 3, s.z + 2),
-        voxel_core::chunk::LANTERN,
-        BlockSize::S1,
-    );
-    // Player-placed 1x1 stone & dirt blocks right on the smooth grass:
-    for i in 0..3 {
-        let hx = gen.surface_height(s.x + 2 + i, s.z + 7);
-        let id = if i % 2 == 0 { voxel_core::blocks::STONE } else { voxel_core::blocks::DIRT };
-        let _ = world.place_block(IVec3::new(s.x + 2 + i, hx + 1, s.z + 7), id, BlockSize::S1);
-    }
-
-    // 2. Remove (dig) into the smooth terrain right in front of the builds:
-    // (a) Single 1x1 block dig
-    let h1 = gen.surface_height(s.x - 1, s.z + 1);
-    world.remove_block_at(IVec3::new(s.x - 1, h1, s.z + 1));
-    // (b) 2x2x2 pit
-    for dz in 0..2 {
-        for dx in 0..2 {
-            let hx = gen.surface_height(s.x + 1 + dx, s.z - 2 + dz);
-            world.remove_block_at(IVec3::new(s.x + 1 + dx, hx, s.z - 2 + dz));
-            world.remove_block_at(IVec3::new(s.x + 1 + dx, hx - 1, s.z - 2 + dz));
-        }
-    }
-    // (c) 3x1x2 trench
-    for dx in 0..3 {
-        let hx = gen.surface_height(s.x + 5 + dx, s.z - 2);
-        world.remove_block_at(IVec3::new(s.x + 5 + dx, hx, s.z - 2));
-        world.remove_block_at(IVec3::new(s.x + 5 + dx, hx - 1, s.z - 2));
-    }
-
-    scene.edited = true;
-    scene.edited_at = time.elapsed_secs();
-}
-
 fn capture_edit_when_ready(
     time: Res<Time>,
-    scene: Res<EditSmokeScene>,
-    stream: Res<world_sync::TerrainStream>,
+    entities: Res<world_sync::ChunkEntities>,
+    channel: Res<world_sync::MeshChannel>,
     mut taken: Local<bool>,
     mut commands: Commands,
 ) {
-    if *taken || !scene.edited {
+    if *taken {
         return;
     }
-    if time.elapsed_secs() < scene.edited_at + 2.5 || !stream.is_quiet() {
+    if time.elapsed_secs() < 5.0 || !channel.is_quiet() || entities.map.is_empty() {
         return;
     }
     *taken = true;

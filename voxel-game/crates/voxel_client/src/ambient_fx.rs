@@ -26,7 +26,7 @@ use voxel_core::blocks;
 use voxel_core::types::CHUNK_SIZE;
 
 use crate::atmosphere::AtmosphereState;
-use crate::vegetation_manager::VegLodManager;
+use crate::vegetation_manager::VegManager;
 use crate::water::{UnderwaterState, WaterConfig};
 use crate::weather::{WeatherConfig, WeatherQuality, WeatherState};
 use crate::world_sync::{SharedWorld, StreamingCenter};
@@ -322,7 +322,8 @@ fn sync_ambient_uniforms(
 fn refresh_world_fx(
     time: Res<Time>,
     center: Option<Res<StreamingCenter>>,
-    veg: Option<Res<VegLodManager>>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    veg: Option<Res<VegManager>>,
     world: Option<Res<SharedWorld>>,
     mut commands: Commands,
     mut fx_q: Query<(Entity, &mut Visibility), With<AmbientWorldFx>>,
@@ -340,7 +341,8 @@ fn refresh_world_fx(
     let Some(center) = center else { return };
     let Ok((fx_entity, mut fx_vis)) = fx_q.single_mut() else { return };
 
-    let trees = veg.as_deref().map_or_else(Vec::new, |v| v.nearby_trees(center.0, 2));
+    let cam_pos = cameras.single().map(|c| c.translation()).unwrap_or(Vec3::ZERO);
+    let trees = veg.as_deref().map_or_else(Vec::new, |v| v.nearby_trees(cam_pos, 48.0));
 
     // Scan nearby player-modified chunks (radius 1 around center) for Lantern/Glowstone
     // emitters. Unmodified procedural terrain never generates emitters, so skipping them

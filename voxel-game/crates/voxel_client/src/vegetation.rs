@@ -34,7 +34,7 @@ use bevy::{
 
 use crate::atmosphere::AtmosphereState;
 use crate::material::VoxelLightMaterial;
-use crate::vegetation_manager::{VegAssets, VegLodManager};
+use crate::vegetation_manager::VegAssets;
 use crate::world_sync::BlockAssets;
 
 /// Shader asset path, relative to `crates/voxel_client/assets/`.
@@ -164,29 +164,21 @@ pub fn sync_vegetation_material(
     atmos: Res<AtmosphereState>,
     weather: Option<Res<crate::weather::WeatherState>>,
     time: Res<Time>,
-    lod: Option<Res<crate::lod_manager::LodWorldManager>>,
-    veg: Res<VegLodManager>,
-    veg_assets: Res<VegAssets>,
-    blocks: Res<BlockAssets>,
+    veg_assets: Option<Res<VegAssets>>,
+    blocks: Option<Res<BlockAssets>>,
     block_mats: Res<Assets<VoxelLightMaterial>>,
     mut materials: ResMut<Assets<VegetationMaterial>>,
 ) {
+    let (Some(veg_assets), Some(blocks)) = (veg_assets, blocks) else { return };
     let Some(mut mat) = materials.get_mut(&veg_assets.material) else { return };
     let block = block_mats.get(&blocks.material);
     let (wind_strength, wind_dir) = match weather.as_ref() {
         Some(w) => (w.wind_strength.clamp(0.0, 1.0), w.wind_dir),
         None => (0.15, Vec2::new(1.0, 0.35).normalize()),
     };
-    // Same fog band the block material gets (weather density included), so
-    // trees dissolve into the horizon exactly like the terrain behind them.
-    let (fog_start, fog_end) = match lod.as_ref() {
-        Some(lod) => {
-            let density = weather.as_ref().map(|w| w.fog_density_mult.max(0.05)).unwrap_or(1.0);
-            let (s, e) = crate::lod_manager::fog_band(&lod.config);
-            (s / density, e / density)
-        }
-        None => (1e9, 1e9 + 1.0),
-    };
+    let density = weather.as_ref().map(|w| w.fog_density_mult.max(0.05)).unwrap_or(1.0);
+    let (s, e) = crate::terrain_gpu::fog_band();
+    let (fog_start, fog_end) = (s / density, e / density);
     let want = VegetationMaterial {
         sun_color: block.map_or(atmos.sun_light_color, |b| b.sun_color),
         torch_color: atmos.torch_light_color,
@@ -196,9 +188,9 @@ pub fn sync_vegetation_material(
             block.map_or(0.1, |b| b.min_ambient),
             fog_start,
             fog_end,
-            time.elapsed_secs(),
+            time.elapsed_secs() % 10_000.0,
         ),
-        wind: Vec4::new(wind_dir.x, wind_dir.y, wind_strength, veg.grass_fade_end()),
+        wind: Vec4::new(wind_dir.x, wind_dir.y, wind_strength, 0.0),
         sky_zenith: block.map_or(Vec4::new(0.2, 0.2, 0.25, 1.0), |b| b.sky_zenith),
         ground_bounce: block.map_or(Vec4::new(0.05, 0.045, 0.04, 1.0), |b| b.ground_bounce),
         fog_params: block.map_or(Vec4::ZERO, |b| {

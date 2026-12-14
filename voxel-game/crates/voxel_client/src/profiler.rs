@@ -19,41 +19,31 @@ use crate::world_sync::StreamingCenter;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum Feature {
-    TerrainStream = 0,
-    TerrainReceive = 1,
-    MeshQueue = 2,
-    MeshApply = 3,
-    LodPlan = 4,
-    LodApply = 5,
-    LodUnload = 6,
-    LodFog = 7,
-    VegPlan = 8,
-    VegApply = 9,
-    Player = 10,
-    Atmosphere = 11,
-    Sky = 12,
-    Water = 13,
-    Weather = 14,
-    AmbientFx = 15,
-    Lighting = 16,
-    Hud = 17,
-    WorldLockWait = 18,
+    TerrainCdlod = 0,
+    GrassGpu = 1,
+    VegLod = 2,
+    MeshQueue = 3,
+    MeshApply = 4,
+    Player = 5,
+    Atmosphere = 6,
+    Sky = 7,
+    Water = 8,
+    Weather = 9,
+    AmbientFx = 10,
+    Lighting = 11,
+    Hud = 12,
+    WorldLockWait = 13,
 }
 
 impl Feature {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 14;
 
     pub const ALL: [Feature; Self::COUNT] = [
-        Self::TerrainStream,
-        Self::TerrainReceive,
+        Self::TerrainCdlod,
+        Self::GrassGpu,
+        Self::VegLod,
         Self::MeshQueue,
         Self::MeshApply,
-        Self::LodPlan,
-        Self::LodApply,
-        Self::LodUnload,
-        Self::LodFog,
-        Self::VegPlan,
-        Self::VegApply,
         Self::Player,
         Self::Atmosphere,
         Self::Sky,
@@ -67,16 +57,11 @@ impl Feature {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::TerrainStream => "terrain_stream",
-            Self::TerrainReceive => "terrain_receive",
+            Self::TerrainCdlod => "terrain_cdlod",
+            Self::GrassGpu => "grass_gpu",
+            Self::VegLod => "veg_lod",
             Self::MeshQueue => "mesh_queue",
             Self::MeshApply => "mesh_apply",
-            Self::LodPlan => "lod_plan",
-            Self::LodApply => "lod_apply",
-            Self::LodUnload => "lod_unload",
-            Self::LodFog => "lod_fog",
-            Self::VegPlan => "veg_plan",
-            Self::VegApply => "veg_apply",
             Self::Player => "player",
             Self::Atmosphere => "atmosphere",
             Self::Sky => "sky",
@@ -94,11 +79,6 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 
 // Zero-initialized array of per-feature nanosecond accumulators for the active frame.
 static FRAME_NS: [AtomicU64; Feature::COUNT] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -264,19 +244,16 @@ fn drive_perf_path(
         return;
     }
 
-    // Smooth curved flight path (~32 blocks/sec = ~640 blocks over 20s = ~20 chunks).
+    // Smooth curved figure-8 flight path inside the 1km × 1km island (x,z in [-290, 290]).
     let frac = t / PATH_DURATION_SECS;
-    let x = t * 28.0 + (frac * std::f32::consts::TAU).sin() * 48.0;
-    let z = t * 18.0 + (frac * std::f32::consts::TAU * 1.5).cos() * 64.0 - 64.0;
-    let y = state.base_y + (frac * std::f32::consts::TAU * 2.0).sin() * 14.0;
+    let angle = frac * std::f32::consts::TAU;
+    let x = angle.sin() * 290.0;
+    let z = (angle * 2.0).sin() * 240.0;
+    let y = state.base_y + 20.0 + (angle * 3.0).cos() * 20.0;
 
     // Velocity tangent for natural forward-looking yaw + gentle look-around.
-    let vx = 28.0
-        + (frac * std::f32::consts::TAU).cos() * 48.0 * (std::f32::consts::TAU / PATH_DURATION_SECS);
-    let vz = 18.0
-        - (frac * std::f32::consts::TAU * 1.5).sin()
-            * 64.0
-            * (std::f32::consts::TAU * 1.5 / PATH_DURATION_SECS);
+    let vx = angle.cos() * 290.0 * (std::f32::consts::TAU / PATH_DURATION_SECS);
+    let vz = (angle * 2.0).cos() * 240.0 * (2.0 * std::f32::consts::TAU / PATH_DURATION_SECS);
     let heading = (-vx).atan2(-vz);
     let look_sweep = (t * 0.45).sin() * 0.25;
 
